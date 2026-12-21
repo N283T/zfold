@@ -1,0 +1,8 @@
+.zig-cache/
+zig-out/
+zig-pkg/
+*.cif
+*.pdb
+*.npy
+*.bin
+.DS_Store

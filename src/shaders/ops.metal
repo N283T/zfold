@@ -1,0 +1,615 @@
+// Metal compute kernels for zfold (SimpleFold2, E1-600M, ESMC-6B).
+// Precise fp32 arithmetic (compiled with fastMathEnabled = false).
+
+#include <metal_stdlib>
+using namespace metal;
+
+#define UNROLL _Pragma("clang loop unroll(full)")
+
+// ============================================================================
+// 1. Tiled simdgroup_float8x8 GEMM: Y[M, N] = X[M, K] @ W[N, K]^T (+ bias[N])
+//    Supports both F32 and BF16 weights (dequantized on load into fp32 tiles).
+// ============================================================================
+
+struct GemmParams {
+    uint M, N, K;
+    uint has_bias; // 0 = none, 1 = add bias[n], 2 = add to existing Y
+};
+
+template <typename WT>
+inline float load_w(device const WT *W, ulong idx);
+
+template <>
+inline float load_w<float>(device const float *W, ulong idx) {
+    return W[idx];
+}
+
+template <>
+inline float load_w<bfloat>(device const bfloat *W, ulong idx) {
+    return float(W[idx]);
+}
+
+template <typename WT>
+inline void gemm_nt_impl(
+    device const float *X,
+    device const WT *W,
+    device const float *bias,
+    device float *Y,
+    constant GemmParams &p,
+    threadgroup float *As,
+    threadgroup float *Bs,
+    uint3 tg,
+    uint tid,
+    uint sg
+) {
+    // 64x64 output tile, BK = 16, 4 simdgroups (2x2), each computes 32x32 (4x4 of 8x8).
+    constexpr uint BM = 64, BN = 64, BK = 16;
+    constexpr uint TM = 4, TN = 4;
+
+    const uint m0 = tg.y * BM;
+    const uint n0 = tg.x * BN;
+    const uint sm = (sg / 2) * 32;
+    const uint sn = (sg % 2) * 32;
+    const uint lane = tid % 32;
+
+    simdgroup_float8x8 acc[TM][TN];
+    UNROLL for (uint i = 0; i < TM; i++)
+        UNROLL for (uint j = 0; j < TN; j++)
+            acc[i][j] = simdgroup_float8x8(0.0f);
+
+    for (uint k0 = 0; k0 < p.K; k0 += BK) {
+        // Load X tile (64 x 16 = 1024 floats, 128 threads -> 8 floats/thread)
+        UNROLL for (uint s = 0; s < 8; s++) {
+            const uint idx = tid + s * 128;
+            const uint rm = idx / BK;
+            const uint rk = idx % BK;
+            const uint gm = m0 + rm;
+            const uint gk = k0 + rk;
+            As[rm * BK + rk] = (gm < p.M && gk < p.K) ? X[(ulong)gm * p.K + gk] : 0.0f;
+        }
+        // Load W^T tile: W is [N, K], Bs is [BK, BN] -> Bs[rk, rn] = W[n0 + rn, k0 + rk]
+        UNROLL for (uint s = 0; s < 8; s++) {
+            const uint idx = tid + s * 128;
+            const uint rn = idx / BK;
+            const uint rk = idx % BK;
+            const uint gn = n0 + rn;
+            const uint gk = k0 + rk;
+            Bs[rk * BN + rn] = (gn < p.N && gk < p.K) ? load_w<WT>(W, (ulong)gn * p.K + gk) : 0.0f;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        UNROLL for (uint kk = 0; kk < BK; kk += 8) {
+            simdgroup_float8x8 a[TM], b[TN];
+            UNROLL for (uint i = 0; i < TM; i++)
+                simdgroup_load(a[i], As + (sm + i * 8) * BK + kk, BK);
+            UNROLL for (uint j = 0; j < TN; j++)
+                simdgroup_load(b[j], Bs + kk * BN + sn + j * 8, BN);
+            UNROLL for (uint i = 0; i < TM; i++)
+                UNROLL for (uint j = 0; j < TN; j++)
+                    simdgroup_multiply_accumulate(acc[i][j], a[i], b[j], acc[i][j]);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    // Store through a small 8x8 staging slot per simdgroup (reusing As) so
+    // bias / accumulation / arbitrary M, N shapes all work cleanly without alignment constraints.
+    threadgroup float *st = As + sg * 64;
+    UNROLL for (uint i = 0; i < TM; i++) {
+        UNROLL for (uint j = 0; j < TN; j++) {
+            simdgroup_store(acc[i][j], st, 8);
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+            for (uint q = lane; q < 64; q += 32) {
+                const uint m = m0 + sm + i * 8 + q / 8;
+                const uint n = n0 + sn + j * 8 + q % 8;
+                if (m < p.M && n < p.N) {
+                    float v = st[q];
+                    if (p.has_bias == 1) v += bias[n];
+                    else if (p.has_bias == 2) v += Y[(ulong)m * p.N + n];
+                    Y[(ulong)m * p.N + n] = v;
+                }
+            }
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+}
+
+kernel void gemm_f32_nt(
+    device const float *X [[buffer(0)]],
+    device const float *W [[buffer(1)]],
+    device const float *bias [[buffer(2)]],
+    device float *Y [[buffer(3)]],
+    constant GemmParams &p [[buffer(4)]],
+    uint3 tg [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]]
+) {
+    threadgroup float As[64 * 16];
+    threadgroup float Bs[16 * 64];
+    gemm_nt_impl<float>(X, W, bias, Y, p, As, Bs, tg, tid, sg);
+}
+
+kernel void gemm_bf16_nt(
+    device const float *X [[buffer(0)]],
+    device const bfloat *W [[buffer(1)]],
+    device const float *bias [[buffer(2)]],
+    device float *Y [[buffer(3)]],
+    constant GemmParams &p [[buffer(4)]],
+    uint3 tg [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]]
+) {
+    threadgroup float As[64 * 16];
+    threadgroup float Bs[16 * 64];
+    gemm_nt_impl<bfloat>(X, W, bias, Y, p, As, Bs, tg, tid, sg);
+}
+
+// ============================================================================
+// 2. Normalization: LayerNorm, RMSNorm (standard & SimpleFold2 QK-norm), ModulateLN
+// ============================================================================
+
+struct NormParams {
+    uint rows;
+    uint dim;
+    float eps;
+    uint flags; // LayerNorm: bit0=has_weight, bit1=has_bias; RMSNorm: bit0=has_weight, bit1=eps_outside_sqrt
+};
+
+kernel void layer_norm(
+    device const float *X [[buffer(0)]],
+    device const float *W [[buffer(1)]],
+    device const float *B [[buffer(2)]],
+    device float *Y [[buffer(3)]],
+    constant NormParams &p [[buffer(4)]],
+    uint row [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint tg_size [[threads_per_threadgroup]]
+) {
+    if (row >= p.rows) return;
+    device const float *xr = X + (ulong)row * p.dim;
+    device float *yr = Y + (ulong)row * p.dim;
+
+    threadgroup float sbuf[32];
+    float sum = 0.0f;
+    for (uint i = tid; i < p.dim; i += tg_size) sum += xr[i];
+    sum = simd_sum(sum);
+    if (tid % 32 == 0) sbuf[tid / 32] = sum;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid < 32) {
+        float v = (tid < (tg_size + 31) / 32) ? sbuf[tid] : 0.0f;
+        sbuf[0] = simd_sum(v);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float mean = sbuf[0] / float(p.dim);
+
+    float vsum = 0.0f;
+    for (uint i = tid; i < p.dim; i += tg_size) {
+        float d = xr[i] - mean;
+        vsum += d * d;
+    }
+    vsum = simd_sum(vsum);
+    if (tid % 32 == 0) sbuf[tid / 32] = vsum;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid < 32) {
+        float v = (tid < (tg_size + 31) / 32) ? sbuf[tid] : 0.0f;
+        sbuf[0] = simd_sum(v);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float inv_std = rsqrt(sbuf[0] / float(p.dim) + p.eps);
+
+    const bool has_w = (p.flags & 1) != 0;
+    const bool has_b = (p.flags & 2) != 0;
+    for (uint i = tid; i < p.dim; i += tg_size) {
+        float v = (xr[i] - mean) * inv_std;
+        if (has_w) v *= W[i];
+        if (has_b) v += B[i];
+        yr[i] = v;
+    }
+}
+
+kernel void rms_norm(
+    device const float *X [[buffer(0)]],
+    device const float *W [[buffer(1)]],
+    device float *Y [[buffer(2)]],
+    constant NormParams &p [[buffer(3)]],
+    uint row [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint tg_size [[threads_per_threadgroup]]
+) {
+    if (row >= p.rows) return;
+    device const float *xr = X + (ulong)row * p.dim;
+    device float *yr = Y + (ulong)row * p.dim;
+
+    threadgroup float sbuf[32];
+    float sq = 0.0f;
+    for (uint i = tid; i < p.dim; i += tg_size) {
+        float v = xr[i];
+        sq += v * v;
+    }
+    sq = simd_sum(sq);
+    if (tid % 32 == 0) sbuf[tid / 32] = sq;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid < 32) {
+        float v = (tid < (tg_size + 31) / 32) ? sbuf[tid] : 0.0f;
+        sbuf[0] = simd_sum(v);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const bool has_w = (p.flags & 1) != 0;
+    const bool eps_out = (p.flags & 2) != 0;
+    const float inv_rms = eps_out
+        ? (1.0f / (sqrt(sbuf[0]) * rsqrt(float(p.dim)) + p.eps))
+        : rsqrt(sbuf[0] / float(p.dim) + p.eps);
+
+    for (uint i = tid; i < p.dim; i += tg_size) {
+        float v = xr[i] * inv_rms;
+        if (has_w) v *= W[i];
+        yr[i] = v;
+    }
+}
+
+// Fused non-affine LayerNorm + AdaLN modulation: Y[r, c] = LN(X[r, c]) * (1 + scale[c]) + shift[c]
+struct ModParams {
+    uint rows;
+    uint dim;
+    float eps;
+    uint shift_off;
+    uint scale_off;
+};
+
+kernel void modulate_ln(
+    device const float *X [[buffer(0)]],
+    device const float *mod [[buffer(1)]],
+    device float *Y [[buffer(2)]],
+    constant ModParams &p [[buffer(3)]],
+    uint row [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint tg_size [[threads_per_threadgroup]]
+) {
+    if (row >= p.rows) return;
+    device const float *xr = X + (ulong)row * p.dim;
+    device float *yr = Y + (ulong)row * p.dim;
+
+    threadgroup float sbuf[32];
+    float sum = 0.0f;
+    for (uint i = tid; i < p.dim; i += tg_size) sum += xr[i];
+    sum = simd_sum(sum);
+    if (tid % 32 == 0) sbuf[tid / 32] = sum;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid < 32) {
+        float v = (tid < (tg_size + 31) / 32) ? sbuf[tid] : 0.0f;
+        sbuf[0] = simd_sum(v);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float mean = sbuf[0] / float(p.dim);
+
+    float vsum = 0.0f;
+    for (uint i = tid; i < p.dim; i += tg_size) {
+        float d = xr[i] - mean;
+        vsum += d * d;
+    }
+    vsum = simd_sum(vsum);
+    if (tid % 32 == 0) sbuf[tid / 32] = vsum;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid < 32) {
+        float v = (tid < (tg_size + 31) / 32) ? sbuf[tid] : 0.0f;
+        sbuf[0] = simd_sum(v);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float inv_std = rsqrt(sbuf[0] / float(p.dim) + p.eps);
+
+    device const float *shift = mod + p.shift_off;
+    device const float *scale = mod + p.scale_off;
+    for (uint i = tid; i < p.dim; i += tg_size) {
+        float n = (xr[i] - mean) * inv_std;
+        yr[i] = n * (1.0f + scale[i]) + shift[i];
+    }
+}
+
+// ============================================================================
+// 3. Elementwise activations & residual ops
+// ============================================================================
+
+inline float silu_f(float x) {
+    return x / (1.0f + exp(-x));
+}
+
+kernel void silu_inplace(
+    device float *X [[buffer(0)]],
+    constant uint &n [[buffer(1)]],
+    uint i [[thread_position_in_grid]]
+) {
+    if (i < n) X[i] = silu_f(X[i]);
+}
+
+// out[i] = silu(a[i]) * b[i]
+kernel void silu_mul(
+    device const float *A [[buffer(0)]],
+    device const float *B [[buffer(1)]],
+    device float *O [[buffer(2)]],
+    constant uint &n [[buffer(3)]],
+    uint i [[thread_position_in_grid]]
+) {
+    if (i < n) O[i] = silu_f(A[i]) * B[i];
+}
+
+// ESMC split-half SwiGLU: X is [rows, 2*H], O is [rows, H], O[r, j] = silu(X[r, j]) * X[r, j + H]
+struct SplitParams { uint rows; uint half_dim; };
+kernel void swiglu_split(
+    device const float *X [[buffer(0)]],
+    device float *O [[buffer(1)]],
+    constant SplitParams &p [[buffer(2)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    const uint j = gid.x, r = gid.y;
+    if (r >= p.rows || j >= p.half_dim) return;
+    const ulong base = (ulong)r * (2 * p.half_dim);
+    O[(ulong)r * p.half_dim + j] = silu_f(X[base + j]) * X[base + p.half_dim + j];
+}
+
+// X[r, c] += gate[c] * Y[r, c]
+struct GateParams { uint rows; uint dim; uint gate_off; };
+kernel void gated_add(
+    device float *X [[buffer(0)]],
+    device const float *Y [[buffer(1)]],
+    device const float *mod [[buffer(2)]],
+    constant GateParams &p [[buffer(3)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    const uint c = gid.x, r = gid.y;
+    if (r >= p.rows || c >= p.dim) return;
+    const ulong idx = (ulong)r * p.dim + c;
+    X[idx] += mod[p.gate_off + c] * Y[idx];
+}
+
+// X[i] += alpha * Y[i]
+struct ScaleAddParams { uint n; float alpha; };
+kernel void add_scaled(
+    device float *X [[buffer(0)]],
+    device const float *Y [[buffer(1)]],
+    constant ScaleAddParams &p [[buffer(2)]],
+    uint i [[thread_position_in_grid]]
+) {
+    if (i < p.n) X[i] += p.alpha * Y[i];
+}
+
+// Clip in-place to [-limit, +limit]
+struct ClipParams { uint n; float limit; };
+kernel void clip_inplace(
+    device float *X [[buffer(0)]],
+    constant ClipParams &p [[buffer(1)]],
+    uint i [[thread_position_in_grid]]
+) {
+    if (i < p.n) X[i] = clamp(X[i], -p.limit, p.limit);
+}
+
+// ============================================================================
+// 4. Rotary Position Embeddings (1D half-split for ESMC/E1 & N-dim interleaved for SimpleFold2)
+// ============================================================================
+
+// ESMC / E1 1D RoPE on X[L, H, D] in-place.
+// cos_tab, sin_tab are [L, D] (pre-indexed by position_ids).
+// rotate_half: first half uses -second half, second half uses +first half.
+struct Rope1DParams { uint L; uint H; uint D; };
+kernel void rope_1d(
+    device float *X [[buffer(0)]],
+    device const float *cos_tab [[buffer(1)]],
+    device const float *sin_tab [[buffer(2)]],
+    constant Rope1DParams &p [[buffer(3)]],
+    uint3 gid [[thread_position_in_grid]]
+) {
+    const uint j = gid.x; // 0 .. D/2 - 1
+    const uint h = gid.y;
+    const uint l = gid.z;
+    const uint half_d = p.D / 2;
+    if (j >= half_d || h >= p.H || l >= p.L) return;
+    const ulong base = ((ulong)l * p.H + h) * p.D;
+    const float x1 = X[base + j];
+    const float x2 = X[base + j + half_d];
+    const float c1 = cos_tab[(ulong)l * p.D + j];
+    const float s1 = sin_tab[(ulong)l * p.D + j];
+    const float c2 = cos_tab[(ulong)l * p.D + j + half_d];
+    const float s2 = sin_tab[(ulong)l * p.D + j + half_d];
+    X[base + j]          = x1 * c1 - x2 * s1;
+    X[base + j + half_d] = x2 * c2 + x1 * s2;
+}
+
+// SimpleFold2 NDimRoPE on packed QKV[L, 3, H, D] (or separate Q/K[L, H, D]):
+// Interleaved even/odd pairs: (even*c - odd*s, even*s + odd*c).
+// cos_tab, sin_tab are [L, D/2].
+struct RopeNDParams { uint L; uint H; uint D; uint qkv_stride; uint qkv_off; };
+kernel void rope_nd(
+    device float *X [[buffer(0)]],
+    device const float *cos_tab [[buffer(1)]],
+    device const float *sin_tab [[buffer(2)]],
+    constant RopeNDParams &p [[buffer(3)]],
+    uint3 gid [[thread_position_in_grid]]
+) {
+    const uint pair = gid.x; // 0 .. D/2 - 1
+    const uint h = gid.y;
+    const uint l = gid.z;
+    const uint half_d = p.D / 2;
+    if (pair >= half_d || h >= p.H || l >= p.L) return;
+    const ulong base = (ulong)l * p.qkv_stride + p.qkv_off + (ulong)h * p.D + pair * 2;
+    const float even = X[base];
+    const float odd  = X[base + 1];
+    const float c = cos_tab[(ulong)l * half_d + pair];
+    const float s = sin_tab[(ulong)l * half_d + pair];
+    X[base]     = even * c - odd * s;
+    X[base + 1] = even * s + odd * c;
+}
+
+// Split packed QKV[L, 3 * C] into separate Q[L, C], K[L, C], V[L, C].
+struct SplitQkvParams { uint L; uint C; };
+kernel void split_qkv(
+    device const float *QKV [[buffer(0)]],
+    device float *Q [[buffer(1)]],
+    device float *K [[buffer(2)]],
+    device float *V [[buffer(3)]],
+    constant SplitQkvParams &p [[buffer(4)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    const uint c = gid.x, l = gid.y;
+    if (l >= p.L || c >= p.C) return;
+    const ulong src = (ulong)l * (3 * p.C);
+    const ulong dst = (ulong)l * p.C + c;
+    Q[dst] = QKV[src + c];
+    K[dst] = QKV[src + p.C + c];
+    V[dst] = QKV[src + 2 * p.C + c];
+}
+
+// ============================================================================
+// 5. Online-softmax Scaled Dot-Product Attention (Global + Block-Local Window)
+//    Layout: Q[L, H_q, D], K[L, H_kv, D], V[L, H_kv, D], O[L, H_q, D].
+//    1 SIMD group (32 threads) per (query row l, head h). O(1) extra memory!
+// ============================================================================
+
+struct SdpaParams {
+    uint L;
+    uint H_q;
+    uint H_kv;
+    uint D;
+    float scale;
+    uint has_mask;   // 1 = u8 mask[L * L] (1 = keep, 0 = mask out)
+    uint n_queries;  // >0 enables SimpleFold2 block-local windowing
+    uint n_keys;
+};
+
+kernel void sdpa(
+    device const float *Q [[buffer(0)]],
+    device const float *K [[buffer(1)]],
+    device const float *V [[buffer(2)]],
+    device const uchar *mask [[buffer(3)]],
+    device float *O [[buffer(4)]],
+    constant SdpaParams &p [[buffer(5)]],
+    uint2 tg [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_threadgroup]]
+) {
+    const uint l = tg.x;
+    const uint h = tg.y;
+    if (l >= p.L || h >= p.H_q) return;
+
+    const uint h_kv = h / (p.H_q / p.H_kv);
+    const ulong q_base = ((ulong)l * p.H_q + h) * p.D;
+
+    // Supports head_dim up to 256 (8 registers/lane * 32 lanes).
+    float q_reg[8];
+    float acc[8];
+    const uint chunks = (p.D + 31) / 32;
+    for (uint c = 0; c < chunks; c++) {
+        const uint d = lane + c * 32;
+        q_reg[c] = (d < p.D) ? Q[q_base + d] : 0.0f;
+        acc[c] = 0.0f;
+    }
+
+    uint k_lo = 0;
+    uint k_hi = p.L;
+    if (p.n_queries > 0) {
+        const int block_start = int((l / p.n_queries) * p.n_queries);
+        const int off_lo = int((p.n_keys - p.n_queries) / 2);
+        const int off_hi = int((p.n_queries + p.n_keys) / 2);
+        k_lo = uint(max(0, block_start - off_lo));
+        k_hi = uint(min(int(p.L), block_start + off_hi));
+    }
+
+    float m_i = -INFINITY;
+    float l_i = 0.0f;
+
+    for (uint k = k_lo; k < k_hi; k++) {
+        if (p.has_mask && mask[(ulong)l * p.L + k] == 0) continue;
+        const ulong kv_base = ((ulong)k * p.H_kv + h_kv) * p.D;
+        float partial = 0.0f;
+        for (uint c = 0; c < chunks; c++) {
+            const uint d = lane + c * 32;
+            if (d < p.D) partial += q_reg[c] * K[kv_base + d];
+        }
+        const float score = simd_sum(partial) * p.scale;
+        const float m_new = max(m_i, score);
+        const float alpha = (m_i == -INFINITY) ? 0.0f : exp(m_i - m_new);
+        const float prob = exp(score - m_new);
+        l_i = l_i * alpha + prob;
+        for (uint c = 0; c < chunks; c++) {
+            const uint d = lane + c * 32;
+            if (d < p.D) acc[c] = acc[c] * alpha + prob * V[kv_base + d];
+        }
+        m_i = m_new;
+    }
+
+    const float inv_l = (l_i > 0.0f) ? (1.0f / l_i) : 0.0f;
+    for (uint c = 0; c < chunks; c++) {
+        const uint d = lane + c * 32;
+        if (d < p.D) O[q_base + d] = acc[c] * inv_l;
+    }
+}
+
+// ============================================================================
+// 6. SimpleFold2 / PLM helper kernels: Embed, Gather, Pool, Fourier, Concat
+// ============================================================================
+
+struct GatherParams { uint n_out; uint dim; };
+
+// out[i, d] = src[idx[i], d]
+kernel void gather_rows(
+    device const float *src [[buffer(0)]],
+    device const uint *idx [[buffer(1)]],
+    device float *out [[buffer(2)]],
+    constant GatherParams &p [[buffer(3)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    const uint d = gid.x, i = gid.y;
+    if (i >= p.n_out || d >= p.dim) return;
+    out[(ulong)i * p.dim + d] = src[(ulong)idx[i] * p.dim + d];
+}
+
+// Atom-to-token weighted mean pooling: out[t, d] = sum_a src[pool_idx[t, a], d] * pool_w[t, a]
+struct PoolParams { uint n_tokens; uint max_atoms; uint dim; };
+kernel void pool_tokens(
+    device const float *src [[buffer(0)]],
+    device const uint *pool_idx [[buffer(1)]],
+    device const float *pool_w [[buffer(2)]],
+    device float *out [[buffer(3)]],
+    constant PoolParams &p [[buffer(4)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    const uint d = gid.x, t = gid.y;
+    if (t >= p.n_tokens || d >= p.dim) return;
+    float acc = 0.0f;
+    const ulong row = (ulong)t * p.max_atoms;
+    for (uint a = 0; a < p.max_atoms; a++) {
+        const float w = pool_w[row + a];
+        if (w != 0.0f) acc += src[(ulong)pool_idx[row + a] * p.dim + d] * w;
+    }
+    out[(ulong)t * p.dim + d] = acc;
+}
+
+// FourierEncoding: pos[N, in_dim], freqs[num_freqs] -> out[N, in_dim * 2 * num_freqs]
+// Layout per axis a: [sin(pos*f_0)..sin(pos*f_{F-1}), cos(pos*f_0)..cos(pos*f_{F-1})]
+struct FourierParams { uint N; uint in_dim; uint num_freqs; uint out_stride; uint out_off; };
+kernel void fourier_encode(
+    device const float *pos [[buffer(0)]],
+    device const float *freqs [[buffer(1)]],
+    device float *out [[buffer(2)]],
+    constant FourierParams &p [[buffer(3)]],
+    uint3 gid [[thread_position_in_grid]]
+) {
+    const uint f = gid.x;
+    const uint a = gid.y;
+    const uint n = gid.z;
+    if (f >= p.num_freqs || a >= p.in_dim || n >= p.N) return;
+    const float angle = pos[(ulong)n * p.in_dim + a] * freqs[f];
+    const ulong base = (ulong)n * p.out_stride + p.out_off + (ulong)a * (2 * p.num_freqs);
+    out[base + f]               = sin(angle);
+    out[base + p.num_freqs + f] = cos(angle);
+}
+
+// Copy rows with column offset: dst[r, dst_off + c] = src[r, src_off + c]
+struct CopyColsParams { uint rows; uint cols; uint src_stride; uint src_off; uint dst_stride; uint dst_off; };
+kernel void copy_cols(
+    device const float *src [[buffer(0)]],
+    device float *dst [[buffer(1)]],
+    constant CopyColsParams &p [[buffer(2)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    const uint c = gid.x, r = gid.y;
+    if (r >= p.rows || c >= p.cols) return;
+    dst[(ulong)r * p.dst_stride + p.dst_off + c] = src[(ulong)r * p.src_stride + p.src_off + c];
+}
