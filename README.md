@@ -1,6 +1,6 @@
 # zfold
 
-Standalone multi-model biomolecular structure prediction & equilibrium ensemble engine written in **pure Zig 0.17.1 + native Apple Metal GPU**, with **zero Python, PyTorch, MLX, RDKit, or Xcode CLI dependencies** at runtime.
+Standalone multi-model biomolecular structure prediction & equilibrium ensemble engine written in **pure Zig 0.17.1 + native Apple Metal GPU & cross-platform multi-threaded SIMD CPU** (`--device auto|metal|cpu`, macOS & Linux `x86_64`/`aarch64`), with **zero Python, PyTorch, MLX, RDKit, or Xcode CLI dependencies** at runtime.
 
 ### Supported Models
 
@@ -43,8 +43,8 @@ Everything runs inside a single native Zig binary (`~1.5 MB`), with `zchem` as i
    - Standalone 36-layer `ESM2-3B` (`C=2560, H=40, D=64`, split-half RoPE, exact GELU) + `FeatureEmbedding` (`ATOM`, `ATOM_PAIR`, `TOKEN`, `TOKEN_PAIR`, `MSA` + ligand bond projection) + `TokenEmbedder` (3-block parallel `AtomTransformer` with same-ref-space mask) + recycled Trunk (4-block `MSAModule` with 8-head 8×8 OPM & outer residual + 48-block parallel `PairformerStack`) + 16-block `DiffusionModule` (2nd-order Heun EDM sampler) + 4-block `ConfidenceHead` (ATOM37 per-atom `pLDDT`, `PAE`, `pTM`, `ipTM`).
 9. **SimpleFold2 Stack** (`src/e1.zig`, `src/esmc.zig`, `src/sf2.zig`, `src/confidence.zig`)
    - Profluent-Bio `E1-600M` (30 layers), Biohub `ESMC-6B` (80 layers, 6-shard `mmap`), `BioMoleculeFlowTransformer` (`155m..3b`), and `SimpleFold2-Confidence`.
-10. **Native Apple Metal Compute Engine & Fused Q8/Q4 Quantization** (`src/metal.zig`, `src/gpu.zig`, `src/shaders/ops.metal`, `src/safetensors.zig`)
-    - Runtime `dlopen` of `Metal.framework` + embedded MSL 3.1 kernels (`fastMathEnabled = false`, native `bfloat`).
+10. **Native Apple Metal & Cross-Platform SIMD CPU Compute Engine + Fused Q8/Q4 Quantization** (`src/metal.zig`, `src/cpu_ops.zig`, `src/gpu.zig`, `src/shaders/ops.metal`, `src/safetensors.zig`)
+    - Runtime `dlopen` of `Metal.framework` + embedded MSL 3.1 kernels (`fastMathEnabled = false`, native `bfloat`), plus a complete **cross-platform multi-threaded SIMD CPU backend (`--device auto|metal|cpu`, `--threads N`)** covering all 74 compute ops with a persistent spin-then-futex thread pool, register-blocked SIMD `F32`/`BF16`/`Q8`/`Q4` GEMMs (plus automatic macOS Accelerate AMX `cblas_sgemm` acceleration), and zero-overhead `auto` fallback on Linux `x86_64` / `aarch64`.
     - Hardware-accelerated `simdgroup_bfloat8x8` (BF16) / `simdgroup_float8x8` (FP32) tiled GEMMs (`BM=64, BN=64, BK=32` + specialized small-M `16×32` tile, `float4` loads, hardware-transposed `simdgroup_load`, direct `simdgroup_store`), **fused on-the-fly dequantizing Q8 (`G=32` & `colabfold-metal`-compatible per-channel INT8) and Q4 (`G=32` affine `half2` INT4) `simdgroup_bfloat8x8` GEMMs** (`--q8`, `--q4`, plus auto-detected pre-quantized `.safetensors`), **FlashAttention-2 `simdgroup_float8x8` MMA** (`BQ=32, BK=32`, `D ≤ 64`) for `TriAttn`, AF2 MSA Row/Col Attention, Pair-Biased Gated SDPA, and `W=32/H=128` Windowed Atom SDPA, `16×16×16` SMEM + `4×4` register-blocked `TriMul` (separate & packed), `simdgroup_float8x8` MMA `OuterProductMean` (`32×32` & Chai-1 8-head `8×8`), tiled SMEM MSA `PairWeightedAveraging`, single-pass register-cached `LayerNorm` / `RMSNorm` / `ModulateLN`, and 8-thread NEON SIMD `safetensors` weight loading.
 11. **Biomolecular Structure Output** (`src/cif_writer.zig`, `src/af2.zig`)
    - Writes standard mmCIF (`.cif`) or PDB (`.pdb`) all-atom coordinates for proteins (`ATOM`), DNA/RNA (`ATOM` with `DA/DG/DC/DT/A/G/C/U`), and small-molecule ligands (`HETATM` with element symbols and per-atom pLDDT B-factors).
@@ -198,6 +198,20 @@ Screen a fixed receptor target (`--sequence`/`--fasta` + optional `--msa`, `--dn
 - **Pure-Zig `.safetensors` Embedding Export & Trunk Caching (`src/embeddings.zig`, `src/safetensors.zig`)**:
   - `--save-emb out.safetensors` & `--embed-only` (skipping Diffusion / Structure Module / Confidence) across all 9 folding models with configurable `--emb-dtype f32|bf16|f16` and `--no-pair-emb` (`AF3 1UBQ` BF16 `322 ms` trunk -> `1.57 MiB`; `Boltz-2 1UBQ` F16 `407 ms` trunk -> `3.00 MiB`; `OpenFold 1UBQ` Q8 `--no-pair-emb` -> `192 KiB` in `0.86 s`).
   - `--load-emb trunk.safetensors` on `af3`, `boltz2`, `protenix2`, `chai1`: skips the entire 48–64 block Pairformer trunk and runs Diffusion + Confidence in `< 1 s` (`AF3 1UBQ`: `pLDDT=90.08, pTM=0.8323` in `0.93 s`; `Boltz-2 1UBQ`: `pLDDT=91.41, pTM=0.8920` in `1.23 s`).
+
+### 12. Cross-Platform Pure-Zig SIMD CPU Backend (`--device cpu`, `--threads N`) & Linux Support
+
+Every model in `zfold` (all 9 folding architectures + 3 standalone PLMs + `--inpaint` / `--restraints` / `--symmetry` / `--affinity` / `--screen` / `--embed-only`) runs natively on CPU (`src/cpu_ops.zig`) with zero Metal calls and cross-compiles cleanly to **`x86_64-linux-gnu`** and **`aarch64-linux-gnu`** (`--device auto` picks Metal on Apple Silicon and CPU automatically on Linux).
+
+| Model & Target (Apple M5 Ultra, 30 CPU threads) | Precision | Metal Wall | **CPU Wall** | **CPU vs Metal Parity** |
+|---|---|---:|---:|---|
+| **OpenFold** (`1L2Y`, `r=1`) | FP32 / Q8 | `0.60 s` | **`0.97 s`** (`876 ms` fold) | FP32 raw Cα RMSD **`0.00022 Å`**, Q8 `dRMSD 0.0040 Å` (`pLDDT 81.26 vs 81.30`) |
+| **E1-600M** (`1UBQ`, `L=76`, `--embed-only`) | Q8 | `0.20 s` | **`0.42 s`** (`274 ms` infer) | `single cos = 0.999989`, `pooled cos = 0.999997` |
+| **SimpleFold2-155M** (`1L2Y`, 50 steps) | Q8 | `8.01 s` (cold) | **`4.04 s`** (`E1 113ms + ESMC-6B 627ms + SF2 1.55s`) | Exact flow parity |
+| **SimpleFold2-155M** (`1UBQ`, `L=76`, 50 steps) | Q8 | `2.40 s` | **`6.67 s`** (`E1 274ms + ESMC-6B 1.83s + SF2 2.82s`) | **`dRMSD = 0.0119 Å`** |
+| **Boltz-2** (`1L2Y`, `r=1`, 50 steps) | Q8 | `2.63 s` | **`5.90 s`** (`trunk 828ms + diff 4.73s + conf 46ms`) | **`dRMSD = 0.0201 Å`**, `pLDDT 89.61 vs 89.57`, `score 0.8026 vs 0.8022` |
+| **AlphaFold 3** (`1L2Y`, `r=1`, 50 steps) | Q4 (`222 MiB`) | `1.46 s` | **`5.53 s`** (`trunk 648ms + diff 4.66s`) | **`dRMSD = 0.0302 Å`**, `pLDDT 93.45 vs 93.41` |
+| **`zfixer --loop-engine zfold`** (`1UBQ` 8-aa gap, 100% CPU) | `155m` / `boltz2` Q8 | — | **`14.2 s`** (`155m`) / **`21.3 s`** (`boltz2`) | 76/76 residues rebuilt, `max Cα–Cα = 3.95 Å`, zero GPU required |
 - **Standalone Metal PLMs (`--model esmc|esm2|e1`) & 1×-Load FASTA Batch (`--embed-batch seqs.fasta`)**:
   - Run `ESMC-6B`, `ESM2-3B`, or `E1-600M` directly on Apple Metal (`--bf16`/`--q8`/`--q4`) for per-residue `[L, D]` + mean-pooled `[D]` embeddings, or batch-extract FASTA libraries with 1× weight load (`ESM2-3B Q8`: **54–76 ms / seq**; `E1-600M`: **27–43 ms / seq**; `AF3 --no-pair-emb`: **103–156 ms / seq**).
 - **Native Boltz-2 `ContactConditioning` & Universal `--pocket` / `--contact` Steering**:

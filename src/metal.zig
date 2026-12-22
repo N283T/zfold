@@ -65,6 +65,7 @@ fn load() ?*const Runtime {
 }
 
 fn loadNow() ?Runtime {
+    if (comptime !enabled) return null;
     const objc = std.c.dlopen("/usr/lib/libobjc.A.dylib", .{ .LAZY = true }) orelse return null;
     _ = std.c.dlopen("/System/Library/Frameworks/Foundation.framework/Foundation", .{ .LAZY = true }) orelse return null;
     const mtl = std.c.dlopen("/System/Library/Frameworks/Metal.framework/Metal", .{ .LAZY = true }) orelse return null;
@@ -103,21 +104,25 @@ pub fn class(comptime name: [:0]const u8) ?Id {
 }
 
 pub fn release(obj: Id) void {
+    if (comptime !enabled) return;
     send(fn (Id, Sel) callconv(.c) void)(obj, sel("release"));
 }
 
 fn nsText(s: ?Id) []const u8 {
+    if (comptime !enabled) return "";
     const obj = s orelse return "";
     const p = send(fn (Id, Sel) callconv(.c) ?[*:0]const u8)(obj, sel("UTF8String")) orelse return "";
     return std.mem.span(p);
 }
 
 fn nsString(text: [*:0]const u8) ?Id {
+    if (comptime !enabled) return null;
     const cls = class("NSString") orelse return null;
     return send(fn (Id, Sel, [*:0]const u8) callconv(.c) ?Id)(cls, sel("stringWithUTF8String:"), text);
 }
 
 fn errorText(err: ?Id) []const u8 {
+    if (comptime !enabled) return "";
     const e = err orelse return "no error object";
     return nsText(send(fn (Id, Sel) callconv(.c) ?Id)(e, sel("localizedDescription")));
 }
@@ -127,28 +132,41 @@ pub const AutoreleasePool = struct {
 
     pub fn push() AutoreleasePool {
         if (comptime !enabled) return .{ .token = null };
+        if (runtime_once.load(.acquire) != 2) return .{ .token = null };
         return .{ .token = rt().pool_push() };
     }
 
     pub fn pop(self: AutoreleasePool) void {
         if (comptime !enabled) return;
-        rt().pool_pop(self.token);
+        if (self.token) |tok| rt().pool_pop(tok);
     }
 };
 
 pub const Buffer = struct {
-    obj: Id,
+    obj: ?Id = null,
     ptr: [*]u8,
     len: usize,
     base_off: usize = 0,
+    cpu_alloc_len: usize = 0,
 
     pub fn deinit(self: Buffer) void {
-        release(self.obj);
+        if (self.obj) |o| {
+            if (comptime enabled) release(o);
+        } else if (self.cpu_alloc_len > 0) {
+            const aligned_ptr: [*]align(64) u8 = @alignCast(self.ptr);
+            std.heap.smp_allocator.free(aligned_ptr[0..self.cpu_alloc_len]);
+        }
     }
 
     pub fn sub(self: Buffer, byte_off: usize, len: usize) Buffer {
         std.debug.assert(byte_off + len <= self.len);
-        return .{ .obj = self.obj, .ptr = self.ptr + byte_off, .len = len, .base_off = self.base_off + byte_off };
+        return .{
+            .obj = self.obj,
+            .ptr = self.ptr + byte_off,
+            .len = len,
+            .base_off = self.base_off + byte_off,
+            .cpu_alloc_len = 0,
+        };
     }
 
     pub fn slice(self: Buffer, comptime T: type) []T {
@@ -162,23 +180,52 @@ pub const Buffer = struct {
 };
 
 pub const Pipeline = struct {
-    obj: Id,
-    max_threads: usize,
-    simd_width: usize,
+    obj: ?Id = null,
+    max_threads: usize = 0,
+    simd_width: usize = 0,
 
     pub fn deinit(self: Pipeline) void {
-        release(self.obj);
+        if (self.obj) |o| {
+            if (comptime enabled) release(o);
+        }
     }
 };
 
 pub const Device = struct {
-    obj: Id,
-    queue: Id,
-    library: Id,
+    obj: ?Id = null,
+    queue: ?Id = null,
+    library: ?Id = null,
+    is_cpu: bool = false,
+    cpu_threads: usize = 1,
     name_buf: [128]u8 = undefined,
     name_len: usize = 0,
     max_buffer: usize,
     working_set: usize,
+
+    pub fn openCpu(requested_threads: usize) Device {
+        const hw = std.Thread.getCpuCount() catch 1;
+        const n_threads: usize = if (requested_threads > 0)
+            @max(@as(usize, 1), @min(requested_threads, @as(usize, 64)))
+        else
+            @max(@as(usize, 1), @min(hw, @as(usize, 32)));
+        var self: Device = .{
+            .obj = null,
+            .queue = null,
+            .library = null,
+            .is_cpu = true,
+            .cpu_threads = n_threads,
+            .max_buffer = std.math.maxInt(usize) / 2,
+            .working_set = 0,
+        };
+        const arch_label: []const u8 = switch (builtin.cpu.arch) {
+            .aarch64 => "aarch64 NEON",
+            .x86_64 => "x86_64 SIMD",
+            else => @tagName(builtin.cpu.arch),
+        };
+        const s = std.fmt.bufPrint(&self.name_buf, "CPU ({s}, {d} threads)", .{ arch_label, n_threads }) catch self.name_buf[0..];
+        self.name_len = s.len;
+        return self;
+    }
 
     pub fn open(source: [:0]const u8, diag: *Diag) Error!Device {
         if (comptime !enabled) {
@@ -202,8 +249,9 @@ pub const Device = struct {
         const family_ok = send(fn (Id, Sel, isize) callconv(.c) bool)(dev, sel("supportsFamily:"), 1007);
         var self: Device = .{
             .obj = dev,
-            .queue = undefined,
-            .library = undefined,
+            .queue = null,
+            .library = null,
+            .is_cpu = false,
             .max_buffer = send(fn (Id, Sel) callconv(.c) usize)(dev, sel("maxBufferLength")),
             .working_set = @intCast(send(fn (Id, Sel) callconv(.c) u64)(dev, sel("recommendedMaxWorkingSetSize"))),
         };
@@ -215,11 +263,12 @@ pub const Device = struct {
             return error.MetalUnavailable;
         }
 
-        self.queue = send(fn (Id, Sel) callconv(.c) ?Id)(dev, sel("newCommandQueue")) orelse {
+        const queue = send(fn (Id, Sel) callconv(.c) ?Id)(dev, sel("newCommandQueue")) orelse {
             diag.set("cannot create Metal command queue", .{});
             return error.MetalUnavailable;
         };
-        errdefer release(self.queue);
+        self.queue = queue;
+        errdefer release(queue);
 
         const opts_cls = class("MTLCompileOptions") orelse return error.MetalUnavailable;
         const opts = send(fn (Id, Sel) callconv(.c) ?Id)(send(fn (Id, Sel) callconv(.c) ?Id)(opts_cls, sel("alloc")).?, sel("init")) orelse return error.MetalUnavailable;
@@ -243,10 +292,14 @@ pub const Device = struct {
     }
 
     pub fn deinit(self: *Device) void {
+        if (self.is_cpu) {
+            self.* = undefined;
+            return;
+        }
         if (comptime !enabled) return;
-        release(self.library);
-        release(self.queue);
-        release(self.obj);
+        if (self.library) |lib| release(lib);
+        if (self.queue) |q| release(q);
+        if (self.obj) |o| release(o);
         self.* = undefined;
     }
 
@@ -255,22 +308,24 @@ pub const Device = struct {
     }
 
     pub fn allocatedBytes(self: *const Device) usize {
+        if (self.is_cpu) return 0;
         if (comptime !enabled) return 0;
-        return send(fn (Id, Sel) callconv(.c) usize)(self.obj, sel("currentAllocatedSize"));
+        return send(fn (Id, Sel) callconv(.c) usize)(self.obj.?, sel("currentAllocatedSize"));
     }
 
     pub fn pipeline(self: *Device, comptime kernel: [:0]const u8, diag: *Diag) Error!Pipeline {
+        if (self.is_cpu) return .{};
         if (comptime !enabled) return error.MetalUnavailable;
         const pool = AutoreleasePool.push();
         defer pool.pop();
         const fname = nsString(kernel.ptr) orelse return error.PipelineFailed;
-        const func = send(fn (Id, Sel, Id) callconv(.c) ?Id)(self.library, sel("newFunctionWithName:"), fname) orelse {
+        const func = send(fn (Id, Sel, Id) callconv(.c) ?Id)(self.library.?, sel("newFunctionWithName:"), fname) orelse {
             diag.set("Metal kernel '{s}' not found", .{kernel});
             return error.PipelineFailed;
         };
         defer release(func);
         var err: ?Id = null;
-        const p = send(fn (Id, Sel, Id, *?Id) callconv(.c) ?Id)(self.obj, sel("newComputePipelineStateWithFunction:error:"), func, &err) orelse {
+        const p = send(fn (Id, Sel, Id, *?Id) callconv(.c) ?Id)(self.obj.?, sel("newComputePipelineStateWithFunction:error:"), func, &err) orelse {
             diag.set("cannot create pipeline '{s}': {s}", .{ kernel, errorText(err) });
             return error.PipelineFailed;
         };
@@ -281,16 +336,24 @@ pub const Device = struct {
         };
     }
 
-    /// Allocate a shared (CPU+GPU unified memory) buffer of `len` bytes without zero-initializing
-    /// (for weight tensors overwritten immediately after allocation).
+    /// Allocate a shared (CPU+GPU unified memory) or 64-byte aligned CPU buffer of `len` bytes
+    /// without zero-initializing (for weight tensors overwritten immediately after allocation).
     pub fn bufferUninit(self: *Device, len: usize, diag: *Diag) Error!Buffer {
+        if (self.is_cpu) {
+            const n = @max(len, 64);
+            const mem = std.heap.smp_allocator.alignedAlloc(u8, .@"64", n) catch {
+                diag.set("cannot allocate CPU buffer of {d} bytes", .{n});
+                return error.GpuOutOfMemory;
+            };
+            return .{ .obj = null, .ptr = mem.ptr, .len = n, .base_off = 0, .cpu_alloc_len = n };
+        }
         if (comptime !enabled) return error.MetalUnavailable;
         const n = @max(len, 16);
         if (n > self.max_buffer) {
             diag.set("buffer of {d} bytes exceeds maxBufferLength ({d})", .{ n, self.max_buffer });
             return error.GpuOutOfMemory;
         }
-        const obj = send(fn (Id, Sel, usize, usize) callconv(.c) ?Id)(self.obj, sel("newBufferWithLength:options:"), n, 0) orelse {
+        const obj = send(fn (Id, Sel, usize, usize) callconv(.c) ?Id)(self.obj.?, sel("newBufferWithLength:options:"), n, 0) orelse {
             diag.set("cannot allocate Metal buffer of {d} bytes", .{n});
             return error.GpuOutOfMemory;
         };
@@ -301,14 +364,14 @@ pub const Device = struct {
         return .{ .obj = obj, .ptr = p, .len = n };
     }
 
-    /// Allocate a shared (CPU+GPU unified memory) buffer of `len` bytes, zero-initialized.
+    /// Allocate a shared or CPU buffer of `len` bytes, zero-initialized.
     pub fn buffer(self: *Device, len: usize, diag: *Diag) Error!Buffer {
         const b = try self.bufferUninit(len, diag);
         @memset(b.ptr[0..b.len], 0);
         return b;
     }
 
-    /// Allocate a shared buffer initialized from `src` bytes.
+    /// Allocate a shared or CPU buffer initialized from `src` bytes.
     pub fn bufferWithBytes(self: *Device, src: []const u8, diag: *Diag) Error!Buffer {
         const b = try self.buffer(src.len, diag);
         if (src.len > 0) @memcpy(b.ptr[0..src.len], src);
@@ -316,8 +379,9 @@ pub const Device = struct {
     }
 
     pub fn commandBuffer(self: *Device, diag: *Diag) Error!CommandBuffer {
+        if (self.is_cpu) return .{ .obj = null };
         if (comptime !enabled) return error.MetalUnavailable;
-        const cb = send(fn (Id, Sel) callconv(.c) ?Id)(self.queue, sel("commandBufferWithUnretainedReferences")) orelse {
+        const cb = send(fn (Id, Sel) callconv(.c) ?Id)(self.queue.?, sel("commandBufferWithUnretainedReferences")) orelse {
             diag.set("cannot create Metal command buffer", .{});
             return error.GpuCommandFailed;
         };
@@ -326,12 +390,14 @@ pub const Device = struct {
 };
 
 pub const CommandBuffer = struct {
-    obj: Id,
+    obj: ?Id = null,
 
     pub const Status = enum(usize) { not_enqueued = 0, enqueued = 1, committed = 2, scheduled = 3, completed = 4, @"error" = 5, _ };
 
     pub fn encoder(self: CommandBuffer, diag: *Diag) Error!Encoder {
-        const e = send(fn (Id, Sel) callconv(.c) ?Id)(self.obj, sel("computeCommandEncoder")) orelse {
+        const o = self.obj orelse return .{ .obj = null };
+        if (comptime !enabled) return .{ .obj = null };
+        const e = send(fn (Id, Sel) callconv(.c) ?Id)(o, sel("computeCommandEncoder")) orelse {
             diag.set("cannot create Metal compute encoder", .{});
             return error.GpuCommandFailed;
         };
@@ -339,18 +405,24 @@ pub const CommandBuffer = struct {
     }
 
     pub fn commit(self: CommandBuffer) void {
-        send(fn (Id, Sel) callconv(.c) void)(self.obj, sel("commit"));
+        const o = self.obj orelse return;
+        if (comptime !enabled) return;
+        send(fn (Id, Sel) callconv(.c) void)(o, sel("commit"));
     }
 
     pub fn status(self: CommandBuffer) Status {
-        return @fromBackingInt(@intCast(send(fn (Id, Sel) callconv(.c) usize)(self.obj, sel("status"))));
+        const o = self.obj orelse return .completed;
+        if (comptime !enabled) return .completed;
+        return @fromBackingInt(@intCast(send(fn (Id, Sel) callconv(.c) usize)(o, sel("status"))));
     }
 
     pub fn wait(self: CommandBuffer, diag: *Diag) Error!void {
-        send(fn (Id, Sel) callconv(.c) void)(self.obj, sel("waitUntilCompleted"));
+        const o = self.obj orelse return;
+        if (comptime !enabled) return;
+        send(fn (Id, Sel) callconv(.c) void)(o, sel("waitUntilCompleted"));
         const st = self.status();
         if (st == .completed) return;
-        const err = send(fn (Id, Sel) callconv(.c) ?Id)(self.obj, sel("error"));
+        const err = send(fn (Id, Sel) callconv(.c) ?Id)(o, sel("error"));
         const code: isize = if (err) |e| send(fn (Id, Sel) callconv(.c) isize)(e, sel("code")) else 0;
         diag.set("Metal command buffer failed (status {d}, code {d}: {s})", .{ @backingInt(st), code, errorText(err) });
         return error.GpuCommandFailed;
@@ -358,20 +430,26 @@ pub const CommandBuffer = struct {
 };
 
 pub const Encoder = struct {
-    obj: Id,
+    obj: ?Id = null,
 
     pub fn setPipeline(self: *const Encoder, p: Pipeline) void {
-        send(fn (Id, Sel, Id) callconv(.c) void)(self.obj, sel("setComputePipelineState:"), p.obj);
+        const o = self.obj orelse return;
+        if (comptime !enabled) return;
+        send(fn (Id, Sel, Id) callconv(.c) void)(o, sel("setComputePipelineState:"), p.obj.?);
     }
 
     pub fn setBuffer(self: *const Encoder, b: Buffer, offset: usize, index: usize) void {
+        const o = self.obj orelse return;
+        if (comptime !enabled) return;
         std.debug.assert(offset <= b.len);
-        send(fn (Id, Sel, Id, usize, usize) callconv(.c) void)(self.obj, sel("setBuffer:offset:atIndex:"), b.obj, b.base_off + offset, index);
+        send(fn (Id, Sel, Id, usize, usize) callconv(.c) void)(o, sel("setBuffer:offset:atIndex:"), b.obj.?, b.base_off + offset, index);
     }
 
     pub fn setBytes(self: *const Encoder, raw: []const u8, index: usize) void {
+        const o = self.obj orelse return;
+        if (comptime !enabled) return;
         std.debug.assert(raw.len <= 4096);
-        send(fn (Id, Sel, *const anyopaque, usize, usize) callconv(.c) void)(self.obj, sel("setBytes:length:atIndex:"), raw.ptr, raw.len, index);
+        send(fn (Id, Sel, *const anyopaque, usize, usize) callconv(.c) void)(o, sel("setBytes:length:atIndex:"), raw.ptr, raw.len, index);
     }
 
     pub fn setValue(self: *const Encoder, val: anytype, index: usize) void {
@@ -379,15 +457,21 @@ pub const Encoder = struct {
     }
 
     pub fn dispatchGroups(self: *const Encoder, groups: Size, threads: Size) void {
-        send(fn (Id, Sel, Size, Size) callconv(.c) void)(self.obj, sel("dispatchThreadgroups:threadsPerThreadgroup:"), groups, threads);
+        const o = self.obj orelse return;
+        if (comptime !enabled) return;
+        send(fn (Id, Sel, Size, Size) callconv(.c) void)(o, sel("dispatchThreadgroups:threadsPerThreadgroup:"), groups, threads);
     }
 
     pub fn dispatchThreads(self: *const Encoder, n: Size, threads: Size) void {
-        send(fn (Id, Sel, Size, Size) callconv(.c) void)(self.obj, sel("dispatchThreads:threadsPerThreadgroup:"), n, threads);
+        const o = self.obj orelse return;
+        if (comptime !enabled) return;
+        send(fn (Id, Sel, Size, Size) callconv(.c) void)(o, sel("dispatchThreads:threadsPerThreadgroup:"), n, threads);
     }
 
     pub fn end(self: *const Encoder) void {
-        send(fn (Id, Sel) callconv(.c) void)(self.obj, sel("endEncoding"));
+        const o = self.obj orelse return;
+        if (comptime !enabled) return;
+        send(fn (Id, Sel) callconv(.c) void)(o, sel("endEncoding"));
     }
 };
 

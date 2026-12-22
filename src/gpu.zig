@@ -8,6 +8,7 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 pub const metal = @import("metal.zig");
+const cpu_ops = @import("cpu_ops.zig");
 const st = @import("safetensors.zig");
 
 pub const shader_source: [:0]const u8 = @embedFile("shaders/ops.metal");
@@ -105,6 +106,12 @@ pub const SdpaMaskMode = enum(u32) {
     f32_bias = 4,
 };
 
+pub const DeviceMode = enum {
+    auto,
+    metal,
+    cpu,
+};
+
 pub const QuantMode = enum {
     none,
     q8,
@@ -146,184 +153,224 @@ pub const Engine = struct {
     dev: metal.Device,
     diag: metal.Diag = .{},
     dummy: metal.Buffer,
+    use_cpu: bool = false,
+    cpu_pool: ?*cpu_ops.Pool = null,
     quant_mode: QuantMode = .none,
     weight_bytes: usize = 0,
 
-    // Cached compute pipelines
-    p_gemm_f32_nt: metal.Pipeline,
-    p_gemm_bf16_nt: metal.Pipeline,
-    p_gemm_f32_nt_small: metal.Pipeline,
-    p_gemm_bf16_nt_small: metal.Pipeline,
-    p_gemm_q8_nt: metal.Pipeline,
-    p_gemm_q8_nt_small: metal.Pipeline,
-    p_gemm_q4_nt: metal.Pipeline,
-    p_gemm_q4_nt_small: metal.Pipeline,
-    p_layer_norm: metal.Pipeline,
-    p_rms_norm: metal.Pipeline,
-    p_modulate_ln: metal.Pipeline,
-    p_silu_inplace: metal.Pipeline,
-    p_silu_mul: metal.Pipeline,
-    p_swiglu_split: metal.Pipeline,
-    p_gated_add: metal.Pipeline,
-    p_add_scaled: metal.Pipeline,
-    p_clip_inplace: metal.Pipeline,
-    p_rope_1d: metal.Pipeline,
-    p_rope_nd: metal.Pipeline,
-    p_split_qkv: metal.Pipeline,
-    p_sdpa: metal.Pipeline,
-    p_gather_rows: metal.Pipeline,
-    p_pool_tokens: metal.Pipeline,
-    p_fourier_encode: metal.Pipeline,
-    p_copy_cols: metal.Pipeline,
-    p_sigmoid_mul: metal.Pipeline,
-    p_sigmoid_mul_add: metal.Pipeline,
-    p_relu_inplace: metal.Pipeline,
-    p_pair_outer_sum: metal.Pipeline,
-    p_tri_mul_contract: metal.Pipeline,
-    p_pair_sym_add: metal.Pipeline,
-    p_plddt_project: metal.Pipeline,
-    p_tri_mul_packed: metal.Pipeline,
-    p_tri_attn: metal.Pipeline,
-    p_pair_softmax_j: metal.Pipeline,
-    p_msa_pair_avg: metal.Pipeline,
-    p_outer_product_mean: metal.Pipeline,
-    p_sigmoid_fma: metal.Pipeline,
-    p_swiglu_boltz_mul: metal.Pipeline,
-    p_sdpa_pair_bias_gated: metal.Pipeline,
-    p_atom_pair_init: metal.Pipeline,
-    p_atom_pair_add: metal.Pipeline,
-    p_atom_window_sdpa: metal.Pipeline,
-    p_pair_outer_ops: metal.Pipeline,
-    p_add_broadcast_rows: metal.Pipeline,
-    p_gather_add_masked: metal.Pipeline,
-    p_adaln_zero_mapped: metal.Pipeline,
-    p_gated_add_mapped: metal.Pipeline,
-    p_gather_cols_masked: metal.Pipeline,
-    p_af2_msa_row_attn: metal.Pipeline,
-    p_af2_msa_col_attn: metal.Pipeline,
-    p_af2_masked_col_mean: metal.Pipeline,
-    p_af2_global_col_sdpa: metal.Pipeline,
-    p_af2_opm_raw: metal.Pipeline,
-    p_af2_div_add_pair: metal.Pipeline,
-    p_af2_pts_global: metal.Pipeline,
-    p_af2_ipa_attn: metal.Pipeline,
-    p_af2_ipa_out: metal.Pipeline,
-    p_af2_rigid_update: metal.Pipeline,
-    p_gelu_inplace: metal.Pipeline,
-    p_ef2_pair_join: metal.Pipeline,
-    p_ef2_rms_modulate: metal.Pipeline,
-    p_ef2_swa_qk_norm_rope: metal.Pipeline,
-    p_ef2_swa_attn: metal.Pipeline,
-    p_ef2_row_attn_pool: metal.Pipeline,
-    p_ef2_plddt_atom: metal.Pipeline,
-    p_px2_atom_pair_init: metal.Pipeline,
-    p_chai_atom_pair_init: metal.Pipeline,
-    p_chai_adaln_raw: metal.Pipeline,
-    p_chai_atom_window_sdpa: metal.Pipeline,
-    p_chai_opm_8head: metal.Pipeline,
-    p_chai_pair_transpose: metal.Pipeline,
-    p_chai_add_const: metal.Pipeline,
-    p_chai_mask_rows: metal.Pipeline,
-    p_af3_atom_pair_init: metal.Pipeline,
-    p_af3_atom_pair_add: metal.Pipeline,
-    p_af3_atom_window_sdpa: metal.Pipeline,
+    // Cached compute pipelines (unused / null in CPU mode)
+    p_gemm_f32_nt: metal.Pipeline = .{},
+    p_gemm_bf16_nt: metal.Pipeline = .{},
+    p_gemm_f32_nt_small: metal.Pipeline = .{},
+    p_gemm_bf16_nt_small: metal.Pipeline = .{},
+    p_gemm_q8_nt: metal.Pipeline = .{},
+    p_gemm_q8_nt_small: metal.Pipeline = .{},
+    p_gemm_q4_nt: metal.Pipeline = .{},
+    p_gemm_q4_nt_small: metal.Pipeline = .{},
+    p_layer_norm: metal.Pipeline = .{},
+    p_rms_norm: metal.Pipeline = .{},
+    p_modulate_ln: metal.Pipeline = .{},
+    p_silu_inplace: metal.Pipeline = .{},
+    p_silu_mul: metal.Pipeline = .{},
+    p_swiglu_split: metal.Pipeline = .{},
+    p_gated_add: metal.Pipeline = .{},
+    p_add_scaled: metal.Pipeline = .{},
+    p_clip_inplace: metal.Pipeline = .{},
+    p_rope_1d: metal.Pipeline = .{},
+    p_rope_nd: metal.Pipeline = .{},
+    p_split_qkv: metal.Pipeline = .{},
+    p_sdpa: metal.Pipeline = .{},
+    p_gather_rows: metal.Pipeline = .{},
+    p_pool_tokens: metal.Pipeline = .{},
+    p_fourier_encode: metal.Pipeline = .{},
+    p_copy_cols: metal.Pipeline = .{},
+    p_sigmoid_mul: metal.Pipeline = .{},
+    p_sigmoid_mul_add: metal.Pipeline = .{},
+    p_relu_inplace: metal.Pipeline = .{},
+    p_pair_outer_sum: metal.Pipeline = .{},
+    p_tri_mul_contract: metal.Pipeline = .{},
+    p_pair_sym_add: metal.Pipeline = .{},
+    p_plddt_project: metal.Pipeline = .{},
+    p_tri_mul_packed: metal.Pipeline = .{},
+    p_tri_attn: metal.Pipeline = .{},
+    p_pair_softmax_j: metal.Pipeline = .{},
+    p_msa_pair_avg: metal.Pipeline = .{},
+    p_outer_product_mean: metal.Pipeline = .{},
+    p_sigmoid_fma: metal.Pipeline = .{},
+    p_swiglu_boltz_mul: metal.Pipeline = .{},
+    p_sdpa_pair_bias_gated: metal.Pipeline = .{},
+    p_atom_pair_init: metal.Pipeline = .{},
+    p_atom_pair_add: metal.Pipeline = .{},
+    p_atom_window_sdpa: metal.Pipeline = .{},
+    p_pair_outer_ops: metal.Pipeline = .{},
+    p_add_broadcast_rows: metal.Pipeline = .{},
+    p_gather_add_masked: metal.Pipeline = .{},
+    p_adaln_zero_mapped: metal.Pipeline = .{},
+    p_gated_add_mapped: metal.Pipeline = .{},
+    p_gather_cols_masked: metal.Pipeline = .{},
+    p_af2_msa_row_attn: metal.Pipeline = .{},
+    p_af2_msa_col_attn: metal.Pipeline = .{},
+    p_af2_masked_col_mean: metal.Pipeline = .{},
+    p_af2_global_col_sdpa: metal.Pipeline = .{},
+    p_af2_opm_raw: metal.Pipeline = .{},
+    p_af2_div_add_pair: metal.Pipeline = .{},
+    p_af2_pts_global: metal.Pipeline = .{},
+    p_af2_ipa_attn: metal.Pipeline = .{},
+    p_af2_ipa_out: metal.Pipeline = .{},
+    p_af2_rigid_update: metal.Pipeline = .{},
+    p_gelu_inplace: metal.Pipeline = .{},
+    p_ef2_pair_join: metal.Pipeline = .{},
+    p_ef2_rms_modulate: metal.Pipeline = .{},
+    p_ef2_swa_qk_norm_rope: metal.Pipeline = .{},
+    p_ef2_swa_attn: metal.Pipeline = .{},
+    p_ef2_row_attn_pool: metal.Pipeline = .{},
+    p_ef2_plddt_atom: metal.Pipeline = .{},
+    p_px2_atom_pair_init: metal.Pipeline = .{},
+    p_chai_atom_pair_init: metal.Pipeline = .{},
+    p_chai_adaln_raw: metal.Pipeline = .{},
+    p_chai_atom_window_sdpa: metal.Pipeline = .{},
+    p_chai_opm_8head: metal.Pipeline = .{},
+    p_chai_pair_transpose: metal.Pipeline = .{},
+    p_chai_add_const: metal.Pipeline = .{},
+    p_chai_mask_rows: metal.Pipeline = .{},
+    p_af3_atom_pair_init: metal.Pipeline = .{},
+    p_af3_atom_pair_add: metal.Pipeline = .{},
+    p_af3_atom_window_sdpa: metal.Pipeline = .{},
 
     pub fn init() !Engine {
-        var diag: metal.Diag = .{};
-        var dev = metal.Device.open(shader_source, &diag) catch |err| {
-            std.debug.print("Metal init error: {s}\n", .{diag.message()});
-            return err;
-        };
-        errdefer dev.deinit();
+        return initWithOptions(.auto, 0);
+    }
 
+    pub fn initWithOptions(device_mode: DeviceMode, num_threads: usize) !Engine {
+        var diag: metal.Diag = .{};
+
+        const want_cpu = switch (device_mode) {
+            .cpu => true,
+            .metal => false,
+            .auto => !metal.enabled,
+        };
+
+        if (!want_cpu) {
+            if (metal.Device.open(shader_source, &diag)) |opened_dev| {
+                var dev = opened_dev;
+                errdefer dev.deinit();
+
+                const dummy = try dev.buffer(64, &diag);
+                errdefer dummy.deinit();
+
+                return .{
+                    .dev = dev,
+                    .diag = diag,
+                    .dummy = dummy,
+                    .use_cpu = false,
+                    .cpu_pool = null,
+                    .p_gemm_f32_nt = try dev.pipeline("gemm_f32_nt", &diag),
+                    .p_gemm_bf16_nt = try dev.pipeline("gemm_bf16_nt", &diag),
+                    .p_gemm_f32_nt_small = try dev.pipeline("gemm_f32_nt_small", &diag),
+                    .p_gemm_bf16_nt_small = try dev.pipeline("gemm_bf16_nt_small", &diag),
+                    .p_gemm_q8_nt = try dev.pipeline("gemm_q8_nt", &diag),
+                    .p_gemm_q8_nt_small = try dev.pipeline("gemm_q8_nt_small", &diag),
+                    .p_gemm_q4_nt = try dev.pipeline("gemm_q4_nt", &diag),
+                    .p_gemm_q4_nt_small = try dev.pipeline("gemm_q4_nt_small", &diag),
+                    .p_layer_norm = try dev.pipeline("layer_norm", &diag),
+                    .p_rms_norm = try dev.pipeline("rms_norm", &diag),
+                    .p_modulate_ln = try dev.pipeline("modulate_ln", &diag),
+                    .p_silu_inplace = try dev.pipeline("silu_inplace", &diag),
+                    .p_silu_mul = try dev.pipeline("silu_mul", &diag),
+                    .p_swiglu_split = try dev.pipeline("swiglu_split", &diag),
+                    .p_gated_add = try dev.pipeline("gated_add", &diag),
+                    .p_add_scaled = try dev.pipeline("add_scaled", &diag),
+                    .p_clip_inplace = try dev.pipeline("clip_inplace", &diag),
+                    .p_rope_1d = try dev.pipeline("rope_1d", &diag),
+                    .p_rope_nd = try dev.pipeline("rope_nd", &diag),
+                    .p_split_qkv = try dev.pipeline("split_qkv", &diag),
+                    .p_sdpa = try dev.pipeline("sdpa", &diag),
+                    .p_gather_rows = try dev.pipeline("gather_rows", &diag),
+                    .p_pool_tokens = try dev.pipeline("pool_tokens", &diag),
+                    .p_fourier_encode = try dev.pipeline("fourier_encode", &diag),
+                    .p_copy_cols = try dev.pipeline("copy_cols", &diag),
+                    .p_sigmoid_mul = try dev.pipeline("sigmoid_mul", &diag),
+                    .p_sigmoid_mul_add = try dev.pipeline("sigmoid_mul_add", &diag),
+                    .p_relu_inplace = try dev.pipeline("relu_inplace", &diag),
+                    .p_pair_outer_sum = try dev.pipeline("pair_outer_sum", &diag),
+                    .p_tri_mul_contract = try dev.pipeline("tri_mul_contract", &diag),
+                    .p_pair_sym_add = try dev.pipeline("pair_sym_add", &diag),
+                    .p_plddt_project = try dev.pipeline("plddt_project", &diag),
+                    .p_tri_mul_packed = try dev.pipeline("tri_mul_packed", &diag),
+                    .p_tri_attn = try dev.pipeline("tri_attn", &diag),
+                    .p_pair_softmax_j = try dev.pipeline("pair_softmax_j", &diag),
+                    .p_msa_pair_avg = try dev.pipeline("msa_pair_avg", &diag),
+                    .p_outer_product_mean = try dev.pipeline("outer_product_mean", &diag),
+                    .p_sigmoid_fma = try dev.pipeline("sigmoid_fma", &diag),
+                    .p_swiglu_boltz_mul = try dev.pipeline("swiglu_boltz_mul", &diag),
+                    .p_sdpa_pair_bias_gated = try dev.pipeline("sdpa_pair_bias_gated", &diag),
+                    .p_atom_pair_init = try dev.pipeline("atom_pair_init", &diag),
+                    .p_atom_pair_add = try dev.pipeline("atom_pair_add", &diag),
+                    .p_atom_window_sdpa = try dev.pipeline("atom_window_sdpa", &diag),
+                    .p_pair_outer_ops = try dev.pipeline("pair_outer_ops", &diag),
+                    .p_add_broadcast_rows = try dev.pipeline("add_broadcast_rows", &diag),
+                    .p_gather_add_masked = try dev.pipeline("gather_add_masked", &diag),
+                    .p_adaln_zero_mapped = try dev.pipeline("adaln_zero_mapped", &diag),
+                    .p_gated_add_mapped = try dev.pipeline("gated_add_mapped", &diag),
+                    .p_gather_cols_masked = try dev.pipeline("gather_cols_masked", &diag),
+                    .p_af2_msa_row_attn = try dev.pipeline("af2_msa_row_attn", &diag),
+                    .p_af2_msa_col_attn = try dev.pipeline("af2_msa_col_attn", &diag),
+                    .p_af2_masked_col_mean = try dev.pipeline("af2_masked_col_mean", &diag),
+                    .p_af2_global_col_sdpa = try dev.pipeline("af2_global_col_sdpa", &diag),
+                    .p_af2_opm_raw = try dev.pipeline("af2_opm_raw", &diag),
+                    .p_af2_div_add_pair = try dev.pipeline("af2_div_add_pair", &diag),
+                    .p_af2_pts_global = try dev.pipeline("af2_pts_global", &diag),
+                    .p_af2_ipa_attn = try dev.pipeline("af2_ipa_attn", &diag),
+                    .p_af2_ipa_out = try dev.pipeline("af2_ipa_out", &diag),
+                    .p_af2_rigid_update = try dev.pipeline("af2_rigid_update", &diag),
+                    .p_gelu_inplace = try dev.pipeline("gelu_inplace", &diag),
+                    .p_ef2_pair_join = try dev.pipeline("ef2_pair_join", &diag),
+                    .p_ef2_rms_modulate = try dev.pipeline("ef2_rms_modulate", &diag),
+                    .p_ef2_swa_qk_norm_rope = try dev.pipeline("ef2_swa_qk_norm_rope", &diag),
+                    .p_ef2_swa_attn = try dev.pipeline("ef2_swa_attn", &diag),
+                    .p_ef2_row_attn_pool = try dev.pipeline("ef2_row_attn_pool", &diag),
+                    .p_ef2_plddt_atom = try dev.pipeline("ef2_plddt_atom", &diag),
+                    .p_px2_atom_pair_init = try dev.pipeline("px2_atom_pair_init", &diag),
+                    .p_chai_atom_pair_init = try dev.pipeline("chai_atom_pair_init", &diag),
+                    .p_chai_adaln_raw = try dev.pipeline("chai_adaln_raw", &diag),
+                    .p_chai_atom_window_sdpa = try dev.pipeline("chai_atom_window_sdpa", &diag),
+                    .p_chai_opm_8head = try dev.pipeline("chai_opm_8head", &diag),
+                    .p_chai_pair_transpose = try dev.pipeline("chai_pair_transpose", &diag),
+                    .p_chai_add_const = try dev.pipeline("chai_add_const", &diag),
+                    .p_chai_mask_rows = try dev.pipeline("chai_mask_rows", &diag),
+                    .p_af3_atom_pair_init = try dev.pipeline("af3_atom_pair_init", &diag),
+                    .p_af3_atom_pair_add = try dev.pipeline("af3_atom_pair_add", &diag),
+                    .p_af3_atom_window_sdpa = try dev.pipeline("af3_atom_window_sdpa", &diag),
+                };
+            } else |err| {
+                if (device_mode == .metal) {
+                    std.debug.print("Metal init error: {s}\n", .{diag.message()});
+                    return err;
+                }
+                // `.auto` falls back gracefully to the Pure-Zig SIMD CPU backend!
+            }
+        }
+
+        var dev = metal.Device.openCpu(num_threads);
+        errdefer dev.deinit();
         const dummy = try dev.buffer(64, &diag);
         errdefer dummy.deinit();
-
+        const pool = try cpu_ops.Pool.create(dev.cpu_threads);
+        errdefer pool.destroy();
         return .{
             .dev = dev,
             .diag = diag,
             .dummy = dummy,
-            .p_gemm_f32_nt = try dev.pipeline("gemm_f32_nt", &diag),
-            .p_gemm_bf16_nt = try dev.pipeline("gemm_bf16_nt", &diag),
-            .p_gemm_f32_nt_small = try dev.pipeline("gemm_f32_nt_small", &diag),
-            .p_gemm_bf16_nt_small = try dev.pipeline("gemm_bf16_nt_small", &diag),
-            .p_gemm_q8_nt = try dev.pipeline("gemm_q8_nt", &diag),
-            .p_gemm_q8_nt_small = try dev.pipeline("gemm_q8_nt_small", &diag),
-            .p_gemm_q4_nt = try dev.pipeline("gemm_q4_nt", &diag),
-            .p_gemm_q4_nt_small = try dev.pipeline("gemm_q4_nt_small", &diag),
-            .p_layer_norm = try dev.pipeline("layer_norm", &diag),
-            .p_rms_norm = try dev.pipeline("rms_norm", &diag),
-            .p_modulate_ln = try dev.pipeline("modulate_ln", &diag),
-            .p_silu_inplace = try dev.pipeline("silu_inplace", &diag),
-            .p_silu_mul = try dev.pipeline("silu_mul", &diag),
-            .p_swiglu_split = try dev.pipeline("swiglu_split", &diag),
-            .p_gated_add = try dev.pipeline("gated_add", &diag),
-            .p_add_scaled = try dev.pipeline("add_scaled", &diag),
-            .p_clip_inplace = try dev.pipeline("clip_inplace", &diag),
-            .p_rope_1d = try dev.pipeline("rope_1d", &diag),
-            .p_rope_nd = try dev.pipeline("rope_nd", &diag),
-            .p_split_qkv = try dev.pipeline("split_qkv", &diag),
-            .p_sdpa = try dev.pipeline("sdpa", &diag),
-            .p_gather_rows = try dev.pipeline("gather_rows", &diag),
-            .p_pool_tokens = try dev.pipeline("pool_tokens", &diag),
-            .p_fourier_encode = try dev.pipeline("fourier_encode", &diag),
-            .p_copy_cols = try dev.pipeline("copy_cols", &diag),
-            .p_sigmoid_mul = try dev.pipeline("sigmoid_mul", &diag),
-            .p_sigmoid_mul_add = try dev.pipeline("sigmoid_mul_add", &diag),
-            .p_relu_inplace = try dev.pipeline("relu_inplace", &diag),
-            .p_pair_outer_sum = try dev.pipeline("pair_outer_sum", &diag),
-            .p_tri_mul_contract = try dev.pipeline("tri_mul_contract", &diag),
-            .p_pair_sym_add = try dev.pipeline("pair_sym_add", &diag),
-            .p_plddt_project = try dev.pipeline("plddt_project", &diag),
-            .p_tri_mul_packed = try dev.pipeline("tri_mul_packed", &diag),
-            .p_tri_attn = try dev.pipeline("tri_attn", &diag),
-            .p_pair_softmax_j = try dev.pipeline("pair_softmax_j", &diag),
-            .p_msa_pair_avg = try dev.pipeline("msa_pair_avg", &diag),
-            .p_outer_product_mean = try dev.pipeline("outer_product_mean", &diag),
-            .p_sigmoid_fma = try dev.pipeline("sigmoid_fma", &diag),
-            .p_swiglu_boltz_mul = try dev.pipeline("swiglu_boltz_mul", &diag),
-            .p_sdpa_pair_bias_gated = try dev.pipeline("sdpa_pair_bias_gated", &diag),
-            .p_atom_pair_init = try dev.pipeline("atom_pair_init", &diag),
-            .p_atom_pair_add = try dev.pipeline("atom_pair_add", &diag),
-            .p_atom_window_sdpa = try dev.pipeline("atom_window_sdpa", &diag),
-            .p_pair_outer_ops = try dev.pipeline("pair_outer_ops", &diag),
-            .p_add_broadcast_rows = try dev.pipeline("add_broadcast_rows", &diag),
-            .p_gather_add_masked = try dev.pipeline("gather_add_masked", &diag),
-            .p_adaln_zero_mapped = try dev.pipeline("adaln_zero_mapped", &diag),
-            .p_gated_add_mapped = try dev.pipeline("gated_add_mapped", &diag),
-            .p_gather_cols_masked = try dev.pipeline("gather_cols_masked", &diag),
-            .p_af2_msa_row_attn = try dev.pipeline("af2_msa_row_attn", &diag),
-            .p_af2_msa_col_attn = try dev.pipeline("af2_msa_col_attn", &diag),
-            .p_af2_masked_col_mean = try dev.pipeline("af2_masked_col_mean", &diag),
-            .p_af2_global_col_sdpa = try dev.pipeline("af2_global_col_sdpa", &diag),
-            .p_af2_opm_raw = try dev.pipeline("af2_opm_raw", &diag),
-            .p_af2_div_add_pair = try dev.pipeline("af2_div_add_pair", &diag),
-            .p_af2_pts_global = try dev.pipeline("af2_pts_global", &diag),
-            .p_af2_ipa_attn = try dev.pipeline("af2_ipa_attn", &diag),
-            .p_af2_ipa_out = try dev.pipeline("af2_ipa_out", &diag),
-            .p_af2_rigid_update = try dev.pipeline("af2_rigid_update", &diag),
-            .p_gelu_inplace = try dev.pipeline("gelu_inplace", &diag),
-            .p_ef2_pair_join = try dev.pipeline("ef2_pair_join", &diag),
-            .p_ef2_rms_modulate = try dev.pipeline("ef2_rms_modulate", &diag),
-            .p_ef2_swa_qk_norm_rope = try dev.pipeline("ef2_swa_qk_norm_rope", &diag),
-            .p_ef2_swa_attn = try dev.pipeline("ef2_swa_attn", &diag),
-            .p_ef2_row_attn_pool = try dev.pipeline("ef2_row_attn_pool", &diag),
-            .p_ef2_plddt_atom = try dev.pipeline("ef2_plddt_atom", &diag),
-            .p_px2_atom_pair_init = try dev.pipeline("px2_atom_pair_init", &diag),
-            .p_chai_atom_pair_init = try dev.pipeline("chai_atom_pair_init", &diag),
-            .p_chai_adaln_raw = try dev.pipeline("chai_adaln_raw", &diag),
-            .p_chai_atom_window_sdpa = try dev.pipeline("chai_atom_window_sdpa", &diag),
-            .p_chai_opm_8head = try dev.pipeline("chai_opm_8head", &diag),
-            .p_chai_pair_transpose = try dev.pipeline("chai_pair_transpose", &diag),
-            .p_chai_add_const = try dev.pipeline("chai_add_const", &diag),
-            .p_chai_mask_rows = try dev.pipeline("chai_mask_rows", &diag),
-            .p_af3_atom_pair_init = try dev.pipeline("af3_atom_pair_init", &diag),
-            .p_af3_atom_pair_add = try dev.pipeline("af3_atom_pair_add", &diag),
-            .p_af3_atom_window_sdpa = try dev.pipeline("af3_atom_window_sdpa", &diag),
+            .use_cpu = true,
+            .cpu_pool = pool,
         };
     }
 
     pub fn deinit(self: *Engine) void {
+        if (self.cpu_pool) |p| {
+            p.destroy();
+            self.cpu_pool = null;
+        }
         self.p_gemm_f32_nt.deinit();
         self.p_gemm_bf16_nt.deinit();
         self.p_gemm_f32_nt_small.deinit();
@@ -636,6 +683,10 @@ pub const Engine = struct {
         k: u32,
         accumulate: bool,
     ) void {
+        if (self.cpu_pool) |pool| {
+            cpu_ops.gemmNT(pool, x, w, bias, y, m, n, k, accumulate);
+            return;
+        }
         const gx64 = (n + 63) / 64;
         const gy64 = (m + 63) / 64;
         const use_small = (m <= 48) or (m <= 128 and gx64 * gy64 < 48);
@@ -690,6 +741,10 @@ pub const Engine = struct {
     }
 
     pub fn layerNorm(self: *const Engine, enc: *const metal.Encoder, x: metal.Buffer, w: ?metal.Buffer, b: ?metal.Buffer, y: metal.Buffer, rows: u32, dim: u32, eps: f32) void {
+        if (self.cpu_pool) |pool| {
+            cpu_ops.layerNorm(pool, x, w, b, y, rows, dim, eps);
+            return;
+        }
         enc.setPipeline(self.p_layer_norm);
         enc.setBuffer(x, 0, 0);
         enc.setBuffer(w orelse self.dummy, 0, 1);
@@ -701,6 +756,10 @@ pub const Engine = struct {
     }
 
     pub fn rmsNorm(self: *const Engine, enc: *const metal.Encoder, x: metal.Buffer, w: ?metal.Buffer, y: metal.Buffer, rows: u32, dim: u32, eps: f32, eps_outside_sqrt: bool) void {
+        if (self.cpu_pool) |pool| {
+            cpu_ops.rmsNorm(pool, x, w, y, rows, dim, eps, eps_outside_sqrt);
+            return;
+        }
         enc.setPipeline(self.p_rms_norm);
         enc.setBuffer(x, 0, 0);
         enc.setBuffer(w orelse self.dummy, 0, 1);
@@ -711,6 +770,10 @@ pub const Engine = struct {
     }
 
     pub fn modulateLN(self: *const Engine, enc: *const metal.Encoder, x: metal.Buffer, mod: metal.Buffer, y: metal.Buffer, rows: u32, dim: u32, eps: f32, shift_off: u32, scale_off: u32) void {
+        if (self.cpu_pool) |pool| {
+            cpu_ops.modulateLN(pool, x, mod, y, rows, dim, eps, shift_off, scale_off);
+            return;
+        }
         enc.setPipeline(self.p_modulate_ln);
         enc.setBuffer(x, 0, 0);
         enc.setBuffer(mod, 0, 1);
@@ -720,6 +783,10 @@ pub const Engine = struct {
     }
 
     pub fn siluInplace(self: *const Engine, enc: *const metal.Encoder, x: metal.Buffer, n: u32) void {
+        if (self.cpu_pool) |pool| {
+            cpu_ops.siluInplace(pool, x, n);
+            return;
+        }
         enc.setPipeline(self.p_silu_inplace);
         enc.setBuffer(x, 0, 0);
         enc.setValue(n, 1);
@@ -727,6 +794,10 @@ pub const Engine = struct {
     }
 
     pub fn siluMul(self: *const Engine, enc: *const metal.Encoder, a: metal.Buffer, b: metal.Buffer, o: metal.Buffer, n: u32) void {
+        if (self.cpu_pool) |pool| {
+            cpu_ops.siluMul(pool, a, b, o, n);
+            return;
+        }
         enc.setPipeline(self.p_silu_mul);
         enc.setBuffer(a, 0, 0);
         enc.setBuffer(b, 0, 1);
@@ -736,6 +807,10 @@ pub const Engine = struct {
     }
 
     pub fn swigluSplit(self: *const Engine, enc: *const metal.Encoder, x: metal.Buffer, o: metal.Buffer, rows: u32, half_dim: u32) void {
+        if (self.cpu_pool) |pool| {
+            cpu_ops.swigluSplit(pool, x, o, rows, half_dim);
+            return;
+        }
         enc.setPipeline(self.p_swiglu_split);
         enc.setBuffer(x, 0, 0);
         enc.setBuffer(o, 0, 1);
@@ -744,6 +819,10 @@ pub const Engine = struct {
     }
 
     pub fn gatedAdd(self: *const Engine, enc: *const metal.Encoder, x: metal.Buffer, y: metal.Buffer, mod: metal.Buffer, rows: u32, dim: u32, gate_off: u32) void {
+        if (self.cpu_pool) |pool| {
+            cpu_ops.gatedAdd(pool, x, y, mod, rows, dim, gate_off);
+            return;
+        }
         enc.setPipeline(self.p_gated_add);
         enc.setBuffer(x, 0, 0);
         enc.setBuffer(y, 0, 1);
@@ -753,6 +832,10 @@ pub const Engine = struct {
     }
 
     pub fn addScaled(self: *const Engine, enc: *const metal.Encoder, x: metal.Buffer, y: metal.Buffer, n: u32, alpha: f32) void {
+        if (self.cpu_pool) |pool| {
+            cpu_ops.addScaled(pool, x, y, n, alpha);
+            return;
+        }
         enc.setPipeline(self.p_add_scaled);
         enc.setBuffer(x, 0, 0);
         enc.setBuffer(y, 0, 1);
@@ -761,6 +844,10 @@ pub const Engine = struct {
     }
 
     pub fn clipInplace(self: *const Engine, enc: *const metal.Encoder, x: metal.Buffer, n: u32, limit: f32) void {
+        if (self.cpu_pool) |pool| {
+            cpu_ops.clipInplace(pool, x, n, limit);
+            return;
+        }
         enc.setPipeline(self.p_clip_inplace);
         enc.setBuffer(x, 0, 0);
         enc.setValue(ClipParams{ .n = n, .limit = limit }, 1);
@@ -768,6 +855,10 @@ pub const Engine = struct {
     }
 
     pub fn rope1D(self: *const Engine, enc: *const metal.Encoder, x: metal.Buffer, cos_tab: metal.Buffer, sin_tab: metal.Buffer, L: u32, H: u32, D: u32) void {
+        if (self.cpu_pool) |pool| {
+            cpu_ops.rope1D(pool, x, cos_tab, sin_tab, L, H, D);
+            return;
+        }
         enc.setPipeline(self.p_rope_1d);
         enc.setBuffer(x, 0, 0);
         enc.setBuffer(cos_tab, 0, 1);
@@ -778,6 +869,10 @@ pub const Engine = struct {
     }
 
     pub fn ropeND(self: *const Engine, enc: *const metal.Encoder, x: metal.Buffer, cos_tab: metal.Buffer, sin_tab: metal.Buffer, L: u32, H: u32, D: u32) void {
+        if (self.cpu_pool) |pool| {
+            cpu_ops.ropeND(pool, x, cos_tab, sin_tab, L, H, D);
+            return;
+        }
         enc.setPipeline(self.p_rope_nd);
         enc.setBuffer(x, 0, 0);
         enc.setBuffer(cos_tab, 0, 1);
@@ -788,6 +883,10 @@ pub const Engine = struct {
     }
 
     pub fn splitQkv(self: *const Engine, enc: *const metal.Encoder, qkv: metal.Buffer, q: metal.Buffer, k: metal.Buffer, v: metal.Buffer, L: u32, C: u32) void {
+        if (self.cpu_pool) |pool| {
+            cpu_ops.splitQkv(pool, qkv, q, k, v, L, C);
+            return;
+        }
         enc.setPipeline(self.p_split_qkv);
         enc.setBuffer(qkv, 0, 0);
         enc.setBuffer(q, 0, 1);
@@ -831,6 +930,10 @@ pub const Engine = struct {
         n_queries: u32,
         n_keys: u32,
     ) void {
+        if (self.cpu_pool) |pool| {
+            cpu_ops.sdpaEx(pool, q, k, v, mask_mode, mask_buf, o, L, H_q, H_kv, D, n_queries, n_keys);
+            return;
+        }
         enc.setPipeline(self.p_sdpa);
         enc.setBuffer(q, 0, 0);
         enc.setBuffer(k, 0, 1);
@@ -851,6 +954,10 @@ pub const Engine = struct {
     }
 
     pub fn gatherRows(self: *const Engine, enc: *const metal.Encoder, src: metal.Buffer, idx: metal.Buffer, out: metal.Buffer, n_out: u32, dim: u32) void {
+        if (self.cpu_pool) |pool| {
+            cpu_ops.gatherRows(pool, src, idx, out, n_out, dim);
+            return;
+        }
         enc.setPipeline(self.p_gather_rows);
         enc.setBuffer(src, 0, 0);
         enc.setBuffer(idx, 0, 1);
@@ -860,6 +967,10 @@ pub const Engine = struct {
     }
 
     pub fn poolTokens(self: *const Engine, enc: *const metal.Encoder, src: metal.Buffer, pool_idx: metal.Buffer, pool_w: metal.Buffer, out: metal.Buffer, n_tokens: u32, max_atoms: u32, dim: u32) void {
+        if (self.cpu_pool) |pool| {
+            cpu_ops.poolTokens(pool, src, pool_idx, pool_w, out, n_tokens, max_atoms, dim);
+            return;
+        }
         enc.setPipeline(self.p_pool_tokens);
         enc.setBuffer(src, 0, 0);
         enc.setBuffer(pool_idx, 0, 1);
@@ -870,6 +981,10 @@ pub const Engine = struct {
     }
 
     pub fn fourierEncode(self: *const Engine, enc: *const metal.Encoder, pos: metal.Buffer, freqs: metal.Buffer, out: metal.Buffer, N: u32, in_dim: u32, num_freqs: u32, out_stride: u32, out_off: u32) void {
+        if (self.cpu_pool) |pool| {
+            cpu_ops.fourierEncode(pool, pos, freqs, out, N, in_dim, num_freqs, out_stride, out_off);
+            return;
+        }
         enc.setPipeline(self.p_fourier_encode);
         enc.setBuffer(pos, 0, 0);
         enc.setBuffer(freqs, 0, 1);
@@ -879,6 +994,10 @@ pub const Engine = struct {
     }
 
     pub fn copyCols(self: *const Engine, enc: *const metal.Encoder, src: metal.Buffer, dst: metal.Buffer, rows: u32, cols: u32, src_stride: u32, src_off: u32, dst_stride: u32, dst_off: u32) void {
+        if (self.cpu_pool) |pool| {
+            cpu_ops.copyCols(pool, src, dst, rows, cols, src_stride, src_off, dst_stride, dst_off);
+            return;
+        }
         enc.setPipeline(self.p_copy_cols);
         enc.setBuffer(src, 0, 0);
         enc.setBuffer(dst, 0, 1);
@@ -887,6 +1006,10 @@ pub const Engine = struct {
     }
 
     pub fn sigmoidMul(self: *const Engine, enc: *const metal.Encoder, gate: metal.Buffer, val: metal.Buffer, out: metal.Buffer, n: u32) void {
+        if (self.cpu_pool) |pool| {
+            cpu_ops.sigmoidMul(pool, gate, val, out, n);
+            return;
+        }
         enc.setPipeline(self.p_sigmoid_mul);
         enc.setBuffer(gate, 0, 0);
         enc.setBuffer(val, 0, 1);
@@ -896,6 +1019,10 @@ pub const Engine = struct {
     }
 
     pub fn sigmoidMulAdd(self: *const Engine, enc: *const metal.Encoder, dst: metal.Buffer, gate: metal.Buffer, val: metal.Buffer, n: u32) void {
+        if (self.cpu_pool) |pool| {
+            cpu_ops.sigmoidMulAdd(pool, dst, gate, val, n);
+            return;
+        }
         enc.setPipeline(self.p_sigmoid_mul_add);
         enc.setBuffer(dst, 0, 0);
         enc.setBuffer(gate, 0, 1);
@@ -905,6 +1032,10 @@ pub const Engine = struct {
     }
 
     pub fn reluInplace(self: *const Engine, enc: *const metal.Encoder, x: metal.Buffer, n: u32) void {
+        if (self.cpu_pool) |pool| {
+            cpu_ops.reluInplace(pool, x, n);
+            return;
+        }
         enc.setPipeline(self.p_relu_inplace);
         enc.setBuffer(x, 0, 0);
         enc.setValue(n, 1);
@@ -912,6 +1043,10 @@ pub const Engine = struct {
     }
 
     pub fn pairInit(self: *const Engine, enc: *const metal.Encoder, z: metal.Buffer, a: metal.Buffer, b: metal.Buffer, dist_bin: metal.Buffer, dist_w: metal.Buffer, T: u32, C: u32, n_bins: u32) void {
+        if (self.cpu_pool) |pool| {
+            cpu_ops.pairInit(pool, z, a, b, dist_bin, dist_w, T, C, n_bins);
+            return;
+        }
         enc.setPipeline(self.p_pair_outer_sum);
         enc.setBuffer(z, 0, 0);
         enc.setBuffer(a, 0, 1);
@@ -923,6 +1058,10 @@ pub const Engine = struct {
     }
 
     pub fn pairOuterAdd(self: *const Engine, enc: *const metal.Encoder, z: metal.Buffer, p12: metal.Buffer, T: u32, C: u32) void {
+        if (self.cpu_pool) |pool| {
+            cpu_ops.pairOuterAdd(pool, z, p12, T, C);
+            return;
+        }
         enc.setPipeline(self.p_pair_outer_sum);
         enc.setBuffer(z, 0, 0);
         enc.setBuffer(p12, 0, 1);
@@ -934,6 +1073,10 @@ pub const Engine = struct {
     }
 
     pub fn triMulContract(self: *const Engine, enc: *const metal.Encoder, a: metal.Buffer, b: metal.Buffer, out: metal.Buffer, T: u32, C: u32, outgoing: bool) void {
+        if (self.cpu_pool) |pool| {
+            cpu_ops.triMulContract(pool, a, b, out, T, C, outgoing);
+            return;
+        }
         enc.setPipeline(self.p_tri_mul_contract);
         enc.setBuffer(a, 0, 0);
         enc.setBuffer(b, 0, 1);
@@ -943,6 +1086,10 @@ pub const Engine = struct {
     }
 
     pub fn pairSymAdd(self: *const Engine, enc: *const metal.Encoder, src: metal.Buffer, out: metal.Buffer, T: u32, C: u32) void {
+        if (self.cpu_pool) |pool| {
+            cpu_ops.pairSymAdd(pool, src, out, T, C);
+            return;
+        }
         enc.setPipeline(self.p_pair_sym_add);
         enc.setBuffer(src, 0, 0);
         enc.setBuffer(out, 0, 1);
@@ -951,6 +1098,10 @@ pub const Engine = struct {
     }
 
     pub fn plddtProject(self: *const Engine, enc: *const metal.Encoder, a: metal.Buffer, w: metal.Buffer, slot_idx: metal.Buffer, out: metal.Buffer, N: u32, D: u32, n_bins: u32, max_slots: u32) void {
+        if (self.cpu_pool) |pool| {
+            cpu_ops.plddtProject(pool, a, w, slot_idx, out, N, D, n_bins, max_slots);
+            return;
+        }
         enc.setPipeline(self.p_plddt_project);
         enc.setBuffer(a, 0, 0);
         enc.setBuffer(w, 0, 1);
@@ -963,6 +1114,10 @@ pub const Engine = struct {
     // ---- AF3 / Boltz-2 dispatch helpers ----
 
     pub fn triMulPacked(self: *const Engine, enc: *const metal.Encoder, ab: metal.Buffer, out: metal.Buffer, T: u32, C: u32, outgoing: bool) void {
+        if (self.cpu_pool) |pool| {
+            cpu_ops.triMulPacked(pool, ab, out, T, C, outgoing);
+            return;
+        }
         enc.setPipeline(self.p_tri_mul_packed);
         enc.setBuffer(ab, 0, 0);
         enc.setBuffer(out, 0, 1);
@@ -975,6 +1130,10 @@ pub const Engine = struct {
     }
 
     pub fn triAttnMasked(self: *const Engine, enc: *const metal.Encoder, q: metal.Buffer, k: metal.Buffer, v: metal.Buffer, g: metal.Buffer, b: metal.Buffer, pair_mask: ?metal.Buffer, out: metal.Buffer, T: u32, H: u32, D: u32, starting: bool) void {
+        if (self.cpu_pool) |pool| {
+            cpu_ops.triAttnMasked(pool, q, k, v, g, b, pair_mask, out, T, H, D, starting);
+            return;
+        }
         enc.setPipeline(self.p_tri_attn);
         enc.setBuffer(q, 0, 0);
         enc.setBuffer(k, 0, 1);
@@ -989,6 +1148,10 @@ pub const Engine = struct {
     }
 
     pub fn pairSoftmaxJ(self: *const Engine, enc: *const metal.Encoder, b: metal.Buffer, T: u32, H: u32) void {
+        if (self.cpu_pool) |pool| {
+            cpu_ops.pairSoftmaxJ(pool, b, T, H);
+            return;
+        }
         enc.setPipeline(self.p_pair_softmax_j);
         enc.setBuffer(b, 0, 0);
         enc.setValue(PairSoftmaxParams{ .T = T, .H = H }, 1);
@@ -996,6 +1159,10 @@ pub const Engine = struct {
     }
 
     pub fn msaPairAvg(self: *const Engine, enc: *const metal.Encoder, v: metal.Buffer, g: metal.Buffer, w: metal.Buffer, out: metal.Buffer, S: u32, T: u32, H: u32, D: u32) void {
+        if (self.cpu_pool) |pool| {
+            cpu_ops.msaPairAvg(pool, v, g, w, out, S, T, H, D);
+            return;
+        }
         enc.setPipeline(self.p_msa_pair_avg);
         enc.setBuffer(v, 0, 0);
         enc.setBuffer(g, 0, 1);
@@ -1006,6 +1173,10 @@ pub const Engine = struct {
     }
 
     pub fn outerProductMean(self: *const Engine, enc: *const metal.Encoder, a: metal.Buffer, b: metal.Buffer, mask: metal.Buffer, out: metal.Buffer, S: u32, T: u32, C: u32) void {
+        if (self.cpu_pool) |pool| {
+            cpu_ops.outerProductMean(pool, a, b, mask, out, S, T, C);
+            return;
+        }
         enc.setPipeline(self.p_outer_product_mean);
         enc.setBuffer(a, 0, 0);
         enc.setBuffer(b, 0, 1);
@@ -1016,6 +1187,10 @@ pub const Engine = struct {
     }
 
     pub fn sigmoidFma(self: *const Engine, enc: *const metal.Encoder, scale: metal.Buffer, a_norm: metal.Buffer, bias: metal.Buffer, out: metal.Buffer, n: u32) void {
+        if (self.cpu_pool) |pool| {
+            cpu_ops.sigmoidFma(pool, scale, a_norm, bias, out, n);
+            return;
+        }
         enc.setPipeline(self.p_sigmoid_fma);
         enc.setBuffer(scale, 0, 0);
         enc.setBuffer(a_norm, 0, 1);
@@ -1026,6 +1201,10 @@ pub const Engine = struct {
     }
 
     pub fn swigluBoltzMul(self: *const Engine, enc: *const metal.Encoder, swish_in: metal.Buffer, ab: metal.Buffer, out: metal.Buffer, rows: u32, half_dim: u32) void {
+        if (self.cpu_pool) |pool| {
+            cpu_ops.swigluBoltzMul(pool, swish_in, ab, out, rows, half_dim);
+            return;
+        }
         enc.setPipeline(self.p_swiglu_boltz_mul);
         enc.setBuffer(swish_in, 0, 0);
         enc.setBuffer(ab, 0, 1);
@@ -1035,6 +1214,10 @@ pub const Engine = struct {
     }
 
     pub fn sdpaPairBiasGated(self: *const Engine, enc: *const metal.Encoder, q: metal.Buffer, k: metal.Buffer, v: metal.Buffer, g: metal.Buffer, bias: metal.Buffer, out: metal.Buffer, T: u32, H: u32, D: u32, bias_stride: u32, bias_off: u32) void {
+        if (self.cpu_pool) |pool| {
+            cpu_ops.sdpaPairBiasGated(pool, q, k, v, g, bias, out, T, H, D, bias_stride, bias_off);
+            return;
+        }
         enc.setPipeline(self.p_sdpa_pair_bias_gated);
         enc.setBuffer(q, 0, 0);
         enc.setBuffer(k, 0, 1);
@@ -1048,6 +1231,10 @@ pub const Engine = struct {
     }
 
     pub fn atomPairInit(self: *const Engine, enc: *const metal.Encoder, ref_pos: metal.Buffer, atom_mask: metal.Buffer, atom_uid: metal.Buffer, w_pos: metal.Buffer, w_dist: metal.Buffer, w_mask: metal.Buffer, out_p: metal.Buffer, N_pad: u32, atom_z: u32) void {
+        if (self.cpu_pool) |pool| {
+            cpu_ops.atomPairInit(pool, ref_pos, atom_mask, atom_uid, w_pos, w_dist, w_mask, out_p, N_pad, atom_z);
+            return;
+        }
         enc.setPipeline(self.p_atom_pair_init);
         enc.setBuffer(ref_pos, 0, 0);
         enc.setBuffer(atom_mask, 0, 1);
@@ -1061,6 +1248,10 @@ pub const Engine = struct {
     }
 
     pub fn px2AtomPairInit(self: *const Engine, enc: *const metal.Encoder, ref_pos: metal.Buffer, atom_mask: metal.Buffer, atom_uid: metal.Buffer, w_pos: metal.Buffer, w_dist: metal.Buffer, w_mask: metal.Buffer, out_p: metal.Buffer, N_pad: u32, atom_z: u32) void {
+        if (self.cpu_pool) |pool| {
+            cpu_ops.px2AtomPairInit(pool, ref_pos, atom_mask, atom_uid, w_pos, w_dist, w_mask, out_p, N_pad, atom_z);
+            return;
+        }
         enc.setPipeline(self.p_px2_atom_pair_init);
         enc.setBuffer(ref_pos, 0, 0);
         enc.setBuffer(atom_mask, 0, 1);
@@ -1074,6 +1265,10 @@ pub const Engine = struct {
     }
 
     pub fn chaiAtomPairInit(self: *const Engine, enc: *const metal.Encoder, ref_pos: metal.Buffer, atom_mask: metal.Buffer, atom_uid: metal.Buffer, w_ap: metal.Buffer, b_ap: metal.Buffer, c_q: metal.Buffer, c_k: metal.Buffer, z_p: ?metal.Buffer, atom_tok: metal.Buffer, out_p: metal.Buffer, N_pad: u32, T: u32, atom_z: u32) void {
+        if (self.cpu_pool) |pool| {
+            cpu_ops.chaiAtomPairInit(pool, ref_pos, atom_mask, atom_uid, w_ap, b_ap, c_q, c_k, z_p, atom_tok, out_p, N_pad, T, atom_z);
+            return;
+        }
         enc.setPipeline(self.p_chai_atom_pair_init);
         enc.setBuffer(ref_pos, 0, 0);
         enc.setBuffer(atom_mask, 0, 1);
@@ -1090,6 +1285,10 @@ pub const Engine = struct {
     }
 
     pub fn chaiAdalnRaw(self: *const Engine, enc: *const metal.Encoder, x: metal.Buffer, ss: metal.Buffer, y: metal.Buffer, rows: u32, dim: u32, eps: f32) void {
+        if (self.cpu_pool) |pool| {
+            cpu_ops.chaiAdalnRaw(pool, x, ss, y, rows, dim, eps);
+            return;
+        }
         enc.setPipeline(self.p_chai_adaln_raw);
         enc.setBuffer(x, 0, 0);
         enc.setBuffer(ss, 0, 1);
@@ -1100,6 +1299,10 @@ pub const Engine = struct {
     }
 
     pub fn chaiAtomWindowSdpa(self: *const Engine, enc: *const metal.Encoder, q: metal.Buffer, k: metal.Buffer, v: metal.Buffer, g: metal.Buffer, bias: metal.Buffer, atom_mask: metal.Buffer, atom_uid: metal.Buffer, out: metal.Buffer, N_pad: u32, H: u32, D: u32, bias_stride: u32, bias_off: u32) void {
+        if (self.cpu_pool) |pool| {
+            cpu_ops.chaiAtomWindowSdpa(pool, q, k, v, g, bias, atom_mask, atom_uid, out, N_pad, H, D, bias_stride, bias_off);
+            return;
+        }
         enc.setPipeline(self.p_chai_atom_window_sdpa);
         enc.setBuffer(q, 0, 0);
         enc.setBuffer(k, 0, 1);
@@ -1115,6 +1318,10 @@ pub const Engine = struct {
     }
 
     pub fn chaiOpm8Head(self: *const Engine, enc: *const metal.Encoder, a: metal.Buffer, b: metal.Buffer, out: metal.Buffer, S: u32, T: u32) void {
+        if (self.cpu_pool) |pool| {
+            cpu_ops.chaiOpm8Head(pool, a, b, out, S, T);
+            return;
+        }
         enc.setPipeline(self.p_chai_opm_8head);
         enc.setBuffer(a, 0, 0);
         enc.setBuffer(b, 0, 1);
@@ -1124,6 +1331,10 @@ pub const Engine = struct {
     }
 
     pub fn chaiPairTranspose(self: *const Engine, enc: *const metal.Encoder, src: metal.Buffer, dst: metal.Buffer, T: u32, C: u32) void {
+        if (self.cpu_pool) |pool| {
+            cpu_ops.chaiPairTranspose(pool, src, dst, T, C);
+            return;
+        }
         enc.setPipeline(self.p_chai_pair_transpose);
         enc.setBuffer(src, 0, 0);
         enc.setBuffer(dst, 0, 1);
@@ -1132,6 +1343,10 @@ pub const Engine = struct {
     }
 
     pub fn chaiAddConst(self: *const Engine, enc: *const metal.Encoder, x: metal.Buffer, n: u32, val: f32) void {
+        if (self.cpu_pool) |pool| {
+            cpu_ops.chaiAddConst(pool, x, n, val);
+            return;
+        }
         enc.setPipeline(self.p_chai_add_const);
         enc.setBuffer(x, 0, 0);
         enc.setValue(ChaiAddConstParams{ .n = n, .val = val }, 1);
@@ -1139,6 +1354,10 @@ pub const Engine = struct {
     }
 
     pub fn chaiMaskRows(self: *const Engine, enc: *const metal.Encoder, x: metal.Buffer, mask: metal.Buffer, rows: u32, dim: u32) void {
+        if (self.cpu_pool) |pool| {
+            cpu_ops.chaiMaskRows(pool, x, mask, rows, dim);
+            return;
+        }
         enc.setPipeline(self.p_chai_mask_rows);
         enc.setBuffer(x, 0, 0);
         enc.setBuffer(mask, 0, 1);
@@ -1147,6 +1366,10 @@ pub const Engine = struct {
     }
 
     pub fn atomPairAdd(self: *const Engine, enc: *const metal.Encoder, p_buf: metal.Buffer, c_q: metal.Buffer, c_k: metal.Buffer, z_p: ?metal.Buffer, atom_tok: metal.Buffer, atom_mask: metal.Buffer, N_pad: u32, T: u32, atom_z: u32) void {
+        if (self.cpu_pool) |pool| {
+            cpu_ops.atomPairAdd(pool, p_buf, c_q, c_k, z_p, atom_tok, atom_mask, N_pad, T, atom_z);
+            return;
+        }
         enc.setPipeline(self.p_atom_pair_add);
         enc.setBuffer(p_buf, 0, 0);
         enc.setBuffer(c_q, 0, 1);
@@ -1159,6 +1382,10 @@ pub const Engine = struct {
     }
 
     pub fn atomWindowSdpa(self: *const Engine, enc: *const metal.Encoder, q: metal.Buffer, k: metal.Buffer, v: metal.Buffer, g: metal.Buffer, bias: metal.Buffer, atom_mask: metal.Buffer, out: metal.Buffer, N_pad: u32, H: u32, D: u32, bias_stride: u32, bias_off: u32) void {
+        if (self.cpu_pool) |pool| {
+            cpu_ops.atomWindowSdpa(pool, q, k, v, g, bias, atom_mask, out, N_pad, H, D, bias_stride, bias_off);
+            return;
+        }
         enc.setPipeline(self.p_atom_window_sdpa);
         enc.setBuffer(q, 0, 0);
         enc.setBuffer(k, 0, 1);
@@ -1173,6 +1400,10 @@ pub const Engine = struct {
     }
 
     pub fn pairOuterAddPair(self: *const Engine, enc: *const metal.Encoder, z: metal.Buffer, a: metal.Buffer, b: metal.Buffer, T: u32, C: u32) void {
+        if (self.cpu_pool) |pool| {
+            cpu_ops.pairOuterOps(pool, z, a, b, null, T, C, 0);
+            return;
+        }
         enc.setPipeline(self.p_pair_outer_ops);
         enc.setBuffer(z, 0, 0);
         enc.setBuffer(a, 0, 1);
@@ -1183,6 +1414,10 @@ pub const Engine = struct {
     }
 
     pub fn pairOuterProd(self: *const Engine, enc: *const metal.Encoder, out: metal.Buffer, a: metal.Buffer, b: metal.Buffer, T: u32, C: u32) void {
+        if (self.cpu_pool) |pool| {
+            cpu_ops.pairOuterOps(pool, out, a, b, null, T, C, 1);
+            return;
+        }
         enc.setPipeline(self.p_pair_outer_ops);
         enc.setBuffer(out, 0, 0);
         enc.setBuffer(a, 0, 1);
@@ -1193,6 +1428,10 @@ pub const Engine = struct {
     }
 
     pub fn pairAddEmbed(self: *const Engine, enc: *const metal.Encoder, z: metal.Buffer, embed_w: metal.Buffer, bins: metal.Buffer, T: u32, C: u32) void {
+        if (self.cpu_pool) |pool| {
+            cpu_ops.pairOuterOps(pool, z, embed_w, null, bins, T, C, 2);
+            return;
+        }
         enc.setPipeline(self.p_pair_outer_ops);
         enc.setBuffer(z, 0, 0);
         enc.setBuffer(embed_w, 0, 1);
@@ -1203,6 +1442,10 @@ pub const Engine = struct {
     }
 
     pub fn pairAddConst(self: *const Engine, enc: *const metal.Encoder, z: metal.Buffer, vec: metal.Buffer, T: u32, C: u32) void {
+        if (self.cpu_pool) |pool| {
+            cpu_ops.pairOuterOps(pool, z, vec, null, null, T, C, 3);
+            return;
+        }
         enc.setPipeline(self.p_pair_outer_ops);
         enc.setBuffer(z, 0, 0);
         enc.setBuffer(vec, 0, 1);
@@ -1213,6 +1456,10 @@ pub const Engine = struct {
     }
 
     pub fn addBroadcastRows(self: *const Engine, enc: *const metal.Encoder, x: metal.Buffer, v: metal.Buffer, rows: u32, dim: u32, period: u32) void {
+        if (self.cpu_pool) |pool| {
+            cpu_ops.addBroadcastRows(pool, x, v, rows, dim, period);
+            return;
+        }
         enc.setPipeline(self.p_add_broadcast_rows);
         enc.setBuffer(x, 0, 0);
         enc.setBuffer(v, 0, 1);
@@ -1221,6 +1468,10 @@ pub const Engine = struct {
     }
 
     pub fn gatherAddMasked(self: *const Engine, enc: *const metal.Encoder, dst: metal.Buffer, src: metal.Buffer, idx: metal.Buffer, mask: metal.Buffer, n_out: u32, dim: u32) void {
+        if (self.cpu_pool) |pool| {
+            cpu_ops.gatherAddMasked(pool, dst, src, idx, mask, n_out, dim);
+            return;
+        }
         enc.setPipeline(self.p_gather_add_masked);
         enc.setBuffer(dst, 0, 0);
         enc.setBuffer(src, 0, 1);
@@ -1231,6 +1482,10 @@ pub const Engine = struct {
     }
 
     pub fn adalnZeroMapped(self: *const Engine, enc: *const metal.Encoder, x: metal.Buffer, cond: metal.Buffer, map: ?metal.Buffer, y: metal.Buffer, rows: u32, dim: u32, cond_stride: u32, alpha_off: u32, beta_off: u32, eps: f32) void {
+        if (self.cpu_pool) |pool| {
+            cpu_ops.adalnZeroMapped(pool, x, cond, map, y, rows, dim, cond_stride, alpha_off, beta_off, eps);
+            return;
+        }
         enc.setPipeline(self.p_adaln_zero_mapped);
         enc.setBuffer(x, 0, 0);
         enc.setBuffer(cond, 0, 1);
@@ -1249,6 +1504,10 @@ pub const Engine = struct {
     }
 
     pub fn gatedAddMapped(self: *const Engine, enc: *const metal.Encoder, dst: metal.Buffer, src: metal.Buffer, cond: metal.Buffer, map: ?metal.Buffer, rows: u32, dim: u32, cond_stride: u32, gamma_off: u32) void {
+        if (self.cpu_pool) |pool| {
+            cpu_ops.gatedAddMapped(pool, dst, src, cond, map, rows, dim, cond_stride, gamma_off);
+            return;
+        }
         enc.setPipeline(self.p_gated_add_mapped);
         enc.setBuffer(dst, 0, 0);
         enc.setBuffer(src, 0, 1);
@@ -1265,6 +1524,10 @@ pub const Engine = struct {
     }
 
     pub fn gatherColsMasked(self: *const Engine, enc: *const metal.Encoder, src: metal.Buffer, idx: metal.Buffer, mask: ?metal.Buffer, dst: metal.Buffer, rows: u32, cols: u32, dst_stride: u32, dst_off: u32) void {
+        if (self.cpu_pool) |pool| {
+            cpu_ops.gatherColsMasked(pool, src, idx, mask, dst, rows, cols, dst_stride, dst_off);
+            return;
+        }
         enc.setPipeline(self.p_gather_cols_masked);
         enc.setBuffer(src, 0, 0);
         enc.setBuffer(idx, 0, 1);
@@ -1281,6 +1544,10 @@ pub const Engine = struct {
     }
 
     pub fn af2MsaRowAttn(self: *const Engine, enc: *const metal.Encoder, q: metal.Buffer, k: metal.Buffer, v: metal.Buffer, g: metal.Buffer, bias: metal.Buffer, mask: metal.Buffer, o: metal.Buffer, S: u32, L: u32, H: u32, D: u32) void {
+        if (self.cpu_pool) |pool| {
+            cpu_ops.af2MsaRowAttn(pool, q, k, v, g, bias, mask, o, S, L, H, D);
+            return;
+        }
         enc.setPipeline(self.p_af2_msa_row_attn);
         enc.setBuffer(q, 0, 0);
         enc.setBuffer(k, 0, 1);
@@ -1294,6 +1561,10 @@ pub const Engine = struct {
     }
 
     pub fn af2MsaColAttn(self: *const Engine, enc: *const metal.Encoder, q: metal.Buffer, k: metal.Buffer, v: metal.Buffer, g: metal.Buffer, mask: metal.Buffer, o: metal.Buffer, S: u32, L: u32, H: u32, D: u32) void {
+        if (self.cpu_pool) |pool| {
+            cpu_ops.af2MsaColAttn(pool, q, k, v, g, mask, o, S, L, H, D);
+            return;
+        }
         enc.setPipeline(self.p_af2_msa_col_attn);
         enc.setBuffer(q, 0, 0);
         enc.setBuffer(k, 0, 1);
@@ -1306,6 +1577,10 @@ pub const Engine = struct {
     }
 
     pub fn af2MaskedColMean(self: *const Engine, enc: *const metal.Encoder, x: metal.Buffer, mask: metal.Buffer, y: metal.Buffer, S: u32, L: u32, C: u32) void {
+        if (self.cpu_pool) |pool| {
+            cpu_ops.af2MaskedColMean(pool, x, mask, y, S, L, C);
+            return;
+        }
         enc.setPipeline(self.p_af2_masked_col_mean);
         enc.setBuffer(x, 0, 0);
         enc.setBuffer(mask, 0, 1);
@@ -1315,6 +1590,10 @@ pub const Engine = struct {
     }
 
     pub fn af2GlobalColSdpa(self: *const Engine, enc: *const metal.Encoder, q: metal.Buffer, k: metal.Buffer, v: metal.Buffer, g: metal.Buffer, mask: metal.Buffer, o: metal.Buffer, S: u32, L: u32, H: u32, D: u32) void {
+        if (self.cpu_pool) |pool| {
+            cpu_ops.af2GlobalColSdpa(pool, q, k, v, g, mask, o, S, L, H, D);
+            return;
+        }
         enc.setPipeline(self.p_af2_global_col_sdpa);
         enc.setBuffer(q, 0, 0);
         enc.setBuffer(k, 0, 1);
@@ -1327,6 +1606,10 @@ pub const Engine = struct {
     }
 
     pub fn af2OpmRaw(self: *const Engine, enc: *const metal.Encoder, a: metal.Buffer, b: metal.Buffer, mask: metal.Buffer, o: metal.Buffer, norm: metal.Buffer, S: u32, L: u32, C: u32) void {
+        if (self.cpu_pool) |pool| {
+            cpu_ops.af2OpmRaw(pool, a, b, mask, o, norm, S, L, C);
+            return;
+        }
         enc.setPipeline(self.p_af2_opm_raw);
         enc.setBuffer(a, 0, 0);
         enc.setBuffer(b, 0, 1);
@@ -1338,6 +1621,10 @@ pub const Engine = struct {
     }
 
     pub fn af2DivAddPair(self: *const Engine, enc: *const metal.Encoder, z: metal.Buffer, y: metal.Buffer, norm: metal.Buffer, L: u32, C: u32) void {
+        if (self.cpu_pool) |pool| {
+            cpu_ops.af2DivAddPair(pool, z, y, norm, L, C);
+            return;
+        }
         enc.setPipeline(self.p_af2_div_add_pair);
         enc.setBuffer(z, 0, 0);
         enc.setBuffer(y, 0, 1);
@@ -1348,6 +1635,10 @@ pub const Engine = struct {
     }
 
     pub fn af2PtsGlobal(self: *const Engine, enc: *const metal.Encoder, proj: metal.Buffer, rig: metal.Buffer, out: metal.Buffer, L: u32, H: u32, P: u32, stride: u32, off: u32, is_multimer: bool) void {
+        if (self.cpu_pool) |pool| {
+            cpu_ops.af2PtsGlobal(pool, proj, rig, out, L, H, P, stride, off, is_multimer);
+            return;
+        }
         enc.setPipeline(self.p_af2_pts_global);
         enc.setBuffer(proj, 0, 0);
         enc.setBuffer(rig, 0, 1);
@@ -1357,6 +1648,10 @@ pub const Engine = struct {
     }
 
     pub fn af2IpaAttn(self: *const Engine, enc: *const metal.Encoder, q_sc: metal.Buffer, k_sc: metal.Buffer, q_pt: metal.Buffer, k_pt: metal.Buffer, b2d: metal.Buffer, pw: metal.Buffer, seq_mask: metal.Buffer, attn: metal.Buffer, params: Af2IpaAttnParams) void {
+        if (self.cpu_pool) |pool| {
+            cpu_ops.af2IpaAttn(pool, q_sc, k_sc, q_pt, k_pt, b2d, pw, seq_mask, attn, params);
+            return;
+        }
         enc.setPipeline(self.p_af2_ipa_attn);
         enc.setBuffer(q_sc, 0, 0);
         enc.setBuffer(k_sc, 0, 1);
@@ -1371,6 +1666,10 @@ pub const Engine = struct {
     }
 
     pub fn af2IpaOut(self: *const Engine, enc: *const metal.Encoder, attn: metal.Buffer, v_sc: metal.Buffer, v_pt: metal.Buffer, z: metal.Buffer, rig: metal.Buffer, fin: metal.Buffer, params: Af2IpaOutParams) void {
+        if (self.cpu_pool) |pool| {
+            cpu_ops.af2IpaOut(pool, attn, v_sc, v_pt, z, rig, fin, params);
+            return;
+        }
         enc.setPipeline(self.p_af2_ipa_out);
         enc.setBuffer(attn, 0, 0);
         enc.setBuffer(v_sc, 0, 1);
@@ -1384,6 +1683,10 @@ pub const Engine = struct {
     }
 
     pub fn af2RigidUpdate(self: *const Engine, enc: *const metal.Encoder, rig: metal.Buffer, upd: metal.Buffer, L: u32) void {
+        if (self.cpu_pool) |pool| {
+            cpu_ops.af2RigidUpdate(pool, rig, upd, L);
+            return;
+        }
         enc.setPipeline(self.p_af2_rigid_update);
         enc.setBuffer(rig, 0, 0);
         enc.setBuffer(upd, 0, 1);
@@ -1392,6 +1695,10 @@ pub const Engine = struct {
     }
 
     pub fn geluInplace(self: *const Engine, enc: *const metal.Encoder, x: metal.Buffer, n: u32) void {
+        if (self.cpu_pool) |pool| {
+            cpu_ops.geluInplace(pool, x, n);
+            return;
+        }
         enc.setPipeline(self.p_gelu_inplace);
         enc.setBuffer(x, 0, 0);
         enc.setValue(n, 1);
@@ -1399,6 +1706,10 @@ pub const Engine = struct {
     }
 
     pub fn ef2PairJoin(self: *const Engine, enc: *const metal.Encoder, s: metal.Buffer, out: metal.Buffer, T: u32, C: u32) void {
+        if (self.cpu_pool) |pool| {
+            cpu_ops.ef2PairJoin(pool, s, out, T, C);
+            return;
+        }
         enc.setPipeline(self.p_ef2_pair_join);
         enc.setBuffer(s, 0, 0);
         enc.setBuffer(out, 0, 1);
@@ -1407,6 +1718,10 @@ pub const Engine = struct {
     }
 
     pub fn ef2RmsModulate(self: *const Engine, enc: *const metal.Encoder, x: metal.Buffer, mod: metal.Buffer, y: metal.Buffer, rows: u32, dim: u32, mod_stride: u32, shift_off: u32, scale_off: u32, eps: f32) void {
+        if (self.cpu_pool) |pool| {
+            cpu_ops.ef2RmsModulate(pool, x, mod, y, rows, dim, mod_stride, shift_off, scale_off, eps);
+            return;
+        }
         enc.setPipeline(self.p_ef2_rms_modulate);
         enc.setBuffer(x, 0, 0);
         enc.setBuffer(mod, 0, 1);
@@ -1423,6 +1738,10 @@ pub const Engine = struct {
     }
 
     pub fn ef2SwaQkNormRope(self: *const Engine, enc: *const metal.Encoder, qkv: metal.Buffer, cos_t: metal.Buffer, sin_t: metal.Buffer, A: u32, H: u32, D: u32, eps: f32, round_bf16: bool) void {
+        if (self.cpu_pool) |pool| {
+            cpu_ops.ef2SwaQkNormRope(pool, qkv, cos_t, sin_t, A, H, D, eps, round_bf16);
+            return;
+        }
         enc.setPipeline(self.p_ef2_swa_qk_norm_rope);
         enc.setBuffer(qkv, 0, 0);
         enc.setBuffer(cos_t, 0, 1);
@@ -1432,6 +1751,10 @@ pub const Engine = struct {
     }
 
     pub fn ef2SwaAttn(self: *const Engine, enc: *const metal.Encoder, qkv: metal.Buffer, atom_mask: metal.Buffer, atom_rank: metal.Buffer, out: metal.Buffer, A: u32, H: u32, D: u32, hw: u32) void {
+        if (self.cpu_pool) |pool| {
+            cpu_ops.ef2SwaAttn(pool, qkv, atom_mask, atom_rank, out, A, H, D, hw);
+            return;
+        }
         enc.setPipeline(self.p_ef2_swa_attn);
         enc.setBuffer(qkv, 0, 0);
         enc.setBuffer(atom_mask, 0, 1);
@@ -1442,6 +1765,10 @@ pub const Engine = struct {
     }
 
     pub fn ef2RowAttnPool(self: *const Engine, enc: *const metal.Encoder, scores: metal.Buffer, z: metal.Buffer, pooled: metal.Buffer, T: u32, C: u32) void {
+        if (self.cpu_pool) |pool| {
+            cpu_ops.ef2RowAttnPool(pool, scores, z, pooled, T, C);
+            return;
+        }
         enc.setPipeline(self.p_ef2_row_attn_pool);
         enc.setBuffer(scores, 0, 0);
         enc.setBuffer(z, 0, 1);
@@ -1451,6 +1778,10 @@ pub const Engine = struct {
     }
 
     pub fn af3AtomPairInit(self: *const Engine, enc: *const metal.Encoder, ref_pos: metal.Buffer, atom_mask: metal.Buffer, atom_uid: metal.Buffer, w_pos: metal.Buffer, w_dist: metal.Buffer, w_mask: metal.Buffer, p_buf: metal.Buffer, N_pad: u32, N_real: u32, atom_z: u32) void {
+        if (self.cpu_pool) |pool| {
+            cpu_ops.af3AtomPairInit(pool, ref_pos, atom_mask, atom_uid, w_pos, w_dist, w_mask, p_buf, N_pad, N_real, atom_z);
+            return;
+        }
         enc.setPipeline(self.p_af3_atom_pair_init);
         enc.setBuffer(ref_pos, 0, 0);
         enc.setBuffer(atom_mask, 0, 1);
@@ -1464,6 +1795,10 @@ pub const Engine = struct {
     }
 
     pub fn af3AtomPairAdd(self: *const Engine, enc: *const metal.Encoder, p_buf: metal.Buffer, c_q: metal.Buffer, c_k: metal.Buffer, z_p: ?metal.Buffer, atom_tok: metal.Buffer, atom_mask: metal.Buffer, N_pad: u32, N_real: u32, T: u32, atom_z: u32) void {
+        if (self.cpu_pool) |pool| {
+            cpu_ops.af3AtomPairAdd(pool, p_buf, c_q, c_k, z_p, atom_tok, atom_mask, N_pad, N_real, T, atom_z);
+            return;
+        }
         enc.setPipeline(self.p_af3_atom_pair_add);
         enc.setBuffer(p_buf, 0, 0);
         enc.setBuffer(c_q, 0, 1);
@@ -1476,6 +1811,10 @@ pub const Engine = struct {
     }
 
     pub fn af3AtomWindowSdpa(self: *const Engine, enc: *const metal.Encoder, q: metal.Buffer, k: metal.Buffer, v: metal.Buffer, g: metal.Buffer, bias: metal.Buffer, atom_mask: metal.Buffer, out: metal.Buffer, N_pad: u32, N_real: u32, H: u32, D: u32, bias_stride: u32, bias_off: u32) void {
+        if (self.cpu_pool) |pool| {
+            cpu_ops.af3AtomWindowSdpa(pool, q, k, v, g, bias, atom_mask, out, N_pad, N_real, H, D, bias_stride, bias_off);
+            return;
+        }
         enc.setPipeline(self.p_af3_atom_window_sdpa);
         enc.setBuffer(q, 0, 0);
         enc.setBuffer(k, 0, 1);
@@ -1490,6 +1829,10 @@ pub const Engine = struct {
     }
 
     pub fn ef2PlddtAtom(self: *const Engine, enc: *const metal.Encoder, single_ln: metal.Buffer, atom_to_token: metal.Buffer, atom_slot: metal.Buffer, plddt_w: metal.Buffer, out_plddt: metal.Buffer, A: u32, D: u32, n_bins: u32) void {
+        if (self.cpu_pool) |pool| {
+            cpu_ops.ef2PlddtAtom(pool, single_ln, atom_to_token, atom_slot, plddt_w, out_plddt, A, D, n_bins);
+            return;
+        }
         enc.setPipeline(self.p_ef2_plddt_atom);
         enc.setBuffer(single_ln, 0, 0);
         enc.setBuffer(atom_to_token, 0, 1);
@@ -1501,13 +1844,7 @@ pub const Engine = struct {
     }
 };
 
-test "GPU GEMM (F32 & BF16), LayerNorm, RMSNorm, and SDPA match CPU reference" {
-    var eng = Engine.init() catch |err| {
-        if (err == error.MetalUnavailable) return error.SkipZigTest;
-        return err;
-    };
-    defer eng.deinit();
-
+fn runKernelParitySuite(eng: *Engine) !void {
     const pool = metal.AutoreleasePool.push();
     defer pool.pop();
 
@@ -1568,8 +1905,9 @@ test "GPU GEMM (F32 & BF16), LayerNorm, RMSNorm, and SDPA match CPU reference" {
                 const x_bf: f32 = @bitCast(@as(u32, x_bf_u16) << 16);
                 ref_bf += x_bf * w_v;
             }
+            // Verify BF16 GEMM (CPU computes exact F32*BF16 while Metal MMA rounds X to BF16)
             try std.testing.expectApproxEqAbs(ref, yf[m * N + n], 1e-4);
-            try std.testing.expectApproxEqAbs(ref_bf, yb[m * N + n], 2e-3);
+            try std.testing.expectApproxEqAbs(if (eng.use_cpu) ref else ref_bf, yb[m * N + n], 2e-3);
         }
     }
 
@@ -2487,10 +2825,23 @@ test "GPU GEMM (F32 & BF16), LayerNorm, RMSNorm, and SDPA match CPU reference" {
     }
 }
 
-test "Metal fused Q8 and Q4 quantized GEMM (small & large tiles, bias & accumulate)" {
-    const allocator = std.testing.allocator;
-    var eng = try Engine.init();
+test "Metal GPU full kernel suite matches exact reference" {
+    var eng = Engine.initWithOptions(.metal, 0) catch |err| {
+        if (err == error.MetalUnavailable) return error.SkipZigTest;
+        return err;
+    };
     defer eng.deinit();
+    try runKernelParitySuite(&eng);
+}
+
+test "Pure-Zig SIMD CPU full kernel suite matches exact reference" {
+    var eng = try Engine.initWithOptions(.cpu, 4);
+    defer eng.deinit();
+    try runKernelParitySuite(&eng);
+}
+
+fn runQuantGemmSuite(eng: *Engine) !void {
+    const allocator = std.testing.allocator;
 
     // Test both small-M (16x32 tile, M=19) and large-M (64x64 tile, M=133) with non-multiple N=131, K=96
     const shapes = [_][3]u32{
@@ -2642,4 +2993,19 @@ test "Metal fused Q8 and Q4 quantized GEMM (small & large tiles, bias & accumula
         try std.testing.expect(rel_q4 < 0.08); // uniform [-0.25, 0.25] theoretical 4-bit floor is 1/15 = 6.67%
         try std.testing.expect(rel_q4_exact < 0.004); // exact match to dequantized Q4 up to BF16 MMA rounding!
     }
+}
+
+test "Metal fused Q8 and Q4 quantized GEMM (small & large tiles, bias & accumulate)" {
+    var eng = Engine.initWithOptions(.metal, 0) catch |err| {
+        if (err == error.MetalUnavailable) return error.SkipZigTest;
+        return err;
+    };
+    defer eng.deinit();
+    try runQuantGemmSuite(&eng);
+}
+
+test "CPU fused Q8 and Q4 quantized GEMM (small & large tiles, bias & accumulate)" {
+    var eng = try Engine.initWithOptions(.cpu, 4);
+    defer eng.deinit();
+    try runQuantGemmSuite(&eng);
 }

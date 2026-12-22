@@ -1,6 +1,7 @@
 //! zfold — standalone multi-model protein structure prediction (SimpleFold2, Boltz-2) in Zig + Apple Metal.
 
 pub const metal = @import("metal.zig");
+pub const cpu_ops = @import("cpu_ops.zig");
 pub const safetensors = @import("safetensors.zig");
 pub const gpu = @import("gpu.zig");
 pub const aa_templates = @import("aa_templates.zig");
@@ -38,6 +39,7 @@ pub const cif_writer = @import("cif_writer.zig");
 
 test {
     _ = metal;
+    _ = cpu_ops;
     _ = safetensors;
     _ = gpu;
     _ = featurize;

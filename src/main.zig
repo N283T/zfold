@@ -74,6 +74,8 @@ const usage_text =
     \\      --q8                 Quantize bulk linear weights to 8-bit INT8 (G=32, fused Metal GEMM, ~3.5x smaller than FP32)
     \\      --q4                 Quantize bulk linear weights to 4-bit INT4 (G=32 affine, fused Metal GEMM, ~6.4x smaller than FP32)
     \\      --quant MODE         Weight precision: none, bf16, q8, q4 (auto-detects pre-quantized safetensors)
+    \\      --device MODE        Compute device: auto (Metal on Apple Silicon, CPU fallback on Linux), metal, or cpu
+    \\      --threads N          CPU worker threads when running with --device cpu (default: auto CPU count)
     \\      --cache-dir DIR      Weight cache root (default: ~/.cache/simplefold2)
     \\      --boltz2-dir DIR     Override Boltz-2 safetensors directory (default: ~/.cache/zfold/boltz2)
     \\      --boltz2-aff PATH    Override Boltz-2 affinity safetensors path (default: ~/.cache/zfold/boltz2/affinity.safetensors)
@@ -182,6 +184,8 @@ const Config = struct {
     bf16_set: bool = false,
     quant_mode: zfold.gpu.QuantMode = .none,
     quant_set: bool = false,
+    device_mode: zfold.gpu.DeviceMode = .auto,
+    threads: usize = 0,
     cache_dir: ?[]const u8 = null,
     boltz2_dir: ?[]const u8 = null,
     boltz2_aff: ?[]const u8 = null,
@@ -495,6 +499,18 @@ fn parseArgs(arena: std.mem.Allocator, args: []const []const u8) !Config {
                 c.bf16 = true;
                 c.quant_mode = .q4;
             } else fail("invalid --quant '{s}' (want none, bf16, q8, or q4)", .{v});
+        } else if (std.mem.eql(u8, a, "--device")) {
+            const v = nextVal(args, &i, a);
+            if (std.ascii.eqlIgnoreCase(v, "auto")) {
+                c.device_mode = .auto;
+            } else if (std.ascii.eqlIgnoreCase(v, "metal") or std.ascii.eqlIgnoreCase(v, "gpu")) {
+                c.device_mode = .metal;
+            } else if (std.ascii.eqlIgnoreCase(v, "cpu")) {
+                c.device_mode = .cpu;
+            } else fail("invalid --device '{s}' (want auto, metal, or cpu)", .{v});
+        } else if (std.mem.eql(u8, a, "--threads") or std.mem.eql(u8, a, "-j")) {
+            const v = nextVal(args, &i, a);
+            c.threads = std.fmt.parseInt(usize, v, 10) catch fail("invalid --threads '{s}'", .{v});
         } else if (std.mem.eql(u8, a, "--cache-dir")) {
             c.cache_dir = nextVal(args, &i, a);
         } else if (std.mem.eql(u8, a, "--e1-dir")) {
@@ -1223,7 +1239,7 @@ pub fn main(init: std.process.Init) !void {
     const home = init.environ_map.get("HOME") orelse ".";
     const sf2_cache_env = init.environ_map.get("SIMPLEFOLD2_CACHE");
 
-    var eng = zfold.gpu.Engine.init() catch |err| fail("Metal GPU init: {s}", .{@errorName(err)});
+    var eng = zfold.gpu.Engine.initWithOptions(cfg.device_mode, cfg.threads) catch |err| fail("Compute engine init: {s}", .{@errorName(err)});
     defer eng.deinit();
     eng.quant_mode = cfg.quant_mode;
 
@@ -1233,16 +1249,25 @@ pub fn main(init: std.process.Init) !void {
             .q4 => "q4",
             .none => if (cfg.bf16) "bf16" else "fp32",
         };
-        std.debug.print("zfold {s} on {s} ({d:.1} GiB working set, weights={s})\n", .{
-            build_options.version,
-            eng.dev.name(),
-            @as(f64, @floatFromInt(eng.dev.working_set)) / (1024.0 * 1024.0 * 1024.0),
-            q_label,
-        });
+        if (eng.use_cpu) {
+            std.debug.print("zfold {s} on {s} (weights={s})\n", .{
+                build_options.version,
+                eng.dev.name(),
+                q_label,
+            });
+        } else {
+            std.debug.print("zfold {s} on {s} ({d:.1} GiB working set, weights={s})\n", .{
+                build_options.version,
+                eng.dev.name(),
+                @as(f64, @floatFromInt(eng.dev.working_set)) / (1024.0 * 1024.0 * 1024.0),
+                q_label,
+            });
+        }
     }
     defer {
         if (!cfg.quiet and eng.weight_bytes > 0) {
-            std.debug.print("      GPU linear weights allocated: {d:.1} MiB\n", .{
+            std.debug.print("      {s} linear weights allocated: {d:.1} MiB\n", .{
+                if (eng.use_cpu) "CPU" else "GPU",
                 @as(f64, @floatFromInt(eng.weight_bytes)) / (1024.0 * 1024.0),
             });
         }
