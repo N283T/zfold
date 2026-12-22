@@ -850,6 +850,40 @@ fn findTargetLigand(chains: []const zfold.boltz2.ChainInput) ?struct { chain_idx
     return .{ .chain_idx = lig_idx.?, .mw = lig_mw };
 }
 
+fn printPoseBustersReport(
+    gpa: std.mem.Allocator,
+    chains: []const zfold.boltz2.ChainInput,
+    atoms: []const zfold.boltz2.AtomRecord,
+    coords: []const f32,
+    quiet: bool,
+) !?zfold.posebusters.PoseBustersResult {
+    var first_pb: ?zfold.posebusters.PoseBustersResult = null;
+    for (chains, 0..) |ch, ci| {
+        if (ch == .ligand) {
+            const pb = try zfold.posebusters.evaluateComplex(gpa, atoms, coords, ch.ligand, ci);
+            if (first_pb == null) first_pb = pb;
+            if (!quiet) {
+                std.debug.print("[posebusters] {s}: PB-valid={any} ({d}/{d}) | bonds={any} angles={any} int_clash={any} arom={any}({d:.3}A) chiral={any} prot_clash={any}(min={d:.2}A) vol_ov={d:.2}%\n", .{
+                    ch.ligand.comp_id,
+                    pb.isPbValid(),
+                    pb.passedCount(),
+                    zfold.posebusters.PoseBustersResult.total_checks,
+                    pb.bond_lengths_ok,
+                    pb.bond_angles_ok,
+                    pb.no_internal_clash,
+                    pb.aromatic_flatness_ok,
+                    pb.max_aromatic_dev,
+                    pb.chirality_ok,
+                    pb.no_protein_clash,
+                    pb.min_protein_dist,
+                    pb.volume_overlap * 100.0,
+                });
+            }
+        }
+    }
+    return first_pb;
+}
+
 fn printAffinityResult(res: zfold.affinity.AffinityResult, pose_mode: AffinityPoseMode, crop_full: usize, elapsed_ms: f64) void {
     const crop_str: []const u8 = if (res.was_cropped) "cropped" else "full";
     std.debug.print(
@@ -1622,12 +1656,18 @@ fn runBoltz2(
             const m = scores[si];
             if (inp.n_chains > 1) {
                 if (ligands.items.len > 0) {
-                    std.debug.print("        rank {d} (seed={d}): score={d:.4} pLDDT={d:.2} pTM={d:.4} ipTM={d:.4} lig_ipTM={d:.4} gPDE={d:.3}\n", .{
-                        rank + 1, cfg.seed +% si, m.ranking_score, m.mean_plddt, m.ptm, m.iptm, m.ligand_iptm, m.gpde,
-                    });
+                    if (m.ipsae > 0.0) {
+                        std.debug.print("        rank {d} (seed={d}): score={d:.4} pLDDT={d:.2} pTM={d:.4} ipTM={d:.4} lig_ipTM={d:.4} ipSAE={d:.4} pDockQ2={d:.4} LIS={d:.4} gPDE={d:.3}\n", .{
+                            rank + 1, cfg.seed +% si, m.ranking_score, m.mean_plddt, m.ptm, m.iptm, m.ligand_iptm, m.ipsae, m.pdockq2, m.lis, m.gpde,
+                        });
+                    } else {
+                        std.debug.print("        rank {d} (seed={d}): score={d:.4} pLDDT={d:.2} pTM={d:.4} ipTM={d:.4} lig_ipTM={d:.4} gPDE={d:.3}\n", .{
+                            rank + 1, cfg.seed +% si, m.ranking_score, m.mean_plddt, m.ptm, m.iptm, m.ligand_iptm, m.gpde,
+                        });
+                    }
                 } else {
-                    std.debug.print("        rank {d} (seed={d}): score={d:.4} pLDDT={d:.2} pTM={d:.4} ipTM={d:.4} gPDE={d:.3}\n", .{
-                        rank + 1, cfg.seed +% si, m.ranking_score, m.mean_plddt, m.ptm, m.iptm, m.gpde,
+                    std.debug.print("        rank {d} (seed={d}): score={d:.4} pLDDT={d:.2} pTM={d:.4} ipTM={d:.4} ipSAE={d:.4} pDockQ2={d:.4} LIS={d:.4} gPDE={d:.3}\n", .{
+                        rank + 1, cfg.seed +% si, m.ranking_score, m.mean_plddt, m.ptm, m.iptm, m.ipsae, m.pdockq2, m.lis, m.gpde,
                     });
                 }
             } else {
@@ -1641,6 +1681,9 @@ fn runBoltz2(
     const best = order[0];
     const nr3: usize = @as(usize, inp.n_atoms_real) * 3;
     try zfold.cif_writer.writeBoltz2Structure(io, cfg.out_path, &inp, samples[best][0..nr3], scores[best].plddt_atom);
+    if (ligands.items.len > 0) {
+        _ = try printPoseBustersReport(gpa, chain_inputs.items, inp.atoms, samples[best][0..nr3], cfg.quiet);
+    }
     if (K > 1) {
         for (order, 0..) |si, rank| {
             const p = try sampleOutPath(arena, cfg.out_path, rank + 1);
@@ -2185,9 +2228,15 @@ fn runEsmfold2(
         if (!cfg.quiet) {
             const bconf = best_conf.?;
             if (chain_inputs.items.len > 1) {
-                std.debug.print("[4/4] Done in {d:.0} ms | pLDDT={d:.2}  pTM={d:.4}  ipTM={d:.4}\n", .{
-                    elapsedMs(t2, t3), bconf.mean_plddt, bconf.ptm, bconf.iptm,
-                });
+                if (bconf.ipsae > 0.0) {
+                    std.debug.print("[4/4] Done in {d:.0} ms | pLDDT={d:.2}  pTM={d:.4}  ipTM={d:.4}  ipSAE={d:.4}  pDockQ2={d:.4}  LIS={d:.4}\n", .{
+                        elapsedMs(t2, t3), bconf.mean_plddt, bconf.ptm, bconf.iptm, bconf.ipsae, bconf.pdockq2, bconf.lis,
+                    });
+                } else {
+                    std.debug.print("[4/4] Done in {d:.0} ms | pLDDT={d:.2}  pTM={d:.4}  ipTM={d:.4}\n", .{
+                        elapsedMs(t2, t3), bconf.mean_plddt, bconf.ptm, bconf.iptm,
+                    });
+                }
             } else {
                 std.debug.print("[4/4] Done in {d:.0} ms | pLDDT={d:.2}  pTM={d:.4}\n", .{
                     elapsedMs(t2, t3), bconf.mean_plddt, bconf.ptm,
@@ -2199,6 +2248,9 @@ fn runEsmfold2(
     const bc = best_coords.?;
     const bconf = best_conf.?;
     try zfold.cif_writer.writeAtomRecordsStructure(io, cfg.out_path, inp.atom_records, bc[0..nr3], bconf.plddt_atom);
+    if (ligands.items.len > 0) {
+        _ = try printPoseBustersReport(gpa, chain_inputs.items, inp.atom_records, bc[0..nr3], cfg.quiet);
+    }
 
     var aff_res: ?zfold.affinity.AffinityResult = null;
     if (cfg.affinity) {
@@ -2414,9 +2466,15 @@ fn runProtenix2(
         if (!cfg.quiet) {
             const bconf = best_conf.?;
             if (chain_inputs.items.len > 1) {
-                std.debug.print("[4/4] Done in {d:.0} ms | pLDDT={d:.2}  pTM={d:.4}  ipTM={d:.4}\n", .{
-                    elapsedMs(t2, t3), bconf.mean_plddt, bconf.ptm, bconf.iptm,
-                });
+                if (bconf.ipsae > 0.0) {
+                    std.debug.print("[4/4] Done in {d:.0} ms | pLDDT={d:.2}  pTM={d:.4}  ipTM={d:.4}  ipSAE={d:.4}  pDockQ2={d:.4}  LIS={d:.4}\n", .{
+                        elapsedMs(t2, t3), bconf.mean_plddt, bconf.ptm, bconf.iptm, bconf.ipsae, bconf.pdockq2, bconf.lis,
+                    });
+                } else {
+                    std.debug.print("[4/4] Done in {d:.0} ms | pLDDT={d:.2}  pTM={d:.4}  ipTM={d:.4}\n", .{
+                        elapsedMs(t2, t3), bconf.mean_plddt, bconf.ptm, bconf.iptm,
+                    });
+                }
             } else {
                 std.debug.print("[4/4] Done in {d:.0} ms | pLDDT={d:.2}  pTM={d:.4}\n", .{
                     elapsedMs(t2, t3), bconf.mean_plddt, bconf.ptm,
@@ -2428,6 +2486,9 @@ fn runProtenix2(
     const bc = best_coords.?;
     const bconf = best_conf.?;
     try zfold.cif_writer.writeAtomRecordsStructure(io, cfg.out_path, inp.atom_records, bc[0..nr3], bconf.plddt_atom);
+    if (ligands.items.len > 0) {
+        _ = try printPoseBustersReport(gpa, chain_inputs.items, inp.atom_records, bc[0..nr3], cfg.quiet);
+    }
 
     var aff_res: ?zfold.affinity.AffinityResult = null;
     if (cfg.affinity) {
@@ -2687,6 +2748,9 @@ fn runChai1(
     const bc = best_coords.?;
     const bconf = best_conf.?;
     const nr3: usize = @as(usize, n_atoms_chai) * 3;
+    if (ligands.items.len > 0) {
+        _ = try printPoseBustersReport(gpa, chain_inputs.items, atom_records_copy, bc[0..nr3], cfg.quiet);
+    }
     var aff_res: ?zfold.affinity.AffinityResult = null;
     if (cfg.affinity) {
         const first_msa: ?*const zfold.msa.Msa = if (msa_ptrs.len > 0) msa_ptrs[0] else null;
@@ -3886,6 +3950,9 @@ fn runScreen(
                     row.ptm = conf.ptm;
                     row.iptm = conf.iptm;
                     row.ligand_iptm = conf.ligand_iptm;
+                    row.ipsae = conf.ipsae;
+                    row.pdockq2 = conf.pdockq2;
+                    row.lis = conf.lis;
                     out_plddt = try gpa.dupe(f32, conf.plddt_atom);
                     out_atoms = try gpa.dupe(zfold.boltz2.AtomRecord, inp.atoms);
 
@@ -3947,6 +4014,9 @@ fn runScreen(
                     row.mean_plddt = conf.mean_plddt;
                     row.ptm = conf.ptm;
                     row.iptm = conf.iptm;
+                    row.ipsae = conf.ipsae;
+                    row.pdockq2 = conf.pdockq2;
+                    row.lis = conf.lis;
                     row.ranking_score = 0.8 * conf.iptm + 0.2 * conf.ptm;
                     out_plddt = try gpa.dupe(f32, conf.plddt_atom);
                     out_atoms = try gpa.dupe(zfold.boltz2.AtomRecord, inp.atom_records);
@@ -3970,6 +4040,9 @@ fn runScreen(
                     row.mean_plddt = conf.mean_plddt;
                     row.ptm = conf.ptm;
                     row.iptm = conf.iptm;
+                    row.ipsae = conf.ipsae;
+                    row.pdockq2 = conf.pdockq2;
+                    row.lis = conf.lis;
                     row.ranking_score = 0.8 * conf.iptm + 0.2 * conf.ptm;
                     out_plddt = try gpa.dupe(f32, conf.plddt_atom);
                     out_atoms = try gpa.dupe(zfold.boltz2.AtomRecord, inp.atom_records);
@@ -3993,6 +4066,9 @@ fn runScreen(
                     row.mean_plddt = conf.mean_plddt;
                     row.ptm = conf.ptm;
                     row.iptm = conf.iptm;
+                    row.ipsae = conf.ipsae;
+                    row.pdockq2 = conf.pdockq2;
+                    row.lis = conf.lis;
                     row.ranking_score = 0.8 * conf.iptm + 0.2 * conf.ptm;
                     out_plddt = try gpa.dupe(f32, conf.plddt_atom);
                     out_atoms = try gpa.dupe(zfold.boltz2.AtomRecord, inp.atom_records);
@@ -4038,6 +4114,14 @@ fn runScreen(
                 any_affinity = true;
             }
 
+            // PoseBusters physical/chemical validity check for ligand candidates
+            if (cand_lig_opt) |*clig| {
+                const pb = try zfold.posebusters.evaluateComplex(gpa, out_atoms, out_coords, clig, cand_chain_idx);
+                row.has_pb = true;
+                row.pb_valid = pb.isPbValid();
+                row.pb_passed = pb.passedCount();
+            }
+
             if (save_structs) {
                 const safe_id = try zfold.screen.sanitizeId(gpa, cand.id);
                 defer gpa.free(safe_id);
@@ -4056,8 +4140,12 @@ fn runScreen(
 
             if (!cfg.quiet) {
                 if (row.has_affinity) {
-                    std.debug.print("  [{d}/{d}] {s: <18} ({s: <7}) | pLDDT={d: >5.1} | ipTM={d:.4} | val={d: >7.4} P(bind)={d:.3} | {d:.2} s\n", .{
-                        ci + 1, lib.items.len, cand.id, @tagName(cand.kind), row.mean_plddt, row.iptm, row.affinity_pred_value, row.affinity_prob_binary, row.elapsed_ms / 1000.0,
+                    std.debug.print("  [{d}/{d}] {s: <18} ({s: <7}) | pLDDT={d: >5.1} | ipTM={d:.4} | PB={d}/10 | val={d: >7.4} P(bind)={d:.3} | {d:.2} s\n", .{
+                        ci + 1, lib.items.len, cand.id, @tagName(cand.kind), row.mean_plddt, row.iptm, row.pb_passed, row.affinity_pred_value, row.affinity_prob_binary, row.elapsed_ms / 1000.0,
+                    });
+                } else if (row.ipsae > 0.0) {
+                    std.debug.print("  [{d}/{d}] {s: <18} ({s: <7}) | pLDDT={d: >5.1} | ipTM={d:.4} | ipSAE={d:.4} | pDockQ2={d:.4} | LIS={d:.4} | {d:.2} s\n", .{
+                        ci + 1, lib.items.len, cand.id, @tagName(cand.kind), row.mean_plddt, row.iptm, row.ipsae, row.pdockq2, row.lis, row.elapsed_ms / 1000.0,
                     });
                 } else {
                     std.debug.print("  [{d}/{d}] {s: <18} ({s: <7}) | pLDDT={d: >5.1} | pTM={d:.4} | ipTM={d:.4} | rank={d:.4} | {d:.2} s\n", .{

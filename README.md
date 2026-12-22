@@ -167,6 +167,11 @@ Screen a fixed receptor target (`--sequence`/`--fasta` + optional `--msa`, `--dn
 | **MDM2 × 4 Peptides** (FASTA PPI screen) | ESMFold2 `--q8` (`ESMC-6B` 1× load) | `7.24 s` (`7.0 GiB`) | **`0.73 s / complex`** | **`#1 PMI_superbinder`** (`ipTM 0.940, pLDDT 92.0`) vs `polyG` (`ipTM 0.126`) |
 | **Streptavidin × Mixed (`smiles`+`protein`+`dna`)** | Boltz-2 `--bf16 --steps 50 --affinity` | `1.68 s` (`993 MiB`) | **`2.36 s / complex`** | **`#1 biotin`** (`ipTM 0.974, ΔG=-7.71`), **`#2 Strep-tag II`** (`ipTM 0.892, pLDDT 90.3`) |
 
+### 9. Built-In Interface & Pose Quality Metrics: ipSAE (`src/ipsae.zig`) & PoseBusters (`src/posebusters.zig`)
+
+- **ipSAE + pDockQ / pDockQ2 / LIS (`src/ipsae.zig`)**: Pure-Zig implementation of [DunbrackLab/IPSAE v4](https://github.com/DunbrackLab/IPSAE) computed automatically from the PAE matrix + Cβ coordinates + pLDDT across `boltz2`, `esmfold2`, `protenix2`, `chai1`, and `--screen` (`MDM2 + PMI`: `ipSAE = 0.9006, pDockQ2 = 0.7017, LIS = 0.7872` vs `polyG`: `ipSAE = 0.0000`).
+- **PoseBusters (`src/posebusters.zig`)**: Zero-RDKit, `zchem`-powered 10-check physical/chemical pose validator (connectivity, covalent bond lengths ±20%, 1,3-bond angles ±20%, internal vdW clash, 5/6-membered aromatic ring flatness ≤ 0.10 Å, sp² C=C double-bond flatness ≤ 0.10 Å, tetrahedral chirality preservation, ligand–protein distance ≤ 5.0 Å, protein steric clash `d/(r_i+r_j) ≥ 0.75`, and 3D voxel `ShapeTversky(α=1,β=0,vdw=0.8) ≤ 0.05` volume overlap). Auto-runs on every predicted protein–ligand complex (`Boltz-2 Strep+Biotin`: **`PB-valid=true (10/10)`**, `min_prot_d = 2.57 Å`, `vol_ov = 0.00%`, `< 1 ms`).
+
 ## Build & Usage
 
 Requires Zig `0.17.1` on Apple silicon macOS (`aarch64-macos`) with `../zchem` checked out alongside `zfold`.

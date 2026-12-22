@@ -19,6 +19,7 @@ const aa = @import("aa_templates.zig");
 const na = @import("nucleic_templates.zig");
 const boltz2 = @import("boltz2.zig");
 const inpaint_mod = @import("inpaint.zig");
+const ipsae_mod = @import("ipsae.zig");
 const ef2_const = @import("esmfold2_constants.zig");
 
 pub const d_pair: u32 = 256;
@@ -1064,6 +1065,10 @@ pub const ConfidenceResult = struct {
     mean_plddt: f32, // [0, 100]
     ptm: f32,
     iptm: f32,
+    ipsae: f32 = 0.0,
+    pdockq: f32 = 0.0,
+    pdockq2: f32 = 0.0,
+    lis: f32 = 0.0,
 
     pub fn deinit(self: *ConfidenceResult) void {
         self.allocator.free(self.plddt_atom);
@@ -2156,6 +2161,19 @@ pub const Model = struct {
             }
         }
 
+        var ipsae_v: f32 = 0.0;
+        var pdq_v: f32 = 0.0;
+        var pdq2_v: f32 = 0.0;
+        var lis_v: f32 = 0.0;
+        if (has_inter) {
+            var ir = try ipsae_mod.computeFromAtoms(self.allocator, pae, inp.atom_records, inp.distogram_atom_idx, coords, plddt_atom, 1.0, inp.asym_id);
+            defer ir.deinit();
+            ipsae_v = ir.ipsae;
+            pdq_v = ir.pdockq;
+            pdq2_v = ir.pdockq2;
+            lis_v = ir.lis;
+        }
+
         return .{
             .allocator = self.allocator,
             .plddt_atom = plddt_atom,
@@ -2163,6 +2181,10 @@ pub const Model = struct {
             .mean_plddt = mean_plddt,
             .ptm = @floatCast(ptm_best),
             .iptm = if (has_inter) @floatCast(iptm_best) else 0.0,
+            .ipsae = ipsae_v,
+            .pdockq = pdq_v,
+            .pdockq2 = pdq2_v,
+            .lis = lis_v,
         };
     }
 

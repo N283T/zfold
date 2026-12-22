@@ -67,6 +67,12 @@ pub const ScreenScoreRow = struct {
     ptm: f32 = 0.0,
     iptm: f32 = 0.0,
     ligand_iptm: f32 = 0.0,
+    ipsae: f32 = 0.0,
+    pdockq2: f32 = 0.0,
+    lis: f32 = 0.0,
+    has_pb: bool = false,
+    pb_valid: bool = false,
+    pb_passed: u32 = 0,
     has_affinity: bool = false,
     affinity_pred_value: f32 = 0.0,
     affinity_prob_binary: f32 = 0.0,
@@ -510,7 +516,7 @@ pub fn writeScoresCsv(io: std.Io, path: []const u8, rows: []const ScreenScoreRow
     var fw = file.writerStreaming(io, &buf);
     const w = &fw.interface;
 
-    try w.writeAll("rank,id,kind,value,status,ranking_score,mean_plddt,ptm,iptm,ligand_iptm,affinity_pred_value,affinity_prob_binary,ic50_uM,delta_g_kcal_mol,mw,elapsed_ms,structure_path\n");
+    try w.writeAll("rank,id,kind,value,status,ranking_score,mean_plddt,ptm,iptm,ligand_iptm,ipsae,pdockq2,lis,pb_valid,pb_passed,affinity_pred_value,affinity_prob_binary,ic50_uM,delta_g_kcal_mol,mw,elapsed_ms,structure_path\n");
     for (rows, 0..) |r, idx| {
         try w.print("{d},", .{idx + 1});
         try writeCsvField(w, r.id);
@@ -523,13 +529,23 @@ pub fn writeScoresCsv(io: std.Io, path: []const u8, rows: []const ScreenScoreRow
             try writeCsvField(w, r.err_msg);
             try w.writeByte(',');
         }
+        try w.print("{d:.5},{d:.2},{d:.5},{d:.5},{d:.5},{d:.5},{d:.5},{d:.5},", .{
+            r.ranking_score,
+            r.mean_plddt,
+            r.ptm,
+            r.iptm,
+            r.ligand_iptm,
+            r.ipsae,
+            r.pdockq2,
+            r.lis,
+        });
+        if (r.has_pb) {
+            try w.print("{any},{d},", .{ r.pb_valid, r.pb_passed });
+        } else {
+            try w.writeAll(",,");
+        }
         if (r.has_affinity) {
-            try w.print("{d:.5},{d:.2},{d:.5},{d:.5},{d:.5},{d:.6},{d:.6},{d:.6},{d:.4},{d:.2},{d:.1},", .{
-                r.ranking_score,
-                r.mean_plddt,
-                r.ptm,
-                r.iptm,
-                r.ligand_iptm,
+            try w.print("{d:.6},{d:.6},{d:.6},{d:.4},{d:.2},{d:.1},", .{
                 r.affinity_pred_value,
                 r.affinity_prob_binary,
                 r.ic50_uM,
@@ -538,14 +554,7 @@ pub fn writeScoresCsv(io: std.Io, path: []const u8, rows: []const ScreenScoreRow
                 r.elapsed_ms,
             });
         } else {
-            try w.print("{d:.5},{d:.2},{d:.5},{d:.5},{d:.5},,,,,,{d:.1},", .{
-                r.ranking_score,
-                r.mean_plddt,
-                r.ptm,
-                r.iptm,
-                r.ligand_iptm,
-                r.elapsed_ms,
-            });
+            try w.print(",,,,,{d:.1},", .{r.elapsed_ms});
         }
         try writeCsvField(w, r.structure_path);
         try w.writeByte('\n');
@@ -578,13 +587,13 @@ pub fn writeSummaryJson(
         const comma: []const u8 = if (idx + 1 < rows.len) "," else "";
         if (r.has_affinity) {
             try w.print(
-                "    {{\"rank\": {d}, \"id\": \"{s}\", \"kind\": \"{s}\", \"ok\": {any}, \"affinity_pred_value\": {d:.6}, \"affinity_prob_binary\": {d:.6}, \"ic50_uM\": {d:.6}, \"delta_g_kcal_mol\": {d:.4}, \"mw\": {d:.2}, \"mean_plddt\": {d:.2}, \"iptm\": {d:.5}, \"elapsed_ms\": {d:.1}}}{s}\n",
-                .{ idx + 1, r.id, @tagName(r.kind), r.ok, r.affinity_pred_value, r.affinity_prob_binary, r.ic50_uM, r.delta_g_kcal_mol, r.mw, r.mean_plddt, r.iptm, r.elapsed_ms, comma },
+                "    {{\"rank\": {d}, \"id\": \"{s}\", \"kind\": \"{s}\", \"ok\": {any}, \"affinity_pred_value\": {d:.6}, \"affinity_prob_binary\": {d:.6}, \"ic50_uM\": {d:.6}, \"delta_g_kcal_mol\": {d:.4}, \"mw\": {d:.2}, \"mean_plddt\": {d:.2}, \"iptm\": {d:.5}, \"ipsae\": {d:.5}, \"pdockq2\": {d:.5}, \"lis\": {d:.5}, \"pb_valid\": {any}, \"pb_passed\": {d}, \"elapsed_ms\": {d:.1}}}{s}\n",
+                .{ idx + 1, r.id, @tagName(r.kind), r.ok, r.affinity_pred_value, r.affinity_prob_binary, r.ic50_uM, r.delta_g_kcal_mol, r.mw, r.mean_plddt, r.iptm, r.ipsae, r.pdockq2, r.lis, r.pb_valid, r.pb_passed, r.elapsed_ms, comma },
             );
         } else {
             try w.print(
-                "    {{\"rank\": {d}, \"id\": \"{s}\", \"kind\": \"{s}\", \"ok\": {any}, \"ranking_score\": {d:.5}, \"mean_plddt\": {d:.2}, \"ptm\": {d:.5}, \"iptm\": {d:.5}, \"elapsed_ms\": {d:.1}}}{s}\n",
-                .{ idx + 1, r.id, @tagName(r.kind), r.ok, r.ranking_score, r.mean_plddt, r.ptm, r.iptm, r.elapsed_ms, comma },
+                "    {{\"rank\": {d}, \"id\": \"{s}\", \"kind\": \"{s}\", \"ok\": {any}, \"ranking_score\": {d:.5}, \"mean_plddt\": {d:.2}, \"ptm\": {d:.5}, \"iptm\": {d:.5}, \"ipsae\": {d:.5}, \"pdockq2\": {d:.5}, \"lis\": {d:.5}, \"pb_valid\": {any}, \"pb_passed\": {d}, \"elapsed_ms\": {d:.1}}}{s}\n",
+                .{ idx + 1, r.id, @tagName(r.kind), r.ok, r.ranking_score, r.mean_plddt, r.ptm, r.iptm, r.ipsae, r.pdockq2, r.lis, r.pb_valid, r.pb_passed, r.elapsed_ms, comma },
             );
         }
     }

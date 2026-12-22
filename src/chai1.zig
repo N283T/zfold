@@ -31,6 +31,7 @@ const nuc = @import("nucleic_templates.zig");
 const ligand = @import("ligand.zig");
 const boltz2 = @import("boltz2.zig");
 const inpaint_mod = @import("inpaint.zig");
+const ipsae_mod = @import("ipsae.zig");
 const msa_mod = @import("msa.zig");
 
 pub const c_s: u32 = 384;
@@ -1647,6 +1648,10 @@ pub const ConfidenceResult = struct {
     mean_plddt: f32,
     ptm: f32,
     iptm: f32,
+    ipsae: f32 = 0.0,
+    pdockq: f32 = 0.0,
+    pdockq2: f32 = 0.0,
+    lis: f32 = 0.0,
 
     pub fn deinit(self: *ConfidenceResult) void {
         self.allocator.free(self.plddt_atom);
@@ -3399,6 +3404,36 @@ pub const Model = struct {
         }
         if (!has_inter) iptm = ptm;
 
+        var ipsae_v: f32 = 0.0;
+        var pdq_v: f32 = 0.0;
+        var pdq2_v: f32 = 0.0;
+        var lis_v: f32 = 0.0;
+        if (has_inter) {
+            const pae_mat = try self.allocator.alloc(f32, @as(usize, T) * T);
+            defer self.allocator.free(pae_mat);
+            for (0..T) |i| {
+                for (0..T) |j| {
+                    const logits = pae_logits[(i * T + j) * pae_bins ..][0..pae_bins];
+                    var mx: f32 = -std.math.inf(f32);
+                    for (logits) |v| mx = @max(mx, v);
+                    var se: f64 = 0;
+                    var ep: f64 = 0;
+                    for (logits, 0..) |v, b| {
+                        const e = @exp(@as(f64, v - mx));
+                        se += e;
+                        ep += e * ((@as(f64, @floatFromInt(b)) + 0.5) * 0.5);
+                    }
+                    pae_mat[i * T + j] = @floatCast(ep / @max(se, 1e-30));
+                }
+            }
+            var ir = try ipsae_mod.computeFromAtoms(self.allocator, pae_mat, inp.atom_records, inp.rep_atom_idx, coords, plddt_atom, 1.0, inp.token_asym_id);
+            defer ir.deinit();
+            ipsae_v = ir.ipsae;
+            pdq_v = ir.pdockq;
+            pdq2_v = ir.pdockq2;
+            lis_v = ir.lis;
+        }
+
         return .{
             .allocator = self.allocator,
             .plddt_atom = plddt_atom,
@@ -3406,6 +3441,10 @@ pub const Model = struct {
             .mean_plddt = mean_plddt,
             .ptm = @floatCast(ptm),
             .iptm = @floatCast(iptm),
+            .ipsae = ipsae_v,
+            .pdockq = pdq_v,
+            .pdockq2 = pdq2_v,
+            .lis = lis_v,
         };
     }
 

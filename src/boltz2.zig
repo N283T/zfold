@@ -24,6 +24,7 @@ const feat = @import("featurize.zig");
 const msa_mod = @import("msa.zig");
 const conf_mod = @import("confidence.zig");
 const inpaint_mod = @import("inpaint.zig");
+const ipsae_mod = @import("ipsae.zig");
 const zchem = @import("zchem");
 
 pub const ChainKind = enum(u32) {
@@ -1321,6 +1322,10 @@ pub const ConfidenceResult = struct {
     gpde: f32,
     has_clash: bool,
     ranking_score: f32,
+    ipsae: f32 = 0.0,
+    pdockq: f32 = 0.0,
+    pdockq2: f32 = 0.0,
+    lis: f32 = 0.0,
 
     pub fn deinit(self: *ConfidenceResult) void {
         self.allocator.free(self.plddt_token);
@@ -2822,6 +2827,29 @@ pub const Boltz2 = struct {
         const tm_term = if (has_multi_chain) iptm else ptm;
         const ranking: f32 = @floatCast((4.0 * (@as(f64, mean_plddt) / 100.0) + tm_term) / 5.0);
 
+        // Compute Dunbrack ipSAE / pDockQ / pDockQ2 / LIS from expected PAE matrix when multi-chain
+        var ipsae_v: f32 = 0.0;
+        var pdq_v: f32 = 0.0;
+        var pdq2_v: f32 = 0.0;
+        var lis_v: f32 = 0.0;
+        if (has_multi_chain) {
+            const pae_mat = try self.allocator.alloc(f32, TT);
+            defer self.allocator.free(pae_mat);
+            for (0..T) |i| {
+                for (0..T) |j| {
+                    const same = (inp.asym_id[i] == inp.asym_id[j]);
+                    const row = if (same) pae_in[(i * T + j) * 64 .. (i * T + j + 1) * 64] else pae_ex[(i * T + j) * 64 .. (i * T + j + 1) * 64];
+                    pae_mat[i * T + j] = softmaxExpectation(row, 32.0);
+                }
+            }
+            var ir = try ipsae_mod.computeFromAtoms(self.allocator, pae_mat, inp.atoms, inp.token_to_rep_atom, coords, plddt_atom, 1.0, inp.asym_id);
+            defer ir.deinit();
+            ipsae_v = ir.ipsae;
+            pdq_v = ir.pdockq;
+            pdq2_v = ir.pdockq2;
+            lis_v = ir.lis;
+        }
+
         return .{
             .allocator = self.allocator,
             .plddt_token = plddt_token,
@@ -2833,6 +2861,10 @@ pub const Boltz2 = struct {
             .gpde = gpde,
             .has_clash = false,
             .ranking_score = ranking,
+            .ipsae = ipsae_v,
+            .pdockq = pdq_v,
+            .pdockq2 = pdq2_v,
+            .lis = lis_v,
         };
     }
 };
