@@ -1265,3 +1265,127 @@ kernel void gather_add_masked(
         dst[(ulong)i * p.dim + d] += src[(ulong)idx[i] * p.dim + d];
     }
 }
+
+// ============================================================================
+// 9. BioEmu2 kernels: Mapped AdaLN-Zero, Mapped Gated-Add, Masked Column Gather
+// ============================================================================
+
+// Mapped AdaLN-Zero (no affine on LN):
+//   m = use_map ? map[r] : r
+//   out[r, c] = LN(x[r])[c] * (1 + cond[m, alpha_off + c]) + cond[m, beta_off + c]
+struct AdaLnMappedParams {
+    uint rows;
+    uint dim;
+    uint cond_stride;
+    uint alpha_off;
+    uint beta_off;
+    uint use_map;
+    float eps;
+};
+kernel void adaln_zero_mapped(
+    device const float *X [[buffer(0)]],
+    device const float *cond [[buffer(1)]],
+    device const uint *map [[buffer(2)]],
+    device float *Y [[buffer(3)]],
+    constant AdaLnMappedParams &p [[buffer(4)]],
+    uint tg_id [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint tg_size [[threads_per_threadgroup]],
+    uint sg_id [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    if (tg_id >= p.rows) return;
+    device const float *xr = X + (ulong)tg_id * p.dim;
+    device float *yr = Y + (ulong)tg_id * p.dim;
+    const uint n_sg = (tg_size + 31) / 32;
+
+    threadgroup float sbuf_m[32];
+    threadgroup float sbuf_v[32];
+
+    float sum = 0.0f;
+    for (uint i = tid; i < p.dim; i += tg_size) sum += xr[i];
+    sum = simd_sum(sum);
+    if (lane == 0) sbuf_m[sg_id] = sum;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0) {
+        float tot = 0.0f;
+        for (uint s = 0; s < n_sg; s++) tot += sbuf_m[s];
+        sbuf_m[0] = tot / float(p.dim);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float mean = sbuf_m[0];
+
+    float vsum = 0.0f;
+    for (uint i = tid; i < p.dim; i += tg_size) {
+        float d = xr[i] - mean;
+        vsum += d * d;
+    }
+    vsum = simd_sum(vsum);
+    if (lane == 0) sbuf_v[sg_id] = vsum;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0) {
+        float tot = 0.0f;
+        for (uint s = 0; s < n_sg; s++) tot += sbuf_v[s];
+        sbuf_v[0] = rsqrt(tot / float(p.dim) + p.eps);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float inv_std = sbuf_v[0];
+
+    const uint m = (p.use_map != 0) ? map[tg_id] : tg_id;
+    device const float *cr = cond + (ulong)m * p.cond_stride;
+    for (uint i = tid; i < p.dim; i += tg_size) {
+        float n = (xr[i] - mean) * inv_std;
+        yr[i] = n * (1.0f + cr[p.alpha_off + i]) + cr[p.beta_off + i];
+    }
+}
+
+// Mapped Gated Add:
+//   m = use_map ? map[r] : r
+//   dst[r, c] += cond[m, gamma_off + c] * src[r, c]
+struct GatedAddMappedParams {
+    uint rows;
+    uint dim;
+    uint cond_stride;
+    uint gamma_off;
+    uint use_map;
+};
+kernel void gated_add_mapped(
+    device float *dst [[buffer(0)]],
+    device const float *src [[buffer(1)]],
+    device const float *cond [[buffer(2)]],
+    device const uint *map [[buffer(3)]],
+    constant GatedAddMappedParams &p [[buffer(4)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    const uint c = gid.x, r = gid.y;
+    if (r >= p.rows || c >= p.dim) return;
+    const uint m = (p.use_map != 0) ? map[r] : r;
+    const ulong idx = (ulong)r * p.dim + c;
+    dst[idx] += cond[(ulong)m * p.cond_stride + p.gamma_off + c] * src[idx];
+}
+
+// Gather rows into a strided column slice with optional row mask:
+//   dst[r, dst_off + c] = (use_mask && mask[r] <= 0.5) ? 0.0 : src[idx[r], c]
+struct GatherColsParams {
+    uint rows;
+    uint cols;
+    uint dst_stride;
+    uint dst_off;
+    uint use_mask;
+};
+kernel void gather_cols_masked(
+    device const float *src [[buffer(0)]],
+    device const uint *idx [[buffer(1)]],
+    device const float *mask [[buffer(2)]],
+    device float *dst [[buffer(3)]],
+    constant GatherColsParams &p [[buffer(4)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    const uint c = gid.x, r = gid.y;
+    if (r >= p.rows || c >= p.cols) return;
+    float v = 0.0f;
+    if (p.use_mask == 0 || mask[r] > 0.5f) {
+        v = src[(ulong)idx[r] * p.cols + c];
+    }
+    dst[(ulong)r * p.dst_stride + p.dst_off + c] = v;
+}

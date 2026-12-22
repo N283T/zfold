@@ -8,28 +8,32 @@ const usage_text =
     \\Supported models (zero Python/PyTorch/MLX runtime):
     \\  - SimpleFold2 (`155m`, `410m`, `850m`, `3b` + E1-600M + ESMC-6B + Confidence)
     \\  - Boltz-2 (`boltz2` — Protein, DNA, RNA, SMILES/CCD Ligands via zchem)
+    \\  - BioEmu2 (`bioemu2` — Equilibrium ensembles & structure prediction via PairMixer + Dual-Stream EDM)
     \\
     \\USAGE:
     \\  zfold --sequence <SEQ[:SEQ2...]> -o <output.cif|output.pdb> [OPTIONS]
     \\  zfold --fasta <input.fa> -o <output.cif|output.pdb> [OPTIONS]
     \\  zfold --model boltz2 --sequence <PROT> --smiles <SMI> -o complex.cif
+    \\  zfold --model bioemu2 --sequence <PROT> --num-samples 5 -o ensemble.cif
     \\
     \\OPTIONS:
     \\      --sequence SEQ       Protein amino-acid sequence (use ':' to separate chains)
     \\      --fasta PATH         Input protein FASTA file (multiple records become chains)
-    \\      --dna SEQ[:SEQ2]     DNA sequence chain(s) for Boltz-2 (A/C/G/T, ':' separated)
-    \\      --rna SEQ[:SEQ2]     RNA sequence chain(s) for Boltz-2 (A/C/G/U, ':' separated)
-    \\      --smiles SMILES      Small-molecule ligand SMILES for Boltz-2 (repeatable, via zchem)
-    \\      --ccd CODE|PATH      Small-molecule ligand CCD code or .cif file for Boltz-2 (repeatable)
+    \\      --dna SEQ[:SEQ2]     DNA sequence chain(s) for Boltz-2 / BioEmu2 (A/C/G/T, ':' separated)
+    \\      --rna SEQ[:SEQ2]     RNA sequence chain(s) for Boltz-2 / BioEmu2 (A/C/G/U, ':' separated)
+    \\      --smiles SMILES      Small-molecule ligand SMILES for Boltz-2 / BioEmu2 (repeatable, via zchem)
+    \\      --ccd CODE|PATH      Small-molecule ligand CCD code or .cif file (repeatable)
     \\      --ccd-dir DIR        Directory containing <CODE>.cif or components.cif.gz
     \\      --msa PATH[:PATH2]   Per-chain A3M MSA file(s)
-    \\      --n-msa N            Homologous MSA rows (E1 default: 8; Boltz-2 max: 1024)
+    \\      --n-msa N            Homologous MSA rows (E1 default: 8; Boltz-2/BioEmu2 max: 1024)
     \\  -o, --out PATH           Output structure file (.cif or .pdb, default: fold.cif)
-    \\      --model NAME         Model: 155m, 410m, 850m, 3b, or boltz2 (default: 155m)
-    \\      --recycles N         Trunk recycling iterations for Boltz-2 (default: 3)
+    \\      --model NAME         Model: 155m, 410m, 850m, 3b, boltz2, or bioemu2 (default: 155m)
+    \\      --recycles N         Trunk recycling iterations for Boltz-2 / BioEmu2 (default: 3)
     \\      --steps N            Sampling steps (default: 200)
     \\      --seed N             Random seed (default: 42)
     \\      --num-samples K      Generate K samples (seeds seed..seed+K-1, default: 1)
+    \\      --bioemu2-mode MODE  BioEmu2 mode: equilibrium (default) or structure
+    \\      --step-scale F       Override EDM step scale (BioEmu2 default: 1.0 equilibrium / 1.5 structure)
     \\      --confidence         Score & rank samples (writes pLDDT B-factors; always on for boltz2)
     \\      --confidence-dir DIR Override SimpleFold2-Confidence safetensors directory
     \\      --json-summary PATH  Write run metadata and confidence metrics as JSON
@@ -37,6 +41,8 @@ const usage_text =
     \\      --cache-dir DIR      Weight cache root (default: ~/.cache/simplefold2)
     \\      --boltz2-dir DIR     Override Boltz-2 safetensors directory (default: ~/.cache/zfold/boltz2)
     \\      --boltz2-oracle DIR  Run stage-by-stage Boltz-2 oracle verification dump into DIR
+    \\      --bioemu2-dir DIR    Override BioEmu2 safetensors directory (default: ~/.cache/zfold/bioemu2)
+    \\      --bioemu2-oracle DIR Run stage-by-stage BioEmu2 oracle verification dump into DIR
     \\      --e1-dir DIR         Override E1-600M safetensors directory
     \\      --esmc-dir DIR       Override ESMC-6B safetensors directory
     \\      --sf2-dir DIR        Override SimpleFold2 safetensors directory
@@ -74,6 +80,10 @@ const Config = struct {
     cache_dir: ?[]const u8 = null,
     boltz2_dir: ?[]const u8 = null,
     boltz2_oracle: ?[]const u8 = null,
+    bioemu2_dir: ?[]const u8 = null,
+    bioemu2_oracle: ?[]const u8 = null,
+    bioemu2_mode: zfold.bioemu2.Mode = .equilibrium,
+    step_scale: ?f32 = null,
     e1_dir: ?[]const u8 = null,
     esmc_dir: ?[]const u8 = null,
     sf2_dir: ?[]const u8 = null,
@@ -141,6 +151,20 @@ fn parseArgs(arena: std.mem.Allocator, args: []const []const u8) !Config {
             c.boltz2_dir = nextVal(args, &i, a);
         } else if (std.mem.eql(u8, a, "--boltz2-oracle")) {
             c.boltz2_oracle = nextVal(args, &i, a);
+        } else if (std.mem.eql(u8, a, "--bioemu2-dir")) {
+            c.bioemu2_dir = nextVal(args, &i, a);
+        } else if (std.mem.eql(u8, a, "--bioemu2-oracle")) {
+            c.bioemu2_oracle = nextVal(args, &i, a);
+        } else if (std.mem.eql(u8, a, "--bioemu2-mode")) {
+            const v = nextVal(args, &i, a);
+            if (std.mem.eql(u8, v, "equilibrium")) {
+                c.bioemu2_mode = .equilibrium;
+            } else if (std.mem.eql(u8, v, "structure")) {
+                c.bioemu2_mode = .structure;
+            } else fail("invalid --bioemu2-mode '{s}' (want equilibrium or structure)", .{v});
+        } else if (std.mem.eql(u8, a, "--step-scale")) {
+            const v = nextVal(args, &i, a);
+            c.step_scale = std.fmt.parseFloat(f32, v) catch fail("invalid --step-scale '{s}'", .{v});
         } else if (std.mem.eql(u8, a, "--steps")) {
             const v = nextVal(args, &i, a);
             c.steps = std.fmt.parseInt(u32, v, 10) catch fail("invalid --steps '{s}'", .{v});
@@ -268,9 +292,13 @@ pub fn main(init: std.process.Init) !void {
         try runBoltz2(arena, gpa, io, &eng, &cfg, home, t_start);
         return;
     }
+    if (std.mem.eql(u8, cfg.model, "bioemu2")) {
+        try runBioEmu2(arena, gpa, io, &eng, &cfg, home, t_start);
+        return;
+    }
 
     if (cfg.dna != null or cfg.rna != null or cfg.smiles_list.len > 0 or cfg.ccd_list.len > 0) {
-        fail("--dna, --rna, --smiles, and --ccd are currently supported with --model boltz2", .{});
+        fail("--dna, --rna, --smiles, and --ccd are supported with --model boltz2 or --model bioemu2", .{});
     }
 
     const seq_spec: []const u8 = if (cfg.sequence) |s|
@@ -822,5 +850,181 @@ fn runBoltz2(
     const t_end = std.Io.Clock.awake.now(io);
     if (!cfg.quiet) {
         std.debug.print("Wrote {s} ({d} atoms) in {d:.2} s total.\n", .{ cfg.out_path, inp.n_atoms_real, elapsedMs(t_start, t_end) / 1000.0 });
+    }
+}
+
+fn runBioEmu2(
+    arena: std.mem.Allocator,
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    eng: *zfold.gpu.Engine,
+    cfg: *const Config,
+    home: []const u8,
+    t_start: std.Io.Timestamp,
+) !void {
+    const be2_dir = cfg.bioemu2_dir orelse try std.fs.path.join(arena, &.{ home, ".cache", "zfold", "bioemu2" });
+    const st_path = try std.fs.path.join(arena, &.{ be2_dir, "model.safetensors" });
+
+    var chain_inputs: std.ArrayList(zfold.boltz2.ChainInput) = .empty;
+    defer chain_inputs.deinit(gpa);
+    var ligands: std.ArrayList(zfold.ligand.Ligand) = .empty;
+    defer {
+        for (ligands.items) |*l| l.deinit();
+        ligands.deinit(gpa);
+    }
+
+    const prot_spec_opt: ?[]const u8 = if (cfg.sequence) |s|
+        s
+    else if (cfg.fasta) |fp|
+        try readFasta(arena, io, fp)
+    else
+        null;
+
+    if (prot_spec_opt) |pspec| {
+        var it = std.mem.splitScalar(u8, pspec, ':');
+        while (it.next()) |raw| {
+            const s = std.mem.trim(u8, raw, " \t\r\n");
+            if (s.len > 0) try chain_inputs.append(gpa, .{ .protein = s });
+        }
+    }
+    if (cfg.dna) |dspec| {
+        var it = std.mem.splitScalar(u8, dspec, ':');
+        while (it.next()) |raw| {
+            const s = std.mem.trim(u8, raw, " \t\r\n");
+            if (s.len > 0) try chain_inputs.append(gpa, .{ .dna = s });
+        }
+    }
+    if (cfg.rna) |rspec| {
+        var it = std.mem.splitScalar(u8, rspec, ':');
+        while (it.next()) |raw| {
+            const s = std.mem.trim(u8, raw, " \t\r\n");
+            if (s.len > 0) try chain_inputs.append(gpa, .{ .rna = s });
+        }
+    }
+
+    try ligands.ensureTotalCapacity(gpa, cfg.smiles_list.len + cfg.ccd_list.len);
+    for (cfg.smiles_list, 0..) |smi, idx| {
+        var cid_buf: [16]u8 = undefined;
+        const cid = try std.fmt.bufPrint(&cid_buf, "LIG{d}", .{idx + 1});
+        const lig = zfold.ligand.fromSmiles(gpa, smi, cid, cfg.seed +% idx) catch |err|
+            fail("SMILES parse/embed ({s}): {s}", .{ smi, @errorName(err) });
+        ligands.appendAssumeCapacity(lig);
+        try chain_inputs.append(gpa, .{ .ligand = &ligands.items[ligands.items.len - 1] });
+    }
+    for (cfg.ccd_list, 0..) |code_or_path, idx| {
+        const lig = zfold.ligand.loadCcd(gpa, io, code_or_path, cfg.ccd_dir, home, cfg.seed +% 1000 +% idx) catch |err|
+            fail("CCD load ({s}): {s}", .{ code_or_path, @errorName(err) });
+        ligands.appendAssumeCapacity(lig);
+        try chain_inputs.append(gpa, .{ .ligand = &ligands.items[ligands.items.len - 1] });
+    }
+
+    var msa_parsed: ?zfold.msa.Msa = null;
+    defer if (msa_parsed) |*m| m.deinit();
+    const max_msa: u32 = if (cfg.n_msa_set) cfg.n_msa else 1024;
+    if (cfg.msa_spec) |spec| {
+        const path = std.mem.trim(u8, spec, " \t\r\n");
+        if (path.len > 0) {
+            msa_parsed = zfold.msa.Msa.readA3mFile(gpa, io, path, max_msa) catch |err|
+                fail("MSA load ({s}): {s}", .{ path, @errorName(err) });
+        }
+    }
+
+    var ref_pos_ov: ?[]f32 = null;
+    defer if (ref_pos_ov) |r| gpa.free(r);
+    if (cfg.bioemu2_oracle) |odir| {
+        const rp_path = try std.fs.path.join(arena, &.{ odir, "ref_pos.bin" });
+        ref_pos_ov = readF32File(gpa, io, rp_path) catch null;
+    }
+
+    var inp = zfold.boltz2.Boltz2Input.buildComplex(
+        gpa,
+        eng,
+        chain_inputs.items,
+        if (msa_parsed) |*m| m else null,
+        max_msa,
+        ref_pos_ov,
+    ) catch |err| fail("BioEmu2 featurize: {s}", .{@errorName(err)});
+    defer inp.deinit();
+
+    const step_scale = cfg.step_scale orelse cfg.bioemu2_mode.defaultStepScale();
+    if (!cfg.quiet) {
+        std.debug.print("Target: {d} chain(s), {d} tokens, {d} heavy atoms (mode={s}, step_scale={d:.2})\n", .{
+            inp.n_chains, inp.n_tokens, inp.n_atoms_real, @tagName(cfg.bioemu2_mode), step_scale,
+        });
+    }
+
+    const t0 = std.Io.Clock.awake.now(io);
+    if (!cfg.quiet) std.debug.print("[1/3] Loading BioEmu2 ({s}, bf16={any})...\n", .{ st_path, cfg.bf16 });
+    var store = zfold.safetensors.Store.open(gpa, st_path) catch |err| fail("BioEmu2 open ({s}): {s}", .{ st_path, @errorName(err) });
+    defer store.deinit();
+    var model = zfold.bioemu2.BioEmu2.load(gpa, eng, &store, cfg.bf16) catch |err| fail("BioEmu2 load: {s}", .{@errorName(err)});
+    defer model.deinit();
+    const t1 = std.Io.Clock.awake.now(io);
+    if (!cfg.quiet) std.debug.print("      BioEmu2 loaded in {d:.0} ms\n", .{elapsedMs(t0, t1)});
+
+    if (!cfg.quiet) std.debug.print("[2/3] Running BioEmu2 PairMixer trunk ({d} passes, S={d} MSA rows, L={d} tokens)...\n", .{ cfg.recycles + 1, inp.n_msa, inp.n_tokens });
+    var trunk = try model.runTrunk(eng, &inp, cfg.bioemu2_mode, cfg.recycles);
+    defer trunk.deinit();
+    const t2 = std.Io.Clock.awake.now(io);
+    if (!cfg.quiet) std.debug.print("      Trunk done in {d:.0} ms\n", .{elapsedMs(t1, t2)});
+
+    var ctx = try model.buildStaticContext(eng, &inp, &trunk);
+    defer ctx.deinit();
+    const t2b = std.Io.Clock.awake.now(io);
+    if (!cfg.quiet) std.debug.print("      StaticContext done in {d:.0} ms\n", .{elapsedMs(t2, t2b)});
+
+    // Stage-by-stage oracle dump mode
+    if (cfg.bioemu2_oracle) |odir| {
+        const T: usize = inp.n_tokens;
+        const N_pad: usize = inp.n_atoms_pad;
+        try writeF32File(io, try std.fs.path.join(arena, &.{ odir, "zfold_s_inputs.bin" }), trunk.s_inputs.slice(f32)[0 .. T * zfold.bioemu2.s_input_dim]);
+        try writeF32File(io, try std.fs.path.join(arena, &.{ odir, "zfold_s_init.bin" }), trunk.s_init.slice(f32)[0 .. T * zfold.bioemu2.token_s]);
+        try writeF32File(io, try std.fs.path.join(arena, &.{ odir, "zfold_z_init.bin" }), trunk.z_init.slice(f32)[0 .. T * T * zfold.bioemu2.token_z]);
+        try writeF32File(io, try std.fs.path.join(arena, &.{ odir, "zfold_s_trunk.bin" }), trunk.s_trunk.slice(f32)[0 .. T * zfold.bioemu2.token_s]);
+        try writeF32File(io, try std.fs.path.join(arena, &.{ odir, "zfold_z_trunk.bin" }), trunk.z_trunk.slice(f32)[0 .. T * T * zfold.bioemu2.token_z]);
+        try writeF32File(io, try std.fs.path.join(arena, &.{ odir, "zfold_pdistogram.bin" }), trunk.pdistogram.slice(f32)[0 .. T * T * 64]);
+        try writeF32File(io, try std.fs.path.join(arena, &.{ odir, "zfold_ctx_q0.bin" }), ctx.q0.slice(f32)[0 .. N_pad * zfold.bioemu2.atom_s]);
+        try writeF32File(io, try std.fs.path.join(arena, &.{ odir, "zfold_ctx_sc0.bin" }), ctx.sc0.slice(f32)[0 .. T * zfold.bioemu2.a_s]);
+        try writeF32File(io, try std.fs.path.join(arena, &.{ odir, "zfold_ctx_a0.bin" }), ctx.a0.slice(f32)[0 .. T * zfold.bioemu2.a_s]);
+
+        const rn_path = try std.fs.path.join(arena, &.{ odir, "step0_r_noisy.bin" });
+        if (readF32File(gpa, io, rn_path)) |r_noisy0| {
+            defer gpa.free(r_noisy0);
+            var dsc = try zfold.bioemu2.BioEmu2.DenoiseScratch.init(eng, inp.n_tokens, inp.n_atoms_pad);
+            defer dsc.deinit();
+            const den0 = try gpa.alloc(f32, N_pad * 3);
+            defer gpa.free(den0);
+            const sigma0: f32 = zfold.bioemu2.sigma_data * zfold.bioemu2.sigma_max * (1.0 + zfold.bioemu2.gamma_0);
+            try model.denoiseStep(eng, &inp, &ctx, &dsc, r_noisy0, sigma0, den0);
+            try writeF32File(io, try std.fs.path.join(arena, &.{ odir, "zfold_step0_denoised.bin" }), den0);
+        } else |_| {}
+    }
+
+    const K: usize = cfg.num_samples;
+    if (!cfg.quiet) std.debug.print("[3/3] Sampling BioEmu2 EDM ({d} sample(s) x {d} steps, seed={d})...\n", .{ K, cfg.steps, cfg.seed });
+    const nr3: usize = @as(usize, inp.n_atoms_real) * 3;
+    for (0..K) |si| {
+        const coords = try model.sample(
+            eng,
+            &inp,
+            &ctx,
+            cfg.steps,
+            cfg.seed +% si,
+            zfold.bioemu2.default_noise_scale,
+            step_scale,
+        );
+        defer gpa.free(coords);
+        if (si == 0) {
+            try zfold.cif_writer.writeBoltz2Structure(io, cfg.out_path, &inp, coords[0..nr3], null);
+        }
+        if (K > 1) {
+            const p = try sampleOutPath(arena, cfg.out_path, si + 1);
+            try zfold.cif_writer.writeBoltz2Structure(io, p, &inp, coords[0..nr3], null);
+        }
+    }
+    const t3 = std.Io.Clock.awake.now(io);
+    if (!cfg.quiet) {
+        std.debug.print("      Diffusion done in {d:.0} ms\n", .{elapsedMs(t2b, t3)});
+        std.debug.print("Wrote {s} ({d} atoms, {d} sample(s)) in {d:.2} s total.\n", .{ cfg.out_path, inp.n_atoms_real, K, elapsedMs(t_start, t3) / 1000.0 });
     }
 }

@@ -49,6 +49,9 @@ pub const AtomPairInitParams = extern struct { N_pad: u32, atom_z: u32 };
 pub const AtomPairAddParams = extern struct { N_pad: u32, T: u32, atom_z: u32, has_z: u32 };
 pub const AtomWindowSdpaParams = extern struct { N_pad: u32, H: u32, D: u32, scale: f32, bias_stride: u32, bias_off: u32 };
 pub const BroadcastAddParams = extern struct { rows: u32, dim: u32, period: u32 };
+pub const AdaLnMappedParams = extern struct { rows: u32, dim: u32, cond_stride: u32, alpha_off: u32, beta_off: u32, use_map: u32, eps: f32 };
+pub const GatedAddMappedParams = extern struct { rows: u32, dim: u32, cond_stride: u32, gamma_off: u32, use_map: u32 };
+pub const GatherColsParams = extern struct { rows: u32, cols: u32, dst_stride: u32, dst_off: u32, use_mask: u32 };
 
 pub const SdpaMaskMode = enum(u32) {
     none = 0,
@@ -125,6 +128,9 @@ pub const Engine = struct {
     p_pair_outer_ops: metal.Pipeline,
     p_add_broadcast_rows: metal.Pipeline,
     p_gather_add_masked: metal.Pipeline,
+    p_adaln_zero_mapped: metal.Pipeline,
+    p_gated_add_mapped: metal.Pipeline,
+    p_gather_cols_masked: metal.Pipeline,
 
     pub fn init() !Engine {
         var diag: metal.Diag = .{};
@@ -181,6 +187,9 @@ pub const Engine = struct {
             .p_pair_outer_ops = try dev.pipeline("pair_outer_ops", &diag),
             .p_add_broadcast_rows = try dev.pipeline("add_broadcast_rows", &diag),
             .p_gather_add_masked = try dev.pipeline("gather_add_masked", &diag),
+            .p_adaln_zero_mapped = try dev.pipeline("adaln_zero_mapped", &diag),
+            .p_gated_add_mapped = try dev.pipeline("gated_add_mapped", &diag),
+            .p_gather_cols_masked = try dev.pipeline("gather_cols_masked", &diag),
         };
     }
 
@@ -225,6 +234,9 @@ pub const Engine = struct {
         self.p_pair_outer_ops.deinit();
         self.p_add_broadcast_rows.deinit();
         self.p_gather_add_masked.deinit();
+        self.p_adaln_zero_mapped.deinit();
+        self.p_gated_add_mapped.deinit();
+        self.p_gather_cols_masked.deinit();
         self.dummy.deinit();
         self.dev.deinit();
     }
@@ -294,6 +306,45 @@ pub const Engine = struct {
             .out_dim = @intCast(info.shape[0]),
             .in_dim = @intCast(info.shape[1]),
         };
+    }
+
+    /// Create a Linear layer directly from an F32 weight slice `[out_dim, in_dim]` and optional bias `[out_dim]`.
+    pub fn createLinearFromF32(
+        self: *Engine,
+        w_f32: []const f32,
+        out_dim: u32,
+        in_dim: u32,
+        bias_f32: ?[]const f32,
+        prefer_bf16: bool,
+    ) !Linear {
+        const n = @as(usize, out_dim) * in_dim;
+        std.debug.assert(w_f32.len == n);
+        const w: WeightBuf = if (prefer_bf16) blk: {
+            const buf = try self.dev.bufferUninit(n * @sizeOf(u16), &self.diag);
+            errdefer buf.deinit();
+            const dst = buf.slice(u16)[0..n];
+            for (w_f32, dst) |v, *d| {
+                const bits: u32 = @bitCast(v);
+                // Round-to-nearest-even F32 -> BF16
+                const rounding: u32 = 0x7fff + ((bits >> 16) & 1);
+                d.* = @truncate((bits +% rounding) >> 16);
+            }
+            break :blk .{ .buf = buf, .is_bf16 = true };
+        } else blk: {
+            const buf = try self.dev.bufferUninit(n * @sizeOf(f32), &self.diag);
+            errdefer buf.deinit();
+            @memcpy(buf.slice(f32)[0..n], w_f32);
+            break :blk .{ .buf = buf, .is_bf16 = false };
+        };
+        errdefer w.deinit();
+        var b: ?metal.Buffer = null;
+        if (bias_f32) |bs| {
+            std.debug.assert(bs.len == out_dim);
+            const bbuf = try self.dev.bufferUninit(@as(usize, out_dim) * @sizeOf(f32), &self.diag);
+            @memcpy(bbuf.slice(f32)[0..out_dim], bs);
+            b = bbuf;
+        }
+        return .{ .w = w, .b = b, .in_dim = in_dim, .out_dim = out_dim };
     }
 
     // ---- Command encoding helpers (all encode onto a single serial compute encoder) ----
@@ -782,6 +833,56 @@ pub const Engine = struct {
         enc.setBuffer(mask, 0, 3);
         enc.setValue(GatherParams{ .n_out = n_out, .dim = dim }, 4);
         enc.dispatchThreads(.{ .width = dim, .height = n_out }, .{ .width = @min(dim, 64), .height = @min(n_out, 4) });
+    }
+
+    pub fn adalnZeroMapped(self: *const Engine, enc: *const metal.Encoder, x: metal.Buffer, cond: metal.Buffer, map: ?metal.Buffer, y: metal.Buffer, rows: u32, dim: u32, cond_stride: u32, alpha_off: u32, beta_off: u32, eps: f32) void {
+        enc.setPipeline(self.p_adaln_zero_mapped);
+        enc.setBuffer(x, 0, 0);
+        enc.setBuffer(cond, 0, 1);
+        enc.setBuffer(map orelse self.dummy, 0, 2);
+        enc.setBuffer(y, 0, 3);
+        enc.setValue(AdaLnMappedParams{
+            .rows = rows,
+            .dim = dim,
+            .cond_stride = cond_stride,
+            .alpha_off = alpha_off,
+            .beta_off = beta_off,
+            .use_map = @intFromBool(map != null),
+            .eps = eps,
+        }, 4);
+        enc.dispatchGroups(.{ .width = rows }, .{ .width = normThreads(dim) });
+    }
+
+    pub fn gatedAddMapped(self: *const Engine, enc: *const metal.Encoder, dst: metal.Buffer, src: metal.Buffer, cond: metal.Buffer, map: ?metal.Buffer, rows: u32, dim: u32, cond_stride: u32, gamma_off: u32) void {
+        enc.setPipeline(self.p_gated_add_mapped);
+        enc.setBuffer(dst, 0, 0);
+        enc.setBuffer(src, 0, 1);
+        enc.setBuffer(cond, 0, 2);
+        enc.setBuffer(map orelse self.dummy, 0, 3);
+        enc.setValue(GatedAddMappedParams{
+            .rows = rows,
+            .dim = dim,
+            .cond_stride = cond_stride,
+            .gamma_off = gamma_off,
+            .use_map = @intFromBool(map != null),
+        }, 4);
+        enc.dispatchThreads(.{ .width = dim, .height = rows }, .{ .width = @min(dim, 64), .height = @min(rows, 4) });
+    }
+
+    pub fn gatherColsMasked(self: *const Engine, enc: *const metal.Encoder, src: metal.Buffer, idx: metal.Buffer, mask: ?metal.Buffer, dst: metal.Buffer, rows: u32, cols: u32, dst_stride: u32, dst_off: u32) void {
+        enc.setPipeline(self.p_gather_cols_masked);
+        enc.setBuffer(src, 0, 0);
+        enc.setBuffer(idx, 0, 1);
+        enc.setBuffer(mask orelse self.dummy, 0, 2);
+        enc.setBuffer(dst, 0, 3);
+        enc.setValue(GatherColsParams{
+            .rows = rows,
+            .cols = cols,
+            .dst_stride = dst_stride,
+            .dst_off = dst_off,
+            .use_mask = @intFromBool(mask != null),
+        }, 4);
+        enc.dispatchThreads(.{ .width = cols, .height = rows }, .{ .width = @min(cols, 64), .height = @min(rows, 4) });
     }
 };
 

@@ -599,6 +599,8 @@ pub const Boltz2Input = struct {
     atom_mask_buf: metal.Buffer, // [N_pad]
     atom_uid_buf: metal.Buffer, // [N_pad] u32
     atom_tok_buf: metal.Buffer, // [N_pad] u32
+    atom_tok_or_pad_buf: metal.Buffer, // [N_pad] u32 (atom_tok[a] for real, T for pad)
+    token_center_atom_buf: metal.Buffer, // [T] u32 (CA / C1' / ligand atom)
     pool_idx_buf: metal.Buffer, // [T, max_atoms] u32
     pool_w_buf: metal.Buffer, // [T, max_atoms] f32
     res_type_oh_buf: metal.Buffer, // [T, 33]
@@ -627,6 +629,8 @@ pub const Boltz2Input = struct {
         self.atom_mask_buf.deinit();
         self.atom_uid_buf.deinit();
         self.atom_tok_buf.deinit();
+        self.atom_tok_or_pad_buf.deinit();
+        self.token_center_atom_buf.deinit();
         self.pool_idx_buf.deinit();
         self.pool_w_buf.deinit();
         self.res_type_oh_buf.deinit();
@@ -802,6 +806,10 @@ pub const Boltz2Input = struct {
         errdefer atom_uid_buf.deinit();
         const atom_tok_buf = try eng.allocU32(N_pad);
         errdefer atom_tok_buf.deinit();
+        const atom_tok_or_pad_buf = try eng.allocU32(N_pad);
+        errdefer atom_tok_or_pad_buf.deinit();
+        const token_center_atom_buf = try eng.allocU32(T);
+        errdefer token_center_atom_buf.deinit();
         const pool_idx_buf = try eng.allocU32(@as(usize, T) * max_apt_u32);
         errdefer pool_idx_buf.deinit();
         const pool_w_buf = try eng.allocF32(@as(usize, T) * max_apt_u32);
@@ -822,6 +830,8 @@ pub const Boltz2Input = struct {
         const am = atom_mask_buf.slice(f32);
         const auid = atom_uid_buf.slice(u32);
         const atok = atom_tok_buf.slice(u32);
+        const atok_pad = atom_tok_or_pad_buf.slice(u32);
+        const tcenter = token_center_atom_buf.slice(u32);
         const pidx = pool_idx_buf.slice(u32);
         const pw = pool_w_buf.slice(f32);
         const rtoh = res_type_oh_buf.slice(f32);
@@ -835,6 +845,8 @@ pub const Boltz2Input = struct {
         @memset(am, 0.0);
         @memset(auid, 0);
         @memset(atok, 0);
+        @memset(atok_pad, T);
+        @memset(tcenter, 0);
         @memset(pidx, 0);
         @memset(pw, 0.0);
         @memset(rtoh, 0.0);
@@ -900,6 +912,7 @@ pub const Boltz2Input = struct {
 
                         const pool_weight: f32 = 1.0 / (@as(f32, @floatFromInt(tmpl.atoms.len)) + 1e-6);
                         token_to_rep_atom[t_idx] = a_idx + tmpl.rep_atom_local;
+                        tcenter[t_idx] = a_idx + 1; // CA
                         frames_idx[t_idx] = .{ a_idx + 0, a_idx + 1, a_idx + 2 }; // N, CA, C
 
                         for (tmpl.atoms, 0..) |at, li| {
@@ -925,6 +938,7 @@ pub const Boltz2Input = struct {
                             am[a_idx] = 1.0;
                             auid[a_idx] = cur_uid;
                             atok[a_idx] = t_idx;
+                            atok_pad[a_idx] = t_idx;
                             atom_to_token[a_idx] = t_idx;
                             atoms_meta[a_idx] = makeAtomRecord(false, at.element, at.name, &tmpl.code3, chain_char, eid + 1, @intCast(r_idx + 1));
 
@@ -953,6 +967,7 @@ pub const Boltz2Input = struct {
 
                         const pool_weight: f32 = 1.0 / (@as(f32, @floatFromInt(tmpl.atoms.len)) + 1e-6);
                         token_to_rep_atom[t_idx] = a_idx + tmpl.disto_idx;
+                        tcenter[t_idx] = a_idx + tmpl.center_idx; // C1'
                         frames_idx[t_idx] = .{
                             a_idx + tmpl.frame_idx[0],
                             a_idx + tmpl.frame_idx[1],
@@ -982,6 +997,7 @@ pub const Boltz2Input = struct {
                             am[a_idx] = 1.0;
                             auid[a_idx] = cur_uid;
                             atok[a_idx] = t_idx;
+                            atok_pad[a_idx] = t_idx;
                             atom_to_token[a_idx] = t_idx;
                             atoms_meta[a_idx] = makeAtomRecord(false, at.element, at.name, tmpl.comp_id, chain_char, eid + 1, @intCast(r_idx + 1));
 
@@ -1010,6 +1026,7 @@ pub const Boltz2Input = struct {
                         rtoh[@as(usize, t_idx) * num_tokens + 22] = 1.0;
 
                         token_to_rep_atom[t_idx] = a_idx;
+                        tcenter[t_idx] = a_idx;
                         frames_idx[t_idx] = .{ 0, 0, 0 }; // Computed dynamically in ConfidenceModule
 
                         const px: f32 = if (ref_pos_override) |ov| ov[@as(usize, a_idx) * 3 + 0] else at.pos[0];
@@ -1035,6 +1052,7 @@ pub const Boltz2Input = struct {
                         am[a_idx] = 1.0;
                         auid[a_idx] = lig_uid;
                         atok[a_idx] = t_idx;
+                        atok_pad[a_idx] = t_idx;
                         atom_to_token[a_idx] = t_idx;
                         atoms_meta[a_idx] = makeAtomRecord(true, at.element, aname, lig.comp_id, chain_char, eid + 1, 1);
 
@@ -1175,6 +1193,8 @@ pub const Boltz2Input = struct {
             .atom_mask_buf = atom_mask_buf,
             .atom_uid_buf = atom_uid_buf,
             .atom_tok_buf = atom_tok_buf,
+            .atom_tok_or_pad_buf = atom_tok_or_pad_buf,
+            .token_center_atom_buf = token_center_atom_buf,
             .pool_idx_buf = pool_idx_buf,
             .pool_w_buf = pool_w_buf,
             .res_type_oh_buf = res_type_oh_buf,
