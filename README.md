@@ -115,9 +115,9 @@ Fused on-the-fly dequantizing `simdgroup_bfloat8x8` Metal GEMM kernels work acro
 
 ### 6. PATCHR++ Inpainting (`--inpaint`), RGI Restraints (`--restraints`), and Direct Crystal Affinity (`--input-structure`)
 
-All three engines run in pure Zig with zero Python/PyTorch/OpenMM runtime dependencies and compose freely across all 5 diffusion models (`boltz2`, `chai1`, `protenix2`, `esmfold2`, `bioemu2`) and quantization modes (`--bf16`, `--q8`, `--q4`):
+All three engines run in pure Zig with zero Python/PyTorch/OpenMM runtime dependencies and compose freely across all 6 generative models (**SimpleFold2 `155m/410m/850m/3b`**, `boltz2`, `chai1`, `protenix2`, `esmfold2`, `bioemu2`) and quantization modes (`--bf16`, `--q8`, `--q4`):
 
-- **PATCHR++ (`src/inpaint.zig`, `--inpaint partial.cif|pdb`)**: Generalized Template-Constrained Diffusion (TCD) with Gotoh affine-gap template mapping (`src/structure_io.zig`), direct clean-template-to-denoised Kabsch frame synchronization (eliminating high-sigma center-of-mass drift across all 5 architectures), Stage-2 Local Refinement Diffusion (LRD, ±3 boundary residues from `σ = 1.5 Å`), and a pure-Zig local junction peptide geometry CG relaxer (`< 5 ms`, zero OpenMM).
+- **PATCHR++ (`src/inpaint.zig`, `--inpaint partial.cif|pdb`)**: Generalized Template-Constrained Diffusion (TCD) with Gotoh affine-gap template mapping (`src/structure_io.zig`), direct clean-template-to-denoised Kabsch frame synchronization (eliminating high-sigma center-of-mass drift across all 6 diffusion/flow architectures), Stage-2 Local Refinement Diffusion (LRD, ±3 boundary residues from `σ = 1.5 Å`), and a pure-Zig local junction peptide geometry CG relaxer (`< 5 ms`, zero OpenMM).
 - **RGI (`src/rgi.zig`, `--restraints config.json`)**: `cddlab/rgi_toolkit`-compatible Restraint-Guided Inference with atom-selection DSL (`chain`, `resid`, `name`, `resname`, `backbone`, `protein`, `ligand`, `and`/`or`/`not`), analytical-gradient Distance / Angle / Blondel-Karplus Dihedral / Kabsch Reference-RMSD / `zchem` Ligand-Conformer restraints, `[stop_sigma, start_sigma]` gating, and sparse active-atom PR+ Nonlinear CG (`+2–4 ms` total across 100 steps).
 - **Direct Complex Affinity (`--input-structure complex.cif|pdb --affinity`)**: Scores existing crystal or docked protein-ligand complexes directly with Boltz-2 `AffinityModule` without running diffusion, auto-extracting polymer chains when `--sequence` is omitted.
 
@@ -129,6 +129,7 @@ All three engines run in pure Zig with zero Python/PyTorch/OpenMM runtime depend
 | **Chai-1** (INT8 `--q8`, 100 steps) | **`0.0000 Å`** | **`0.225 Å`** | `0.006 → 0.000 Å` | `0.027 Å` | `pLDDT 90.84, pTM 0.913` |
 | **BioEmu2** (`structure`, INT8 `--q8`) | **`0.0000 Å`** | **`0.278 Å`** | `0.012 → 0.000 Å` | `0.027 Å` | `3.49 s` total |
 | **Protenix-2** (BF16, 100 steps) | **`0.0000 Å`** | **`0.305 Å`** | `0.005 → 0.000 Å` | `0.027 Å` | `3.00 s` total |
+| **SimpleFold2-155M** (BF16, 100 steps, `res 30–39` 10-aa) | **`0.0000 Å`** | **`0.382 Å`** | `0.023 → 0.000 Å` | `0.034 Å` | `902 ms` sample, full RMSD `0.158 Å` |
 | **ESMFold2** (INT8 `--q8`) | **`0.0000 Å`** | **`0.502 Å`** | `0.024 → 0.000 Å` | `0.285 Å` | `pLDDT 81.09, 2.40 s` |
 | **Composed Strep+Biotin** (`--inpaint` + `--restraints` + `--affinity`) | **`0.0000 Å`** | **`0.125 Å`** (`res 45–50`) | `0.028 → 0.000 Å` | `0.027 Å` | `lig_ipTM 0.970, ΔG -7.93 kcal/mol` |
 
@@ -239,7 +240,8 @@ uv run --with torch --with safetensors --with numpy python3 scripts/quantize_saf
 ./zig-out/bin/zfold --model 3b --sequence "VINTFDGVADYL...:KKAVINGEQIRS..." \
   --bf16 --num-samples 3 --confidence -o complex.cif --json-summary complex.json
 
-# PATCHR++ universal missing-loop inpainting (works on boltz2, chai1, protenix2, esmfold2, bioemu2)
+# PATCHR++ universal missing-loop inpainting (works on 155m/410m/850m/3b, boltz2, chai1, protenix2, esmfold2, bioemu2)
+./zig-out/bin/zfold --model 155m --bf16 --sequence "$FULL_SEQ" --inpaint partial.cif -o completed_sf2.cif
 ./zig-out/bin/zfold --model boltz2 --bf16 --sequence "$FULL_SEQ" --inpaint partial.cif -o completed.cif
 ./zig-out/bin/zfold --model chai1 --q8 --sequence "$FULL_SEQ" --inpaint partial.pdb -o completed_chai1.cif
 

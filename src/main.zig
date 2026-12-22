@@ -58,8 +58,8 @@ const usage_text =
     \\      --affinity-pose MODE Affinity 3D pose: input (default, score primary model pose) or rediffuse (Boltz-2 pocket diffusion)
     \\      --affinity-mw-correction Apply Boltz-2 molecular-weight IC50 calibration correction
     \\      --input-structure P  Existing complex structure (.pdb/.cif) for direct --affinity scoring (skips de novo folding)
-    \\      --restraints JSON    RGI (Restraint-Guided Inference) JSON config (distance/angle/dihedral/RMSD/conformer; boltz2/protenix2/chai1/esmfold2/bioemu2)
-    \\      --inpaint PATH       PATCHR++ partial structure (.pdb/.cif) to complete via Template-Constrained Diffusion + LRD + junction relax
+    \\      --restraints JSON    RGI (Restraint-Guided Inference) JSON config (distance/angle/dihedral/RMSD/conformer; sf2/boltz2/protenix2/chai1/esmfold2/bioemu2)
+    \\      --inpaint PATH       PATCHR++ partial structure (.pdb/.cif) to complete via Template-Constrained Diffusion + LRD + junction relax (all diffusion/flow models)
     \\      --inpaint-window N   Stage-2 LRD boundary residue window around each template<->gap edge (default: 3)
     \\      --inpaint-lrd-steps N Stage-2 LRD diffusion steps from sigma=1.5 A (default: 25)
     \\      --inpaint-no-lrd     Disable Stage-2 Local Refinement Diffusion (run Stage-1 TCD only)
@@ -552,8 +552,8 @@ pub fn main(init: std.process.Init) !void {
         return;
     }
 
-    if (cfg.dna != null or cfg.rna != null or cfg.smiles_list.len > 0 or cfg.ccd_list.len > 0 or cfg.affinity or cfg.restraints != null or cfg.inpaint != null) {
-        fail("--dna, --rna, --smiles, --ccd, --affinity, --restraints, and --inpaint are supported with --model boltz2, protenix2, chai1, esmfold2, or bioemu2", .{});
+    if (cfg.dna != null or cfg.rna != null or cfg.smiles_list.len > 0 or cfg.ccd_list.len > 0 or cfg.affinity) {
+        fail("--dna, --rna, --smiles, --ccd, and --affinity are supported with --model boltz2, protenix2, chai1, esmfold2, or bioemu2", .{});
     }
 
     const seq_spec: []const u8 = if (cfg.sequence) |s|
@@ -681,6 +681,41 @@ pub fn main(init: std.process.Init) !void {
         vel0_dump = try gpa.alloc(f32, @as(usize, pf.n_atoms) * 3);
     }
 
+    // Optional PATCHR++ (--inpaint) and/or RGI (--restraints) guidance for SimpleFold2!
+    var sf2_atoms: []zfold.boltz2.AtomRecord = &.{};
+    defer if (sf2_atoms.len > 0) gpa.free(sf2_atoms);
+    var sf2_chains: []zfold.boltz2.ChainInput = &.{};
+    defer if (sf2_chains.len > 0) gpa.free(sf2_chains);
+    var sf2_guidance: LoadedGuidance = .{};
+    defer sf2_guidance.deinit();
+
+    if (cfg.inpaint != null or cfg.restraints != null) {
+        sf2_atoms = try gpa.alloc(zfold.boltz2.AtomRecord, pf.n_atoms);
+        for (pf.atoms, sf2_atoms) |am, *dst| {
+            var an: [4]u8 = .{ ' ', ' ', ' ', ' ' };
+            const an_len = @min(am.atom_name.len, 4);
+            @memcpy(an[0..an_len], am.atom_name[0..an_len]);
+            var cid_buf: [8]u8 = .{ ' ', ' ', ' ', ' ', ' ', ' ', ' ', ' ' };
+            @memcpy(cid_buf[0..3], &am.resname);
+            dst.* = .{
+                .is_het = false,
+                .element = am.element,
+                .atom_name = an,
+                .atom_name_len = @intCast(an_len),
+                .comp_id = cid_buf,
+                .comp_id_len = 3,
+                .chain_id = am.chain_id,
+                .entity_id = 1,
+                .resseq = am.resseq,
+            };
+        }
+        sf2_chains = try gpa.alloc(zfold.boltz2.ChainInput, pf.chains.len);
+        for (pf.chains, sf2_chains) |ch, *dst| {
+            dst.* = .{ .protein = ch.sequence };
+        }
+        sf2_guidance = try LoadedGuidance.load(gpa, io, &cfg, sf2_atoms, sf2_chains);
+    }
+
     // Phase 3: SimpleFold2 flow-matching denoiser & sampler (K samples, reusing encoding_latent!)
     const K: usize = cfg.num_samples;
     const samples = blk: {
@@ -696,6 +731,7 @@ pub fn main(init: std.process.Init) !void {
             .seed = cfg.seed,
             .external_noise = ext_noise,
             .dump_step0_vel = vel0_dump,
+            .guidance = sf2_guidance.asGuidance(),
             .quiet = cfg.quiet,
         });
         const t2 = std.Io.Clock.awake.now(io);
@@ -705,6 +741,12 @@ pub fn main(init: std.process.Init) !void {
     defer {
         for (samples) |s| gpa.free(s);
         gpa.free(samples);
+    }
+
+    if (sf2_guidance.inpaint_plan != null) {
+        for (samples) |s| {
+            try sf2_guidance.relaxIfNeeded(gpa, &cfg, sf2_atoms, s);
+        }
     }
 
     if (cfg.dump_vel0) |vp| {

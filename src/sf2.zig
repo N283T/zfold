@@ -12,6 +12,7 @@ const st = @import("safetensors.zig");
 const feat = @import("featurize.zig");
 const e1 = @import("e1.zig");
 const esmc = @import("esmc.zig");
+const inpaint_mod = @import("inpaint.zig");
 
 const ln_proj_eps: f32 = 1e-5;
 const ln_block_eps: f32 = 1e-6;
@@ -401,7 +402,9 @@ pub const Model = struct {
     }
 
     /// Build 4D `NDimRoPE` cos/sin tables `[S, head_dim / 2]` matching `NDimRoPE.rotation`.
-    pub fn buildNDimRoPE(eng: *gpu.Engine, pos: []const f32, S: u32, head_dim: u32, bases: [4]f32) !struct { cos: metal.Buffer, sin: metal.Buffer } {
+    pub const RoPETable = struct { cos: metal.Buffer, sin: metal.Buffer };
+
+    pub fn buildNDimRoPE(eng: *gpu.Engine, pos: []const f32, S: u32, head_dim: u32, bases: [4]f32) !RoPETable {
         const num_axes: usize = 4;
         const dims_per_axis: usize = head_dim / num_axes;
         const pairs_per_axis: usize = dims_per_axis / 2;
@@ -557,6 +560,8 @@ pub const Model = struct {
         external_noise: ?[]const f32 = null,
         /// Optional callback/dump for step 0 velocity (oracle parity check).
         dump_step0_vel: ?[]f32 = null,
+        /// Optional PATCHR++ inpainting and/or RGI restraint guidance.
+        guidance: inpaint_mod.DiffusionGuidance = .{},
         quiet: bool = false,
     };
 
@@ -843,6 +848,197 @@ pub const Model = struct {
             allocator.free(results);
         }
 
+        // Local helper: execute one full SimpleFold2 GPU denoiser step (`x_noisy`, `s_hat` -> `x_denoised` in normalized units)
+        const DenoiseCtx = struct {
+            model: *const Model,
+            eng: *gpu.Engine,
+            pf: *const feat.ProteinFeatures,
+            M: u32,
+            N: u32,
+            D: u32,
+            De: u32,
+            Dd: u32,
+            coord_emb_dim: u32,
+            atom_in_dim: u32,
+            c_time_in: metal.Buffer,
+            c_emb: metal.Buffer,
+            len_emb: metal.Buffer,
+            y_pos_buf: metal.Buffer,
+            atom_in_buf: metal.Buffer,
+            atom_d_buf: metal.Buffer,
+            atom_lat: metal.Buffer,
+            c_atom_enc: metal.Buffer,
+            atom_enc_rope: RoPETable,
+            c_silu_buf: metal.Buffer,
+            mod6_buf: metal.Buffer,
+            atom_h: metal.Buffer,
+            atom_qkv: metal.Buffer,
+            atom_q: metal.Buffer,
+            atom_k: metal.Buffer,
+            atom_v: metal.Buffer,
+            atom_attn: metal.Buffer,
+            atom_mlp1: metal.Buffer,
+            atom_mlp3: metal.Buffer,
+            atom_skip_buf: metal.Buffer,
+            pool_idx_buf: metal.Buffer,
+            pool_w_buf: metal.Buffer,
+            flow_lat: metal.Buffer,
+            sc_cat: metal.Buffer,
+            sc_pos_buf: metal.Buffer,
+            rep_u32: metal.Buffer,
+            sc_rep_pos: metal.Buffer,
+            flow_cat: metal.Buffer,
+            enc_latent: metal.Buffer,
+            flow_rope: RoPETable,
+            tok_h: metal.Buffer,
+            tok_qkv: metal.Buffer,
+            tok_q: metal.Buffer,
+            tok_k: metal.Buffer,
+            tok_v: metal.Buffer,
+            tok_attn: metal.Buffer,
+            tok_mlp1: metal.Buffer,
+            tok_mlp3: metal.Buffer,
+            a2t_u32: metal.Buffer,
+            c_atom_dec: metal.Buffer,
+            atom_dec_rope: RoPETable,
+            vel_out: metal.Buffer,
+
+            fn step(
+                dc: *const @This(),
+                xn_in: []const f32,
+                s_hat: f32,
+                has_sc: bool,
+                xd_out: []f32,
+                vel_dump: ?[]f32,
+            ) !void {
+                const n3_l = @as(usize, dc.N) * 3;
+                const t_val: f32 = 1.0 / (1.0 + s_hat);
+                const y_dst = dc.y_pos_buf.slice(f32);
+                for (y_dst[0..n3_l], xn_in[0..n3_l]) |*yd, xn| yd.* = t_val * xn;
+
+                const c_in_s = dc.c_time_in.slice(f32);
+                for (0..dc.model.num_freqs) |fi| {
+                    const ang = t_val * dc.model.time_freqs[fi];
+                    c_in_s[fi] = @sin(ang);
+                    c_in_s[dc.model.num_freqs + fi] = @cos(ang);
+                }
+
+                const cb = try dc.eng.dev.commandBuffer(&dc.eng.diag);
+                const enc = try cb.encoder(&dc.eng.diag);
+
+                dc.eng.linear(&enc, dc.c_time_in, dc.model.time_mlp_w, dc.c_emb, 1);
+                dc.eng.layerNorm(&enc, dc.c_emb, dc.model.time_mlp_ln_w, dc.model.time_mlp_ln_b, dc.c_emb, 1, dc.D, ln_proj_eps);
+                dc.eng.addScaled(&enc, dc.c_emb, dc.len_emb, dc.D, 1.0);
+
+                dc.eng.fourierEncode(&enc, dc.y_pos_buf, dc.model.coord_freqs, dc.atom_in_buf, dc.N, 3, dc.model.num_freqs, dc.atom_in_dim, dc.coord_emb_dim);
+                dc.model.atom_input_proj.forward(dc.eng, &enc, dc.atom_in_buf, dc.atom_d_buf, dc.N);
+                dc.model.atom_encoder_down_proj.forward(dc.eng, &enc, dc.atom_d_buf, dc.atom_lat, dc.N);
+                dc.model.atom_encoder_c_proj.forward(dc.eng, &enc, dc.c_emb, dc.c_atom_enc, 1);
+
+                for (dc.model.atom_encoder) |blk| {
+                    runBlock(dc.eng, &enc, blk, dc.atom_lat, dc.c_atom_enc, dc.atom_enc_rope.cos, dc.atom_enc_rope.sin, dc.N, 32, 128, dc.c_silu_buf, dc.mod6_buf, dc.atom_h, dc.atom_qkv, dc.atom_q, dc.atom_k, dc.atom_v, dc.atom_attn, dc.atom_mlp1, dc.atom_mlp3);
+                }
+                dc.model.atom_encoder_up_proj.forward(dc.eng, &enc, dc.atom_lat, dc.atom_skip_buf, dc.N);
+
+                dc.eng.poolTokens(&enc, dc.atom_skip_buf, dc.pool_idx_buf, dc.pool_w_buf, dc.flow_lat, dc.M, dc.pf.max_atoms_per_token, dc.D);
+
+                dc.eng.copyCols(&enc, dc.flow_lat, dc.sc_cat, dc.M, dc.D, dc.D, 0, dc.D + dc.coord_emb_dim, 0);
+                if (has_sc) {
+                    dc.eng.gatherRows(&enc, dc.sc_pos_buf, dc.rep_u32, dc.sc_rep_pos, dc.M, 3);
+                    dc.eng.fourierEncode(&enc, dc.sc_rep_pos, dc.model.coord_freqs, dc.sc_cat, dc.M, 3, dc.model.num_freqs, dc.D + dc.coord_emb_dim, dc.D);
+                }
+                dc.eng.linear(&enc, dc.sc_cat, dc.model.sc_concat_proj, dc.flow_lat, dc.M);
+
+                dc.eng.copyCols(&enc, dc.flow_lat, dc.flow_cat, dc.M, dc.D, dc.D, 0, 2 * dc.D, 0);
+                dc.eng.copyCols(&enc, dc.enc_latent, dc.flow_cat, dc.M, dc.D, dc.D, 0, 2 * dc.D, dc.D);
+                dc.model.flow_latent_project.forward(dc.eng, &enc, dc.flow_cat, dc.flow_lat, dc.M);
+                for (dc.model.flow_trunk) |blk| {
+                    runBlock(dc.eng, &enc, blk, dc.flow_lat, dc.c_emb, dc.flow_rope.cos, dc.flow_rope.sin, dc.M, 0, 0, dc.c_silu_buf, dc.mod6_buf, dc.tok_h, dc.tok_qkv, dc.tok_q, dc.tok_k, dc.tok_v, dc.tok_attn, dc.tok_mlp1, dc.tok_mlp3);
+                }
+
+                dc.eng.gatherRows(&enc, dc.flow_lat, dc.a2t_u32, dc.atom_d_buf, dc.N, dc.D);
+                dc.eng.addScaled(&enc, dc.atom_d_buf, dc.atom_skip_buf, dc.N * dc.D, 1.0);
+                dc.model.atom_decoder_down_proj.forward(dc.eng, &enc, dc.atom_d_buf, dc.atom_lat, dc.N);
+                dc.model.atom_decoder_c_proj.forward(dc.eng, &enc, dc.c_emb, dc.c_atom_dec, 1);
+
+                for (dc.model.atom_decoder) |blk| {
+                    runBlock(dc.eng, &enc, blk, dc.atom_lat, dc.c_atom_dec, dc.atom_dec_rope.cos, dc.atom_dec_rope.sin, dc.N, 32, 128, dc.c_silu_buf, dc.mod6_buf, dc.atom_h, dc.atom_qkv, dc.atom_q, dc.atom_k, dc.atom_v, dc.atom_attn, dc.atom_mlp1, dc.atom_mlp3);
+                }
+
+                dc.eng.copyCols(&enc, dc.c_emb, dc.c_silu_buf, 1, dc.D, dc.D, 0, dc.D, 0);
+                dc.eng.siluInplace(&enc, dc.c_silu_buf, dc.D);
+                dc.eng.linear(&enc, dc.c_silu_buf, dc.model.vel_adaln, dc.mod6_buf, 1);
+                dc.eng.modulateLN(&enc, dc.atom_lat, dc.mod6_buf, dc.atom_h, dc.N, dc.Dd, ln_block_eps, 0, dc.Dd);
+                dc.eng.linear(&enc, dc.atom_h, dc.model.vel_linear, dc.vel_out, dc.N);
+
+                enc.end();
+                cb.commit();
+                try cb.wait(&dc.eng.diag);
+
+                const v_s = dc.vel_out.slice(f32);
+                if (vel_dump) |dump| @memcpy(dump[0..n3_l], v_s[0..n3_l]);
+                const one_minus_t: f32 = 1.0 - t_val;
+                for (0..n3_l) |k| {
+                    xd_out[k] = y_dst[k] + one_minus_t * v_s[k];
+                }
+            }
+        };
+
+        const dctx = DenoiseCtx{
+            .model = self,
+            .eng = eng,
+            .pf = pf,
+            .M = M,
+            .N = N,
+            .D = D,
+            .De = De,
+            .Dd = Dd,
+            .coord_emb_dim = coord_emb_dim,
+            .atom_in_dim = atom_in_dim,
+            .c_time_in = c_time_in,
+            .c_emb = c_emb,
+            .len_emb = len_emb,
+            .y_pos_buf = y_pos_buf,
+            .atom_in_buf = atom_in_buf,
+            .atom_d_buf = atom_d_buf,
+            .atom_lat = atom_lat,
+            .c_atom_enc = c_atom_enc,
+            .atom_enc_rope = atom_enc_rope,
+            .c_silu_buf = c_silu_buf,
+            .mod6_buf = mod6_buf,
+            .atom_h = atom_h,
+            .atom_qkv = atom_qkv,
+            .atom_q = atom_q,
+            .atom_k = atom_k,
+            .atom_v = atom_v,
+            .atom_attn = atom_attn,
+            .atom_mlp1 = atom_mlp1,
+            .atom_mlp3 = atom_mlp3,
+            .atom_skip_buf = atom_skip_buf,
+            .pool_idx_buf = pool_idx_buf,
+            .pool_w_buf = pool_w_buf,
+            .flow_lat = flow_lat,
+            .sc_cat = sc_cat,
+            .sc_pos_buf = sc_pos_buf,
+            .rep_u32 = rep_u32,
+            .sc_rep_pos = sc_rep_pos,
+            .flow_cat = flow_cat,
+            .enc_latent = enc_latent,
+            .flow_rope = flow_rope,
+            .tok_h = tok_h,
+            .tok_qkv = tok_qkv,
+            .tok_q = tok_q,
+            .tok_k = tok_k,
+            .tok_v = tok_v,
+            .tok_attn = tok_attn,
+            .tok_mlp1 = tok_mlp1,
+            .tok_mlp3 = tok_mlp3,
+            .a2t_u32 = a2t_u32,
+            .c_atom_dec = c_atom_dec,
+            .atom_dec_rope = atom_dec_rope,
+            .vel_out = vel_out,
+        };
+
         for (0..num_samples) |sample_idx| {
             const x = try allocator.alloc(f32, n3);
             errdefer allocator.free(x);
@@ -861,6 +1057,15 @@ pub const Model = struct {
             }
             for (x, eps_buf) |*dst, e| dst.* = sigmas[0] * e;
 
+            // Optional PATCHR++ Stage-1 TCD state (scaled into SimpleFold2 normalized units: A / sigma_data)
+            var inp_state: ?inpaint_mod.InpaintState = if (opts.guidance.inpaint) |plan| blk: {
+                const st_i = try inpaint_mod.InpaintState.initFromPlan(allocator, plan);
+                const inv_sd: f32 = 1.0 / opts.sigma_data;
+                for (st_i.tmpl_coords) |*v| v.* *= inv_sd;
+                break :blk st_i;
+            } else null;
+            defer if (inp_state) |*st_i| st_i.deinit();
+
             var has_self_cond = false;
 
             for (0..opts.num_steps) |step_i| {
@@ -870,7 +1075,9 @@ pub const Model = struct {
                 const s_last = sigmas[step_i];
                 const s_next = sigmas[step_i + 1];
 
-                centerCoords(x);
+                if (inp_state == null) {
+                    centerCoords(x);
+                }
 
                 const gamma: f32 = if (s_next > gamma_min_r) opts.gamma_0 else 0.0;
                 const s_hat: f32 = s_last * (1.0 + gamma);
@@ -884,93 +1091,31 @@ pub const Model = struct {
                     fillGaussian(rng, eps_buf);
                 }
                 for (x_noisy, x, eps_buf) |*xn, xi, ei| xn.* = xi + churn_std * ei;
-
-                // Exact EDM-to-flow change of variables: t = 1/(1 + s_hat), y = t * x_noisy
-                const t_val: f32 = 1.0 / (1.0 + s_hat);
-                const y_dst = y_pos_buf.slice(f32);
-                for (y_dst[0..n3], x_noisy) |*yd, xn| yd.* = t_val * xn;
-
-                // Fourier-encode scalar t on CPU [2 * num_freqs]
-                const c_in_s = c_time_in.slice(f32);
-                for (0..self.num_freqs) |fi| {
-                    const ang = t_val * self.time_freqs[fi];
-                    c_in_s[fi] = @sin(ang);
-                    c_in_s[self.num_freqs + fi] = @cos(ang);
+                if (inp_state) |*st_i| {
+                    st_i.injectNoise(x_noisy, s_hat, rng);
                 }
 
-                // Submit the entire denoiser forward pass for this step in ONE single Metal command buffer!
-                const cb = try eng.dev.commandBuffer(&eng.diag);
-                const enc = try cb.encoder(&eng.diag);
+                const v_dump: ?[]f32 = if (sample_idx == 0 and step_i == 0) opts.dump_step0_vel else null;
+                try dctx.step(x_noisy, s_hat, has_self_cond, x_denoised, v_dump);
 
-                // c_emb = time_embedder(t) + length_embedder(log(M))
-                eng.linear(&enc, c_time_in, self.time_mlp_w, c_emb, 1);
-                eng.layerNorm(&enc, c_emb, self.time_mlp_ln_w, self.time_mlp_ln_b, c_emb, 1, D, ln_proj_eps);
-                eng.addScaled(&enc, c_emb, len_emb, D, 1.0);
-
-                // Atom encoder input: fill noised_pos_emb (cols 768..1536) -> atom_input_proj -> down_proj
-                eng.fourierEncode(&enc, y_pos_buf, self.coord_freqs, atom_in_buf, N, 3, self.num_freqs, atom_in_dim, coord_emb_dim);
-                self.atom_input_proj.forward(eng, &enc, atom_in_buf, atom_d_buf, N);
-                self.atom_encoder_down_proj.forward(eng, &enc, atom_d_buf, atom_lat, N);
-                self.atom_encoder_c_proj.forward(eng, &enc, c_emb, c_atom_enc, 1);
-
-                for (self.atom_encoder) |blk| {
-                    runBlock(eng, &enc, blk, atom_lat, c_atom_enc, atom_enc_rope.cos, atom_enc_rope.sin, N, 32, 128, c_silu_buf, mod6_buf, atom_h, atom_qkv, atom_q, atom_k, atom_v, atom_attn, atom_mlp1, atom_mlp3);
-                }
-                self.atom_encoder_up_proj.forward(eng, &enc, atom_lat, atom_skip_buf, N);
-
-                // Pool atoms -> tokens: flow_lat [M, D]
-                eng.poolTokens(&enc, atom_skip_buf, pool_idx_buf, pool_w_buf, flow_lat, M, pf.max_atoms_per_token, D);
-
-                // Self-conditioning concat [flow_lat (D), sc_emb (768)] -> sc_concat_proj -> flow_lat
-                eng.copyCols(&enc, flow_lat, sc_cat, M, D, D, 0, D + coord_emb_dim, 0);
-                if (has_self_cond) {
-                    eng.gatherRows(&enc, sc_pos_buf, rep_u32, sc_rep_pos, M, 3);
-                    eng.fourierEncode(&enc, sc_rep_pos, self.coord_freqs, sc_cat, M, 3, self.num_freqs, D + coord_emb_dim, D);
-                }
-                eng.linear(&enc, sc_cat, self.sc_concat_proj, flow_lat, M);
-
-                // Residue flow trunk: concat [flow_lat, enc_latent] -> flow_latent_project -> flow_trunk
-                eng.copyCols(&enc, flow_lat, flow_cat, M, D, D, 0, 2 * D, 0);
-                eng.copyCols(&enc, enc_latent, flow_cat, M, D, D, 0, 2 * D, D);
-                self.flow_latent_project.forward(eng, &enc, flow_cat, flow_lat, M);
-                for (self.flow_trunk) |blk| {
-                    runBlock(eng, &enc, blk, flow_lat, c_emb, flow_rope.cos, flow_rope.sin, M, 0, 0, c_silu_buf, mod6_buf, tok_h, tok_qkv, tok_q, tok_k, tok_v, tok_attn, tok_mlp1, tok_mlp3);
+                // Optional RGI restraint guidance (evaluated in Angstrom units)
+                if (opts.guidance.rgi) |re| {
+                    for (x_denoised) |*v| v.* *= opts.sigma_data;
+                    try re.minimize(x_denoised, s_hat * opts.sigma_data);
+                    const inv_sd: f32 = 1.0 / opts.sigma_data;
+                    for (x_denoised) |*v| v.* *= inv_sd;
                 }
 
-                // Ungroup tokens -> atoms + long skip connection -> atom_decoder_down_proj -> atom_decoder
-                eng.gatherRows(&enc, flow_lat, a2t_u32, atom_d_buf, N, D);
-                eng.addScaled(&enc, atom_d_buf, atom_skip_buf, N * D, 1.0);
-                self.atom_decoder_down_proj.forward(eng, &enc, atom_d_buf, atom_lat, N);
-                self.atom_decoder_c_proj.forward(eng, &enc, c_emb, c_atom_dec, 1);
-
-                for (self.atom_decoder) |blk| {
-                    runBlock(eng, &enc, blk, atom_lat, c_atom_dec, atom_dec_rope.cos, atom_dec_rope.sin, N, 32, 128, c_silu_buf, mod6_buf, atom_h, atom_qkv, atom_q, atom_k, atom_v, atom_attn, atom_mlp1, atom_mlp3);
+                if (inp_state) |*st_i| {
+                    st_i.syncRigidAlign(x_noisy, x_denoised);
                 }
 
-                // Velocity output module: AdaLNOutputModule(atom_lat, c_emb)
-                eng.copyCols(&enc, c_emb, c_silu_buf, 1, D, D, 0, D, 0);
-                eng.siluInplace(&enc, c_silu_buf, D);
-                eng.linear(&enc, c_silu_buf, self.vel_adaln, mod6_buf, 1);
-                eng.modulateLN(&enc, atom_lat, mod6_buf, atom_h, N, Dd, ln_block_eps, 0, Dd);
-                eng.linear(&enc, atom_h, self.vel_linear, vel_out, N);
-
-                enc.end();
-                cb.commit();
-                try cb.wait(&eng.diag);
-
-                // EDM denoiser update + eta-scaled Euler step on CPU
-                const v_s = vel_out.slice(f32);
-                if (sample_idx == 0 and step_i == 0) {
-                    if (opts.dump_step0_vel) |dump| {
-                        @memcpy(dump[0..n3], v_s[0..n3]);
-                    }
-                }
-                const one_minus_t: f32 = 1.0 - t_val;
                 const step_mult: f32 = opts.step_scale * (s_next - s_hat) / s_hat;
                 for (0..n3) |k| {
-                    const xd = y_dst[k] + one_minus_t * v_s[k];
-                    x_denoised[k] = xd;
-                    x[k] = x_noisy[k] + step_mult * (x_noisy[k] - xd);
+                    x[k] = x_noisy[k] + step_mult * (x_noisy[k] - x_denoised[k]);
+                }
+                if (inp_state) |*st_i| {
+                    st_i.resetFixed(x);
                 }
 
                 // Self-conditioning: center x_denoised and feed into next step!
@@ -983,9 +1128,71 @@ pub const Model = struct {
                 }
             }
 
-            // Postprocess: center and scale by sigma_data (16.0 Angstrom)
-            centerCoords(x);
-            for (x) |*v| v.* *= opts.sigma_data;
+            // Optional PATCHR++ Stage-2 Local Refinement Diffusion (LRD) on ±window boundary residues
+            if (opts.guidance.inpaint) |plan| {
+                if (plan.opts.lrd_enabled and plan.n_boundary_atoms > 0 and plan.opts.lrd_steps > 0) {
+                    const lrd_sigmas = try inpaint_mod.buildLrdSchedule(
+                        allocator,
+                        plan.opts.lrd_sigma_start / opts.sigma_data,
+                        @floatCast(opts.s_min),
+                        @floatCast(opts.rho),
+                        plan.opts.lrd_steps,
+                    );
+                    defer allocator.free(lrd_sigmas);
+                    var lrd_state = try inpaint_mod.InpaintState.initForLrd(allocator, plan, x);
+                    defer lrd_state.deinit();
+
+                    fillGaussian(rng, eps_buf);
+                    for (0..n3) |k| x[k] += lrd_sigmas[0] * eps_buf[k];
+                    lrd_state.resetFixed(x);
+
+                    for (0..plan.opts.lrd_steps) |si| {
+                        const step_pool = metal.AutoreleasePool.push();
+                        defer step_pool.pop();
+
+                        const s_last = lrd_sigmas[si];
+                        const s_next = lrd_sigmas[si + 1];
+                        const gamma: f32 = if (s_next > gamma_min_r) opts.gamma_0 else 0.0;
+                        const s_hat: f32 = s_last * (1.0 + gamma);
+                        const dvar: f32 = @max(s_hat * s_hat - s_last * s_last, 0.0);
+                        const churn_std: f32 = opts.noise_scale * @sqrt(dvar);
+
+                        fillGaussian(rng, eps_buf);
+                        for (x_noisy, x, eps_buf) |*xn, xi, ei| xn.* = xi + churn_std * ei;
+                        lrd_state.injectNoise(x_noisy, s_hat, rng);
+
+                        try dctx.step(x_noisy, s_hat, has_self_cond, x_denoised, null);
+
+                        if (opts.guidance.rgi) |re| {
+                            for (x_denoised) |*v| v.* *= opts.sigma_data;
+                            try re.minimize(x_denoised, s_hat * opts.sigma_data);
+                            const inv_sd: f32 = 1.0 / opts.sigma_data;
+                            for (x_denoised) |*v| v.* *= inv_sd;
+                        }
+
+                        lrd_state.syncRigidAlign(x_noisy, x_denoised);
+
+                        const step_mult: f32 = opts.step_scale * (s_next - s_hat) / s_hat;
+                        for (0..n3) |k| {
+                            x[k] = x_noisy[k] + step_mult * (x_noisy[k] - x_denoised[k]);
+                        }
+                        lrd_state.resetFixed(x);
+
+                        centerCoords(x_denoised);
+                        @memcpy(sc_pos_buf.slice(f32)[0..n3], x_denoised);
+                        has_self_cond = true;
+                    }
+                }
+            }
+
+            // Postprocess: scale by sigma_data (16.0 Angstrom) and align rigidly back to original template frame
+            if (opts.guidance.inpaint) |plan| {
+                for (x) |*v| v.* *= opts.sigma_data;
+                inpaint_mod.alignBackToOriginal(plan, x);
+            } else {
+                centerCoords(x);
+                for (x) |*v| v.* *= opts.sigma_data;
+            }
             results[sample_idx] = x;
             done_samples += 1;
             if (!opts.quiet and num_samples > 1) {
