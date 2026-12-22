@@ -112,6 +112,7 @@ Fused on-the-fly dequantizing `simdgroup_bfloat8x8` Metal GEMM kernels work acro
 | **Boltz-2** (`6MRR`, 50 steps) | 965 MiB | **543 MiB** | **`0.066 Å`** (`pLDDT 95.05`) | **302 MiB** | **`0.226 Å`** (`pLDDT 94.77`) | Pre-quantized disk: `2.03 GB -> 742 MB (Q8) / 518 MB (Q4)` |
 | **Boltz-2 + Strep/Biotin + `--affinity`** | 993 MiB | **571 MiB** | **`0.034 Å`** (`lig_ipTM 0.973`) | **331 MiB** | `2.359 Å` (`lig_ipTM 0.962`) | Q8 affinity `0.132 / P=0.862` vs BF16 `0.140 / P=0.854` |
 | **AlphaFold 2** (`6MRR`) | 176 MiB | **100 MiB** | **`0.015 Å`** (`pLDDT 85.05`) | 56 MiB | `3.335 Å` | Q8 is lossless (`0.41 s` total); use Q8 for AF2 |
+| **SimpleFold2-155M + E1/ESMC-6B** (`GCN4`, 50 steps) | 13,674 MiB | **7,747 MiB** | **`pLDDT 88.9`** (`C2 fit 0.34 Å`) | — | — | **1.8× less VRAM**, `365 ms` sampling |
 
 ### 6. PATCHR++ Inpainting (`--inpaint`), RGI Restraints (`--restraints`), and Direct Crystal Affinity (`--input-structure`)
 
@@ -139,7 +140,7 @@ All three engines run in pure Zig with zero Python/PyTorch/OpenMM runtime depend
 
 ### 7. ShellFold++ Symmetric Macromolecular Assemblies (`--symmetry`)
 
-Pure-Zig implementation of Anthropic ShellFold-style symmetry-guided assembly (`src/shellfold.zig`) generalized to all 5 diffusion engines (`boltz2`, `esmfold2`, `protenix2`, `chai1`, `bioemu2`), INT8/INT4 quantization (`--q8`/`--q4`), RGI restraints (`--restraints`), and small-molecule ligands (`--smiles`/`--ccd`):
+Pure-Zig implementation of Anthropic ShellFold-style symmetry-guided assembly (`src/shellfold.zig`) generalized to all 6 generative engines (**SimpleFold2 `155m/410m/850m/3b`**, `boltz2`, `esmfold2`, `protenix2`, `chai1`, `bioemu2`), INT8/INT4 quantization (`--q8`/`--q4`), RGI restraints (`--restraints`), and small-molecule ligands (`--smiles`/`--ccd`):
 
 - **Exact symmetry groups & Caspar–Klug viral capsids**: Cyclic (`C<n>`), Dihedral (`D<n>`), Tetrahedral (`T`, 12), Octahedral (`O`, 24), Icosahedral (`I`, 60), Helical (`H`, configurable `--helix-twist`, `--helix-rise`, `--helix-order`, `--helix-dyad`, `--helix-steps`), **Caspar–Klug quasi-symmetry (`--symmetry I --lattice T --hand laevo|dextro`, `60 × T` capsid copies for `T = h² + hk + k²` e.g. `T=3` 180-mer, `T=4` 240-mer, `T=7` 420-mer)**, and **automatic point-group detection (`--symmetry auto`)** screening `C2..C6, D2..D4, T, O, I`.
 - **Closed-form 2-axis + multi-start SE(3) Gauss-Newton solver**: fits observed oligomer interfaces onto the canonical symmetry frame (or north-pole Caspar–Klug hexagonal net `patch(T)`), followed by permutation-invariant `SymmetryGlue` guided diffusion refinement, full-assembly interface connectivity & clash evaluation, and 60–420+ chain mmCIF expansion (`A..Z, AA..ZZ`).
@@ -153,24 +154,26 @@ Pure-Zig implementation of Anthropic ShellFold-style symmetry-guided assembly (`
 | **E. coli Dps** (`1DPS`) | **`T` (12-mer, 2,004 aa, 15,768 atoms)** | ESMFold2 `--q8` (`7.0 GiB`) | **`2.83 Å`** | `2.4%` | Yes (`201`) | **`34.4 ± 6.8 Å`** | `pLDDT 77.46, pTM 0.523` | **`27.19 s`** |
 | **Streptavidin** (`--symmetry auto`) | **Auto → `D2` (4-mer, 512 aa, 3,788 atoms)** | ESMFold2 `--q8` (`7.0 GiB`) | **`0.31 Å`** | **`0.0%`** | Yes (`57`) | **`21.4 ± 6.2 Å`** | **`pLDDT 89.28, pTM 0.936, ipTM 0.930`** | **`11.97 s`** |
 | **Streptavidin + 4× Biotin** | **`D2` + Ligand (4-mer, 508 aa, 3,820 atoms)** | Boltz-2 `--bf16` (`965 MiB`) | **`0.16 Å`** | **`0.0%`** | Yes (`97`) | **`20.9 ± 5.9 Å`** | `pLDDT 76.01, pTM 0.639, ipTM 0.587` | **`36.57 s`** |
+| **GCN4 Leucine Zipper** | **`C2` (2-mer, 66 aa, 558 atoms)** | SimpleFold2-155M `--q8` (`7.75 GiB`) | **`0.34 Å`** | **`0.0%`** | Yes (`137`) | **`5.4 ± 1.9 Å`** | Round-1 SymmetryGlue | **`2.64 s`** |
 
 ### 8. Universal Fixed-Target Batch Screening (`--screen` & Boltz-GenFree `--genfree`)
 
 Screen a fixed receptor target (`--sequence`/`--fasta` + optional `--msa`, `--dna`/`--rna`, or fixed cofactors) against an arbitrary candidate library (`.csv`, `.tsv`, `.smi`, or `.fa`/`.fasta`) with **one-time model weight loading** (`src/screen.zig`), writing ranked `scores.csv`, `screen_summary.json`, and optional per-hit `.cif` structures:
 
 - **Boltz-GenFree (`--screen ligands.csv --genfree`)**: Exact structure-generation-free (`zero_distogram_features`) ligand affinity screening inspired by [`N283T/boltz-genfree`](https://github.com/N283T/boltz-genfree). Skips diffusion completely (`recycles = 0` default or `--recycles 3` for higher accuracy; optional `--crop-ref complex.cif` reference pocket cropping for long receptors `> 200` aa).
-- **Full-Structure Screening (`--screen library.{csv,tsv,fa} --model <boltz2|esmfold2|chai1|protenix2|bioemu2>`)**: Supports small-molecule ligands (`smiles`/`ccd`, with optional `--affinity`), **PPI / peptide partner libraries** (FASTA or CSV/TSV), **DNA/RNA libraries**, or **mixed-modality TSV/CSV** (`id,kind,value`) in a single run without reloading weights or PLMs (`ESMC-6B` / `ESM2-3B`).
+- **Full-Structure Screening (`--screen library.{csv,tsv,fa} --model <155m|410m|850m|3b|boltz2|esmfold2|chai1|protenix2|bioemu2>`)**: Supports small-molecule ligands (`smiles`/`ccd`, with optional `--affinity`), **PPI / peptide partner libraries** (FASTA or CSV/TSV), **DNA/RNA libraries**, or **mixed-modality TSV/CSV** (`id,kind,value`) in a single run without reloading weights or PLMs (`E1-600M` / `ESMC-6B` / `ESM2-3B`).
 
 | Screening Benchmark (Apple M5 Ultra) | Mode & Model | Weight Load (1×) | Throughput / Candidate | Top Ranked Result |
 |---|---|---:|---:|---|
 | **Streptavidin × 8 Ligands** (`--genfree`, `recycles=0`) | Boltz-GenFree `--bf16` (zero diffusion) | `1.68 s` (`993 MiB`) | **`0.32 s / ligand` (~3.1 lig/s)** | `#1 desthiobiotin`, `#2 iminobiotin` (`4.29 s` total) |
 | **Streptavidin × 8 Ligands** (`--genfree --recycles 3`) | Boltz-GenFree `--bf16` (zero diffusion) | `1.71 s` (`993 MiB`) | **`1.04 s / ligand`** | **`#1 biotin`** (`val=0.462, P=0.878, ΔG=-7.55 kcal/mol`, `10.05 s` total) |
 | **MDM2 × 4 Peptides** (FASTA PPI screen) | ESMFold2 `--q8` (`ESMC-6B` 1× load) | `7.24 s` (`7.0 GiB`) | **`0.73 s / complex`** | **`#1 PMI_superbinder`** (`ipTM 0.940, pLDDT 92.0`) vs `polyG` (`ipTM 0.126`) |
+| **GCN4 × 3 Peptides** (FASTA PPI screen) | SimpleFold2-155M `--q8 --confidence` (`E1+ESMC+SF2+Conf` 1× load) | `2.69 s` | **`0.63 s / complex`** | `ipTM 0.698, ipSAE 0.376, pDockQ2 0.831, LIS 0.696` (`4.64 s` total) |
 | **Streptavidin × Mixed (`smiles`+`protein`+`dna`)** | Boltz-2 `--bf16 --steps 50 --affinity` | `1.68 s` (`993 MiB`) | **`2.36 s / complex`** | **`#1 biotin`** (`ipTM 0.974, ΔG=-7.71`), **`#2 Strep-tag II`** (`ipTM 0.892, pLDDT 90.3`) |
 
 ### 9. Built-In Interface & Pose Quality Metrics: ipSAE (`src/ipsae.zig`) & PoseBusters (`src/posebusters.zig`)
 
-- **ipSAE + pDockQ / pDockQ2 / LIS (`src/ipsae.zig`)**: Pure-Zig implementation of [DunbrackLab/IPSAE v4](https://github.com/DunbrackLab/IPSAE) computed automatically from the PAE matrix + Cβ coordinates + pLDDT across `boltz2`, `esmfold2`, `protenix2`, `chai1`, and `--screen` (`MDM2 + PMI`: `ipSAE = 0.9006, pDockQ2 = 0.7017, LIS = 0.7872` vs `polyG`: `ipSAE = 0.0000`).
+- **ipSAE + pDockQ / pDockQ2 / LIS (`src/ipsae.zig`)**: Pure-Zig implementation of [DunbrackLab/IPSAE v4](https://github.com/DunbrackLab/IPSAE) computed automatically from the PAE matrix + Cβ coordinates + pLDDT across **all 6 PAE-capable models** (`af2-multimer`, `simplefold2 --confidence`, `boltz2`, `esmfold2`, `protenix2`, `chai1`) and `--screen` (`MDM2 + PMI`: `ipSAE = 0.9006, pDockQ2 = 0.7017, LIS = 0.7872` vs `polyG`: `0.0000`; `AF2-Multimer Q8 GCN4`: `ipSAE = 0.4308, pDockQ2 = 0.7681, LIS = 0.7694` in `0.62 s`; `SimpleFold2-155M Q8 GCN4`: `ipSAE = 0.3282, pDockQ2 = 0.7953, LIS = 0.6731`).
 - **PoseBusters (`src/posebusters.zig`)**: Zero-RDKit, `zchem`-powered 10-check physical/chemical pose validator (connectivity, covalent bond lengths ±20%, 1,3-bond angles ±20%, internal vdW clash, 5/6-membered aromatic ring flatness ≤ 0.10 Å, sp² C=C double-bond flatness ≤ 0.10 Å, tetrahedral chirality preservation, ligand–protein distance ≤ 5.0 Å, protein steric clash `d/(r_i+r_j) ≥ 0.75`, and 3D voxel `ShapeTversky(α=1,β=0,vdw=0.8) ≤ 0.05` volume overlap). Auto-runs on every predicted protein–ligand complex (`Boltz-2 Strep+Biotin`: **`PB-valid=true (10/10)`**, `min_prot_d = 2.57 Å`, `vol_ov = 0.00%`, `< 1 ms`).
 
 ## Build & Usage

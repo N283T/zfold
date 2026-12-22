@@ -1098,10 +1098,15 @@ pub const Model = struct {
                 const v_dump: ?[]f32 = if (sample_idx == 0 and step_i == 0) opts.dump_step0_vel else null;
                 try dctx.step(x_noisy, s_hat, has_self_cond, x_denoised, v_dump);
 
-                // Optional RGI restraint guidance (evaluated in Angstrom units)
-                if (opts.guidance.rgi) |re| {
+                // Optional RGI restraint guidance & ShellFold++ SymmetryGlue (evaluated in Angstrom units)
+                if (opts.guidance.rgi != null or opts.guidance.sym_glue != null) {
                     for (x_denoised) |*v| v.* *= opts.sigma_data;
-                    try re.minimize(x_denoised, s_hat * opts.sigma_data);
+                    if (opts.guidance.rgi) |re| {
+                        try re.minimize(x_denoised, s_hat * opts.sigma_data);
+                    }
+                    if (opts.guidance.sym_glue) |sg| {
+                        try sg.project(x_denoised, s_hat * opts.sigma_data);
+                    }
                     const inv_sd: f32 = 1.0 / opts.sigma_data;
                     for (x_denoised) |*v| v.* *= inv_sd;
                 }

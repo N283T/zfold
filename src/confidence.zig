@@ -11,6 +11,7 @@ const metal = gpu.metal;
 const st = @import("safetensors.zig");
 const feat = @import("featurize.zig");
 const sf2 = @import("sf2.zig");
+const ipsae_mod = @import("ipsae.zig");
 
 const ln_eps: f32 = 1e-5;
 const clamp_s_trunk: f32 = 512.0;
@@ -118,6 +119,10 @@ pub const ConfidenceMetrics = struct {
     mean_plddt: f32, // [0, 100]
     ptm: f32,
     iptm: f32,
+    ipsae: f32 = 0.0,
+    pdockq: f32 = 0.0,
+    pdockq2: f32 = 0.0,
+    lis: f32 = 0.0,
     gpde: f32,
     has_clash: bool,
     ranking_score: f32,
@@ -586,6 +591,11 @@ pub const ConfidenceHead = struct {
         }
 
         const pae_raw = pae_logits_buf.slice(f32);
+        const pae_mat: ?[]f32 = if (pf.chains.len > 1) try allocator.alloc(f32, T * T) else null;
+        defer if (pae_mat) |pm| allocator.free(pm);
+        var bin_centers: [128]f64 = undefined;
+        for (0..nb_pae) |bi| bin_centers[bi] = (@as(f64, @floatFromInt(bi)) + 0.5) * bw_pae;
+
         var best_ptm: f64 = 0.0;
         var best_iptm: f64 = 0.0;
         for (0..T) |i| {
@@ -599,11 +609,14 @@ pub const ConfidenceHead = struct {
                 for (row) |v| max_v = @max(max_v, v);
                 var sum_e: f64 = 0.0;
                 var w_sum: f64 = 0.0;
+                var e_pae: f64 = 0.0;
                 for (row, 0..) |v, bi| {
                     const e = @exp(@as(f64, v - max_v));
                     sum_e += e;
                     w_sum += e * bin_w[bi];
+                    e_pae += e * bin_centers[bi];
                 }
+                if (pae_mat) |pm| pm[i * T + j] = @floatCast(e_pae / sum_e);
                 const cell = w_sum / sum_e;
                 row_ptm_sum += cell;
                 if (pf.token_asym_id[j] != ci) {
@@ -617,6 +630,45 @@ pub const ConfidenceHead = struct {
                 const iptm_i = row_iptm_sum / (1e-8 + diff_cnt);
                 if (iptm_i > best_iptm) best_iptm = iptm_i;
             }
+        }
+
+        // Dunbrack Lab ipSAE / pDockQ / pDockQ2 / LIS for multimers
+        var ipsae_v: f32 = 0.0;
+        var pdockq_v: f32 = 0.0;
+        var pdockq2_v: f32 = 0.0;
+        var lis_v: f32 = 0.0;
+        if (pae_mat) |pm| {
+            const cb_coords = try allocator.alloc([3]f32, T);
+            defer allocator.free(cb_coords);
+            const plddt_tok = try allocator.alloc(f32, T);
+            defer allocator.free(plddt_tok);
+            const is_poly = try allocator.alloc(bool, T);
+            defer allocator.free(is_poly);
+            const is_nuc = try allocator.alloc(bool, T);
+            defer allocator.free(is_nuc);
+            @memset(is_poly, true);
+            @memset(is_nuc, false);
+            for (0..T) |t| {
+                const ra = pf.token_rep_atom_idxs[t];
+                cb_coords[t] = .{ coords[ra * 3 + 0], coords[ra * 3 + 1], coords[ra * 3 + 2] };
+                plddt_tok[t] = plddt_atom[ra];
+            }
+            var ir = try ipsae_mod.compute(
+                allocator,
+                pm,
+                cb_coords,
+                plddt_tok,
+                pf.token_asym_id,
+                is_poly,
+                is_nuc,
+                ipsae_mod.default_pae_cutoff,
+                ipsae_mod.default_dist_cutoff,
+            );
+            defer ir.deinit();
+            ipsae_v = ir.ipsae;
+            pdockq_v = ir.pdockq;
+            pdockq2_v = ir.pdockq2;
+            lis_v = ir.lis;
         }
 
         // gPDE from pde_logits [T, T, 64] ([0, 32]) and distogram_logits [T, T, 64] ([2, 22], contact <= 8A)
@@ -711,6 +763,10 @@ pub const ConfidenceHead = struct {
             .mean_plddt = mean_plddt,
             .ptm = @floatCast(best_ptm),
             .iptm = @floatCast(best_iptm),
+            .ipsae = ipsae_v,
+            .pdockq = pdockq_v,
+            .pdockq2 = pdockq2_v,
+            .lis = lis_v,
             .gpde = gpde,
             .has_clash = has_clash,
             .ranking_score = ranking_score,

@@ -17,6 +17,7 @@ const metal = gpu.metal;
 const st = @import("safetensors.zig");
 const msa_mod = @import("msa.zig");
 const af2c = @import("af2_constants.zig");
+const ipsae_mod = @import("ipsae.zig");
 
 const ln_eps: f32 = 1e-5;
 
@@ -993,6 +994,10 @@ pub const Af2Result = struct {
     mean_plddt: f32,
     ptm: f32,
     iptm: f32,
+    ipsae: f32 = 0.0,
+    pdockq: f32 = 0.0,
+    pdockq2: f32 = 0.0,
+    lis: f32 = 0.0,
     ranking_score: f32,
     has_tm: bool,
 
@@ -1562,6 +1567,71 @@ pub const AlphaFold2 = struct {
             }
         }
 
+        // Compute Dunbrack Lab ipSAE / pDockQ / pDockQ2 / LIS on multimer final PAE & Cβ coordinates
+        var ipsae_v: f32 = 0.0;
+        var pdockq_v: f32 = 0.0;
+        var pdockq2_v: f32 = 0.0;
+        var lis_v: f32 = 0.0;
+        if (self.has_tm and inp.n_chains > 1) {
+            const lu: usize = L;
+            const pae_mat = try self.allocator.alloc(f32, lu * lu);
+            defer self.allocator.free(pae_mat);
+            const pae_raw = pae_logits.slice(f32)[0 .. LL * 64];
+            const step_p: f64 = 31.0 / 62.0;
+            var bin_c: [64]f64 = undefined;
+            for (0..64) |b| {
+                bin_c[b] = if (b < 63) @as(f64, @floatFromInt(b)) * step_p + step_p / 2.0 else 62.0 * step_p + step_p / 2.0 + step_p;
+            }
+            for (0..lu) |i| {
+                for (0..lu) |j| {
+                    const row = pae_raw[(i * lu + j) * 64 .. (i * lu + j + 1) * 64];
+                    var mx: f32 = -std.math.inf(f32);
+                    for (row) |v| mx = @max(mx, v);
+                    var s: f64 = 0.0;
+                    var ep: f64 = 0.0;
+                    for (row, 0..) |v, b| {
+                        const p = @exp(@as(f64, v - mx));
+                        s += p;
+                        ep += p * bin_c[b];
+                    }
+                    pae_mat[i * lu + j] = @floatCast(ep / s);
+                }
+            }
+            const cb_coords = try self.allocator.alloc([3]f32, lu);
+            defer self.allocator.free(cb_coords);
+            const cids = try self.allocator.alloc(u32, lu);
+            defer self.allocator.free(cids);
+            const is_poly = try self.allocator.alloc(bool, lu);
+            defer self.allocator.free(is_poly);
+            const is_nuc = try self.allocator.alloc(bool, lu);
+            defer self.allocator.free(is_nuc);
+            @memset(is_poly, true);
+            @memset(is_nuc, false);
+            for (0..lu) |i| {
+                // atom37: CA=1, CB=3; GLY is aatype 7
+                const a_slot: usize = if (inp.aatype[i] == 7) 1 else 3;
+                const off = (i * 37 + a_slot) * 3;
+                cb_coords[i] = .{ pos37[off + 0], pos37[off + 1], pos37[off + 2] };
+                cids[i] = @intCast(@max(inp.asym_id[i], 0));
+            }
+            var ir = try ipsae_mod.compute(
+                self.allocator,
+                pae_mat,
+                cb_coords,
+                plddt_host,
+                cids,
+                is_poly,
+                is_nuc,
+                ipsae_mod.default_pae_cutoff,
+                ipsae_mod.default_dist_cutoff,
+            );
+            defer ir.deinit();
+            ipsae_v = ir.ipsae;
+            pdockq_v = ir.pdockq;
+            pdockq2_v = ir.pdockq2;
+            lis_v = ir.lis;
+        }
+
         const ranking_score: f32 = if (self.has_tm and inp.n_chains > 1)
             0.8 * iptm + 0.2 * ptm
         else if (self.has_tm)
@@ -1577,6 +1647,10 @@ pub const AlphaFold2 = struct {
             .mean_plddt = mean_plddt,
             .ptm = ptm,
             .iptm = iptm,
+            .ipsae = ipsae_v,
+            .pdockq = pdockq_v,
+            .pdockq2 = pdockq2_v,
+            .lis = lis_v,
             .ranking_score = ranking_score,
             .has_tm = self.has_tm,
         };

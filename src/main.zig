@@ -469,6 +469,49 @@ fn elapsedMs(t0: std.Io.Timestamp, t1: std.Io.Timestamp) f64 {
     return @as(f64, @floatFromInt(t0.durationTo(t1).nanoseconds)) / 1e6;
 }
 
+fn isSf2ModelName(name: []const u8) bool {
+    return std.mem.eql(u8, name, "155m") or
+        std.mem.eql(u8, name, "410m") or
+        std.mem.eql(u8, name, "850m") or
+        std.mem.eql(u8, name, "3b");
+}
+
+fn pfToAtomRecords(allocator: std.mem.Allocator, pf: *const zfold.featurize.ProteinFeatures) ![]zfold.boltz2.AtomRecord {
+    const out = try allocator.alloc(zfold.boltz2.AtomRecord, pf.n_atoms);
+    for (pf.atoms, out) |am, *dst| {
+        var an: [4]u8 = .{ ' ', ' ', ' ', ' ' };
+        const an_len = @min(am.atom_name.len, 4);
+        @memcpy(an[0..an_len], am.atom_name[0..an_len]);
+        var cid_buf: [8]u8 = .{ ' ', ' ', ' ', ' ', ' ', ' ', ' ', ' ' };
+        @memcpy(cid_buf[0..3], &am.resname);
+        dst.* = .{
+            .is_het = false,
+            .element = am.element,
+            .atom_name = an,
+            .atom_name_len = @intCast(an_len),
+            .comp_id = cid_buf,
+            .comp_id_len = 3,
+            .chain_id = am.chain_id,
+            .entity_id = 1,
+            .resseq = am.resseq,
+        };
+    }
+    return out;
+}
+
+fn joinProteinChains(allocator: std.mem.Allocator, chains: []const zfold.boltz2.ChainInput) ![]u8 {
+    var buf: std.ArrayList(u8) = .empty;
+    errdefer buf.deinit(allocator);
+    for (chains, 0..) |ch, i| {
+        if (i > 0) try buf.append(allocator, ':');
+        switch (ch) {
+            .protein => |seq| try buf.appendSlice(allocator, seq),
+            else => return error.SimpleFold2ProteinOnly,
+        }
+    }
+    return buf.toOwnedSlice(allocator);
+}
+
 fn sampleOutPath(allocator: std.mem.Allocator, base_path: []const u8, rank: usize) ![]u8 {
     const ext = std.fs.path.extension(base_path);
     const stem = base_path[0 .. base_path.len - ext.len];
@@ -690,25 +733,7 @@ pub fn main(init: std.process.Init) !void {
     defer sf2_guidance.deinit();
 
     if (cfg.inpaint != null or cfg.restraints != null) {
-        sf2_atoms = try gpa.alloc(zfold.boltz2.AtomRecord, pf.n_atoms);
-        for (pf.atoms, sf2_atoms) |am, *dst| {
-            var an: [4]u8 = .{ ' ', ' ', ' ', ' ' };
-            const an_len = @min(am.atom_name.len, 4);
-            @memcpy(an[0..an_len], am.atom_name[0..an_len]);
-            var cid_buf: [8]u8 = .{ ' ', ' ', ' ', ' ', ' ', ' ', ' ', ' ' };
-            @memcpy(cid_buf[0..3], &am.resname);
-            dst.* = .{
-                .is_het = false,
-                .element = am.element,
-                .atom_name = an,
-                .atom_name_len = @intCast(an_len),
-                .comp_id = cid_buf,
-                .comp_id_len = 3,
-                .chain_id = am.chain_id,
-                .entity_id = 1,
-                .resseq = am.resseq,
-            };
-        }
+        sf2_atoms = try pfToAtomRecords(gpa, &pf);
         sf2_chains = try gpa.alloc(zfold.boltz2.ChainInput, pf.chains.len);
         for (pf.chains, sf2_chains) |ch, *dst| {
             dst.* = .{ .protein = ch.sequence };
@@ -811,8 +836,8 @@ pub fn main(init: std.process.Init) !void {
             for (order, 0..) |si, rank| {
                 const m = sc[si];
                 if (pf.chains.len > 1) {
-                    std.debug.print("        rank {d} (seed={d}): score={d:.4} pLDDT={d:.1} pTM={d:.4} ipTM={d:.4} gPDE={d:.2} clash={any}\n", .{
-                        rank + 1, cfg.seed +% si, m.ranking_score, m.mean_plddt, m.ptm, m.iptm, m.gpde, m.has_clash,
+                    std.debug.print("        rank {d} (seed={d}): score={d:.4} pLDDT={d:.1} pTM={d:.4} ipTM={d:.4} ipSAE={d:.4} pDockQ2={d:.4} LIS={d:.4} gPDE={d:.2} clash={any}\n", .{
+                        rank + 1, cfg.seed +% si, m.ranking_score, m.mean_plddt, m.ptm, m.iptm, m.ipsae, m.pdockq2, m.lis, m.gpde, m.has_clash,
                     });
                 } else {
                     std.debug.print("        rank {d} (seed={d}): score={d:.4} pLDDT={d:.1} pTM={d:.4} gPDE={d:.2}\n", .{
@@ -852,8 +877,8 @@ pub fn main(init: std.process.Init) !void {
             if (scores) |sc| {
                 const m = sc[si];
                 try jw.print(
-                    "    {{\"rank\": {d}, \"seed\": {d}, \"path\": \"{s}\", \"ranking_score\": {d:.5}, \"mean_plddt\": {d:.2}, \"ptm\": {d:.5}, \"iptm\": {d:.5}, \"gpde\": {d:.3}, \"has_clash\": {any}}}{s}\n",
-                    .{ rank + 1, cfg.seed +% si, spath, m.ranking_score, m.mean_plddt, m.ptm, m.iptm, m.gpde, m.has_clash, comma },
+                    "    {{\"rank\": {d}, \"seed\": {d}, \"path\": \"{s}\", \"ranking_score\": {d:.5}, \"mean_plddt\": {d:.2}, \"ptm\": {d:.5}, \"iptm\": {d:.5}, \"ipsae\": {d:.5}, \"pdockq\": {d:.5}, \"pdockq2\": {d:.5}, \"lis\": {d:.5}, \"gpde\": {d:.3}, \"has_clash\": {any}}}{s}\n",
+                    .{ rank + 1, cfg.seed +% si, spath, m.ranking_score, m.mean_plddt, m.ptm, m.iptm, m.ipsae, m.pdockq, m.pdockq2, m.lis, m.gpde, m.has_clash, comma },
                 );
             } else {
                 try jw.print(
@@ -2116,8 +2141,8 @@ fn runAf2(
     const t3 = std.Io.Clock.awake.now(io);
     if (!cfg.quiet) {
         if (res.has_tm and inp.n_chains > 1) {
-            std.debug.print("      Done in {d:.0} ms | pLDDT={d:.2}  pTM={d:.4}  ipTM={d:.4}  ranking={d:.4}\n", .{
-                elapsedMs(t2, t3), res.mean_plddt, res.ptm, res.iptm, res.ranking_score,
+            std.debug.print("      Done in {d:.0} ms | pLDDT={d:.2}  pTM={d:.4}  ipTM={d:.4}  ipSAE={d:.4}  pDockQ2={d:.4}  LIS={d:.4}  ranking={d:.4}\n", .{
+                elapsedMs(t2, t3), res.mean_plddt, res.ptm, res.iptm, res.ipsae, res.pdockq2, res.lis, res.ranking_score,
             });
         } else if (res.has_tm) {
             std.debug.print("      Done in {d:.0} ms | pLDDT={d:.2}  pTM={d:.4}\n", .{
@@ -2129,6 +2154,32 @@ fn runAf2(
             });
         }
         std.debug.print("Wrote {s} in {d:.2} s total.\n", .{ cfg.out_path, elapsedMs(t_start, t3) / 1000.0 });
+    }
+    if (cfg.json_summary) |jpath| {
+        const jfile = try std.Io.Dir.cwd().createFile(io, jpath, .{});
+        defer jfile.close(io);
+        var jbuf: [8 * 1024]u8 = undefined;
+        var jfw = jfile.writerStreaming(io, &jbuf);
+        const jw = &jfw.interface;
+        try jw.print(
+            "{{\n  \"version\": \"{s}\",\n  \"model\": \"{s}\",\n  \"L\": {d},\n  \"n_chains\": {d},\n  \"mean_plddt\": {d:.2},\n  \"ptm\": {d:.5},\n  \"iptm\": {d:.5},\n  \"ipsae\": {d:.5},\n  \"pdockq\": {d:.5},\n  \"pdockq2\": {d:.5},\n  \"lis\": {d:.5},\n  \"ranking_score\": {d:.5},\n  \"elapsed_s\": {d:.3}\n}}\n",
+            .{
+                build_options.version,
+                cfg.model,
+                inp.L,
+                inp.n_chains,
+                res.mean_plddt,
+                res.ptm,
+                res.iptm,
+                res.ipsae,
+                res.pdockq,
+                res.pdockq2,
+                res.lis,
+                res.ranking_score,
+                elapsedMs(t_start, t3) / 1000.0,
+            },
+        );
+        try jw.flush();
     }
 }
 
@@ -2970,7 +3021,7 @@ fn runShellFold(
         }
     }
 
-    const ModelKind = enum { boltz2, esmfold2, protenix2, chai1, bioemu2 };
+    const ModelKind = enum { boltz2, esmfold2, protenix2, chai1, bioemu2, sf2 };
     const mkind: ModelKind = if (std.mem.eql(u8, cfg.model, "boltz2"))
         .boltz2
     else if (std.mem.eql(u8, cfg.model, "esmfold2") or std.mem.eql(u8, cfg.model, "ef2"))
@@ -2981,8 +3032,10 @@ fn runShellFold(
         .chai1
     else if (std.mem.eql(u8, cfg.model, "bioemu2"))
         .bioemu2
+    else if (isSf2ModelName(cfg.model))
+        .sf2
     else
-        fail("--symmetry supports --model boltz2, esmfold2, protenix2, chai1, or bioemu2 (got '{s}')", .{cfg.model});
+        fail("--symmetry supports --model 155m/410m/850m/3b, boltz2, esmfold2, protenix2, chai1, or bioemu2 (got '{s}')", .{cfg.model});
 
     if (!cfg.quiet) {
         if (is_auto) {
@@ -3035,6 +3088,14 @@ fn runShellFold(
             inp: zfold.boltz2.Boltz2Input,
             ctx: zfold.bioemu2.BioEmu2.StaticContext,
         },
+        sf2: struct {
+            allocator: std.mem.Allocator,
+            pf: zfold.featurize.ProteinFeatures,
+            atoms: []zfold.boltz2.AtomRecord,
+            e1_raw: []f32,
+            esmc_raw: []f32,
+            model: zfold.sf2.Model,
+        },
 
         fn atomRecords(self: *const @This()) []const zfold.boltz2.AtomRecord {
             return switch (self.*) {
@@ -3043,6 +3104,7 @@ fn runShellFold(
                 .protenix2 => |*s| s.inp.atom_records,
                 .chai1 => |*s| s.inp.atom_records,
                 .bioemu2 => |*s| s.inp.atoms,
+                .sf2 => |*s| s.atoms,
             };
         }
 
@@ -3053,6 +3115,7 @@ fn runShellFold(
                 .protenix2 => |*s| s.inp.n_atoms_real,
                 .chai1 => |*s| s.inp.n_atoms_real,
                 .bioemu2 => |*s| s.inp.n_atoms_real,
+                .sf2 => |*s| s.pf.n_atoms,
             };
         }
 
@@ -3111,6 +3174,12 @@ fn runShellFold(
                     c.step_scale orelse c.bioemu2_mode.defaultStepScale(),
                     guidance,
                 ),
+                .sf2 => |*s| s.model.sample(s.allocator, e, &s.pf, s.e1_raw, s.esmc_raw, .{
+                    .num_steps = c.steps,
+                    .seed = seed,
+                    .guidance = guidance,
+                    .quiet = true,
+                }),
             };
         }
 
@@ -3143,7 +3212,7 @@ fn runShellFold(
                     defer r.deinit();
                     return .{ .plddt_atom = try alloc.dupe(f32, r.plddt_atom), .mean_plddt = r.mean_plddt, .ptm = r.ptm, .iptm = r.iptm };
                 },
-                .bioemu2 => return .{ .plddt_atom = null, .mean_plddt = 0.0, .ptm = 0.0, .iptm = 0.0 },
+                .bioemu2, .sf2 => return .{ .plddt_atom = null, .mean_plddt = 0.0, .ptm = 0.0, .iptm = 0.0 },
             }
         }
 
@@ -3179,6 +3248,13 @@ fn runShellFold(
                     s.inp.deinit();
                     s.model.deinit();
                     s.store.deinit();
+                },
+                .sf2 => |*s| {
+                    s.model.deinit();
+                    s.allocator.free(s.esmc_raw);
+                    s.allocator.free(s.e1_raw);
+                    s.allocator.free(s.atoms);
+                    s.pf.deinit();
                 },
             }
         }
@@ -3272,6 +3348,38 @@ fn runShellFold(
             defer trunk.deinit();
             const ctx = try model.buildStaticContext(eng, &inp, &trunk);
             break :blk .{ .bioemu2 = .{ .store = store, .model = model, .inp = inp, .ctx = ctx } };
+        },
+        .sf2 => blk: {
+            const oligo_seq = joinProteinChains(gpa, oligo_chains.items) catch
+                fail("SimpleFold2 --symmetry supports protein chains only", .{});
+            defer gpa.free(oligo_seq);
+            var pf = try zfold.featurize.buildProtein(gpa, oligo_seq);
+            errdefer pf.deinit();
+            const atoms = try pfToAtomRecords(gpa, &pf);
+            errdefer gpa.free(atoms);
+
+            const cache_root = cfg.cache_dir orelse try std.fs.path.join(arena, &.{ home, ".cache", "simplefold2" });
+            const e1_dir = cfg.e1_dir orelse try std.fs.path.join(arena, &.{ cache_root, "e1-600m" });
+            const esmc_dir = cfg.esmc_dir orelse try std.fs.path.join(arena, &.{ cache_root, "esmc-6b" });
+            const sf2_subdir = try std.fmt.allocPrint(arena, "simplefold2_{s}", .{cfg.model});
+            const sf2_dir = cfg.sf2_dir orelse try std.fs.path.join(arena, &.{ cache_root, sf2_subdir });
+
+            const e1_raw = e1_b: {
+                var m_e1 = try zfold.e1.Model.load(gpa, eng, e1_dir);
+                defer m_e1.deinit();
+                break :e1_b try m_e1.embedProtein(gpa, eng, &pf, null);
+            };
+            errdefer gpa.free(e1_raw);
+
+            const esmc_raw = esmc_b: {
+                var m_esmc = try zfold.esmc.Model.load(gpa, eng, esmc_dir, cfg.bf16);
+                defer m_esmc.deinit();
+                break :esmc_b try m_esmc.embedProtein(gpa, eng, &pf);
+            };
+            errdefer gpa.free(esmc_raw);
+
+            const model = try zfold.sf2.Model.load(gpa, eng, sf2_dir, cfg.bf16);
+            break :blk .{ .sf2 = .{ .allocator = gpa, .pf = pf, .atoms = atoms, .e1_raw = e1_raw, .esmc_raw = esmc_raw, .model = model } };
         },
     };
     defer sess.deinit();
@@ -3805,7 +3913,7 @@ fn runScreen(
         // ====================================================================
         // Path B: Full-structure screening (Ligands, PPI/Peptides, DNA/RNA, Mixed)
         // ====================================================================
-        const ScreenModel = enum { boltz2, esmfold2, protenix2, chai1, bioemu2 };
+        const ScreenModel = enum { boltz2, esmfold2, protenix2, chai1, bioemu2, sf2 };
         const mkind: ScreenModel = if (std.mem.eql(u8, eff_model_name, "boltz2"))
             .boltz2
         else if (std.mem.eql(u8, eff_model_name, "esmfold2") or std.mem.eql(u8, eff_model_name, "ef2"))
@@ -3816,8 +3924,10 @@ fn runScreen(
             .chai1
         else if (std.mem.eql(u8, eff_model_name, "bioemu2"))
             .bioemu2
+        else if (isSf2ModelName(eff_model_name))
+            .sf2
         else
-            fail("--screen supports --model boltz2, esmfold2, protenix2, chai1, or bioemu2 (got '{s}')", .{eff_model_name});
+            fail("--screen supports --model 155m/410m/850m/3b, boltz2, esmfold2, protenix2, chai1, or bioemu2 (got '{s}')", .{eff_model_name});
 
         if (!cfg.quiet) {
             std.debug.print("[screen/fold] model={s} | target={d} chain(s) | library={d} candidate(s) | affinity={any} | save_cif={any}\n", .{
@@ -3832,6 +3942,13 @@ fn runScreen(
             protenix2: struct { model: zfold.protenix2.Model },
             chai1: struct { esm: zfold.esm2.Esm2Model, model: zfold.chai1.Model },
             bioemu2: struct { store: zfold.safetensors.Store, model: zfold.bioemu2.BioEmu2 },
+            sf2: struct {
+                e1: zfold.e1.Model,
+                esmc: zfold.esmc.Model,
+                model: zfold.sf2.Model,
+                conf_trunk: ?zfold.sf2.Model,
+                conf_head: ?zfold.confidence.ConfidenceHead,
+            },
 
             fn deinit(self: *@This()) void {
                 switch (self.*) {
@@ -3851,6 +3968,13 @@ fn runScreen(
                     .bioemu2 => |*s| {
                         s.model.deinit();
                         s.store.deinit();
+                    },
+                    .sf2 => |*s| {
+                        if (s.conf_head) |*ch| ch.deinit();
+                        if (s.conf_trunk) |*ct| ct.deinit();
+                        s.model.deinit();
+                        s.esmc.deinit();
+                        s.e1.deinit();
                     },
                 }
             }
@@ -3897,6 +4021,31 @@ fn runScreen(
                 errdefer store.deinit();
                 const model = try zfold.bioemu2.BioEmu2.load(gpa, eng, &store, cfg.bf16);
                 break :blk .{ .bioemu2 = .{ .store = store, .model = model } };
+            },
+            .sf2 => blk: {
+                const cache_root = cfg.cache_dir orelse try std.fs.path.join(arena, &.{ home, ".cache", "simplefold2" });
+                const e1_dir = cfg.e1_dir orelse try std.fs.path.join(arena, &.{ cache_root, "e1-600m" });
+                const esmc_dir = cfg.esmc_dir orelse try std.fs.path.join(arena, &.{ cache_root, "esmc-6b" });
+                const sf2_subdir = try std.fmt.allocPrint(arena, "simplefold2_{s}", .{eff_model_name});
+                const sf2_dir = cfg.sf2_dir orelse try std.fs.path.join(arena, &.{ cache_root, sf2_subdir });
+                const conf_dir = cfg.confidence_dir orelse try std.fs.path.join(arena, &.{ cache_root, "simplefold2_confidence" });
+
+                var m_e1 = try zfold.e1.Model.load(gpa, eng, e1_dir);
+                errdefer m_e1.deinit();
+                var m_esmc = try zfold.esmc.Model.load(gpa, eng, esmc_dir, cfg.bf16);
+                errdefer m_esmc.deinit();
+                var m_sf2 = try zfold.sf2.Model.load(gpa, eng, sf2_dir, cfg.bf16);
+                errdefer m_sf2.deinit();
+
+                var c_trunk: ?zfold.sf2.Model = null;
+                errdefer if (c_trunk) |*ct| ct.deinit();
+                var c_head: ?zfold.confidence.ConfidenceHead = null;
+                if (cfg.confidence) {
+                    c_trunk = try zfold.sf2.Model.load(gpa, eng, conf_dir, cfg.bf16);
+                    const head_path = try std.fs.path.join(arena, &.{ conf_dir, "confidence.safetensors" });
+                    c_head = try zfold.confidence.ConfidenceHead.load(gpa, eng, head_path);
+                }
+                break :blk .{ .sf2 = .{ .e1 = m_e1, .esmc = m_esmc, .model = m_sf2, .conf_trunk = c_trunk, .conf_head = c_head } };
             },
         };
         defer loaded.deinit();
@@ -4124,6 +4273,48 @@ fn runScreen(
                     defer ctx.deinit();
                     out_coords = try s.model.sample(eng, &inp, &ctx, cfg.steps, cand_seed, zfold.bioemu2.default_noise_scale, cfg.step_scale orelse cfg.bioemu2_mode.defaultStepScale());
                     out_atoms = try gpa.dupe(zfold.boltz2.AtomRecord, inp.atoms);
+                },
+                .sf2 => |*s| {
+                    const seq_joined = joinProteinChains(gpa, cur_chains.items) catch {
+                        row.ok = false;
+                        row.err_msg = try gpa.dupe(u8, "sf2_protein_only");
+                        row.elapsed_ms = elapsedMs(t_c0, std.Io.Clock.awake.now(io));
+                        rows[ci] = row;
+                        n_rows_init = ci + 1;
+                        if (!cfg.quiet) std.debug.print("  [{d}/{d}] {s}: SKIP (SimpleFold2 supports protein/peptide PPI only)\n", .{ ci + 1, lib.items.len, cand.id });
+                        continue;
+                    };
+                    defer gpa.free(seq_joined);
+                    var pf = try zfold.featurize.buildProtein(gpa, seq_joined);
+                    defer pf.deinit();
+                    const e1_raw = try s.e1.embedProtein(gpa, eng, &pf, null);
+                    defer gpa.free(e1_raw);
+                    const esmc_raw = try s.esmc.embedProtein(gpa, eng, &pf);
+                    defer gpa.free(esmc_raw);
+                    out_coords = try s.model.sample(gpa, eng, &pf, e1_raw, esmc_raw, .{
+                        .num_steps = cfg.steps,
+                        .seed = cand_seed,
+                        .quiet = true,
+                    });
+                    out_atoms = try pfToAtomRecords(gpa, &pf);
+
+                    if (s.conf_trunk) |*ct| {
+                        if (s.conf_head) |*ch| {
+                            const coords_arr = [_][]const f32{out_coords};
+                            var lat = try ct.forwardConfidenceLatents(gpa, eng, &pf, e1_raw, esmc_raw, &coords_arr);
+                            defer lat.deinit();
+                            var cm = try ch.score(gpa, eng, &pf, lat.s_trunk, lat.flow_latents[0], out_coords);
+                            defer cm.deinit();
+                            row.ranking_score = cm.ranking_score;
+                            row.mean_plddt = cm.mean_plddt;
+                            row.ptm = cm.ptm;
+                            row.iptm = cm.iptm;
+                            row.ipsae = cm.ipsae;
+                            row.pdockq2 = cm.pdockq2;
+                            row.lis = cm.lis;
+                            out_plddt = try gpa.dupe(f32, cm.plddt_atom);
+                        }
+                    }
                 },
             }
 
