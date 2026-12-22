@@ -1,0 +1,482 @@
+//! Reusable AlphaFold3 / Boltz-2 Pairformer building blocks on Apple Metal GPU.
+//!
+//! Shared across AF3-lineage structure prediction models (Boltz-2, Protenix-2,
+//! Chai-1, OpenFold3):
+//! - `LayerNorm` (optional weight & bias)
+//! - `Transition` (LayerNorm -> SwiGLU `silu(fc1) * fc2` -> `fc3`)
+//! - `TriMul` (Triangle Multiplication Outgoing / Incoming)
+//! - `TriAttn` (Triangle Attention Starting / Ending Node with fused gating)
+//! - `AttentionPairBias` (Pair-biased gated self-attention, v2)
+//! - `PairformerNoSeqLayer` & `PairformerLayer` with reusable `Scratch` buffers.
+
+const std = @import("std");
+const gpu = @import("gpu.zig");
+const metal = gpu.metal;
+const st = @import("safetensors.zig");
+
+pub const ln_eps: f32 = 1e-5;
+
+pub const LayerNorm = struct {
+    w: ?metal.Buffer = null,
+    b: ?metal.Buffer = null,
+
+    pub fn load(eng: *gpu.Engine, store: *const st.Store, prefix: []const u8, has_weight: bool, has_bias: bool) !LayerNorm {
+        var buf: [256]u8 = undefined;
+        var w: ?metal.Buffer = null;
+        if (has_weight) {
+            const k = try std.fmt.bufPrint(&buf, "{s}.weight", .{prefix});
+            w = try eng.loadF32(store, k);
+        }
+        errdefer if (w) |wb| wb.deinit();
+        var b: ?metal.Buffer = null;
+        if (has_bias) {
+            const k = try std.fmt.bufPrint(&buf, "{s}.bias", .{prefix});
+            b = try eng.loadF32(store, k);
+        }
+        return .{ .w = w, .b = b };
+    }
+
+    pub fn deinit(self: LayerNorm) void {
+        if (self.w) |wb| wb.deinit();
+        if (self.b) |bb| bb.deinit();
+    }
+
+    pub fn forward(self: LayerNorm, eng: *const gpu.Engine, enc: *const metal.Encoder, x: metal.Buffer, y: metal.Buffer, rows: u32, dim: u32) void {
+        eng.layerNorm(enc, x, self.w, self.b, y, rows, dim, ln_eps);
+    }
+};
+
+pub const Transition = struct {
+    norm: LayerNorm,
+    fc1: gpu.Linear,
+    fc2: gpu.Linear,
+    fc3: gpu.Linear,
+
+    pub fn load(eng: *gpu.Engine, store: *const st.Store, prefix: []const u8, prefer_bf16: bool) !Transition {
+        var b: [256]u8 = undefined;
+        const norm = try LayerNorm.load(eng, store, try std.fmt.bufPrint(&b, "{s}.norm", .{prefix}), true, true);
+        errdefer norm.deinit();
+        const fc1 = try eng.loadLinear(store, try std.fmt.bufPrint(&b, "{s}.fc1", .{prefix}), false, prefer_bf16);
+        errdefer fc1.deinit();
+        const fc2 = try eng.loadLinear(store, try std.fmt.bufPrint(&b, "{s}.fc2", .{prefix}), false, prefer_bf16);
+        errdefer fc2.deinit();
+        const fc3 = try eng.loadLinear(store, try std.fmt.bufPrint(&b, "{s}.fc3", .{prefix}), false, prefer_bf16);
+        return .{ .norm = norm, .fc1 = fc1, .fc2 = fc2, .fc3 = fc3 };
+    }
+
+    pub fn deinit(self: Transition) void {
+        self.norm.deinit();
+        self.fc1.deinit();
+        self.fc2.deinit();
+        self.fc3.deinit();
+    }
+
+    /// Residual update: `x += fc3(silu(fc1(LN(x))) * fc2(LN(x)))`
+    /// Scratch requirements: `x_norm [rows, dim]`, `h1 [rows, hidden]`, `h2 [rows, hidden]`.
+    pub fn forwardAdd(
+        self: Transition,
+        eng: *const gpu.Engine,
+        enc: *const metal.Encoder,
+        x: metal.Buffer,
+        rows: u32,
+        x_norm: metal.Buffer,
+        h1: metal.Buffer,
+        h2: metal.Buffer,
+    ) void {
+        const dim = self.fc1.in_dim;
+        const hidden = self.fc1.out_dim;
+        self.norm.forward(eng, enc, x, x_norm, rows, dim);
+        eng.linear(enc, x_norm, self.fc1, h1, rows);
+        eng.linear(enc, x_norm, self.fc2, h2, rows);
+        eng.siluMul(enc, h1, h2, h1, rows * hidden);
+        eng.gemmNT(enc, h1, self.fc3.w, null, x, rows, self.fc3.out_dim, hidden, true);
+    }
+};
+
+pub const TriMul = struct {
+    norm_in: LayerNorm,
+    p_in: gpu.Linear,
+    g_in: gpu.Linear,
+    norm_out: LayerNorm,
+    p_out: gpu.Linear,
+    g_out: gpu.Linear,
+    outgoing: bool,
+
+    pub fn load(eng: *gpu.Engine, store: *const st.Store, prefix: []const u8, outgoing: bool, prefer_bf16: bool) !TriMul {
+        var b: [256]u8 = undefined;
+        const norm_in = try LayerNorm.load(eng, store, try std.fmt.bufPrint(&b, "{s}.norm_in", .{prefix}), true, true);
+        errdefer norm_in.deinit();
+        const p_in = try eng.loadLinear(store, try std.fmt.bufPrint(&b, "{s}.p_in", .{prefix}), false, prefer_bf16);
+        errdefer p_in.deinit();
+        const g_in = try eng.loadLinear(store, try std.fmt.bufPrint(&b, "{s}.g_in", .{prefix}), false, prefer_bf16);
+        errdefer g_in.deinit();
+        const norm_out = try LayerNorm.load(eng, store, try std.fmt.bufPrint(&b, "{s}.norm_out", .{prefix}), true, true);
+        errdefer norm_out.deinit();
+        const p_out = try eng.loadLinear(store, try std.fmt.bufPrint(&b, "{s}.p_out", .{prefix}), false, prefer_bf16);
+        errdefer p_out.deinit();
+        const g_out = try eng.loadLinear(store, try std.fmt.bufPrint(&b, "{s}.g_out", .{prefix}), false, prefer_bf16);
+        return .{
+            .norm_in = norm_in,
+            .p_in = p_in,
+            .g_in = g_in,
+            .norm_out = norm_out,
+            .p_out = p_out,
+            .g_out = g_out,
+            .outgoing = outgoing,
+        };
+    }
+
+    pub fn deinit(self: TriMul) void {
+        self.norm_in.deinit();
+        self.p_in.deinit();
+        self.g_in.deinit();
+        self.norm_out.deinit();
+        self.p_out.deinit();
+        self.g_out.deinit();
+    }
+
+    /// Residual update: `z += p_out(norm_out(contract(p_in(x) * sigmoid(g_in(x))))) * sigmoid(g_out(x))`
+    pub fn forwardAdd(
+        self: TriMul,
+        eng: *const gpu.Engine,
+        enc: *const metal.Encoder,
+        z: metal.Buffer,
+        T: u32,
+        sc: *const Scratch,
+    ) void {
+        const C = self.p_in.in_dim;
+        const TT = T * T;
+        self.norm_in.forward(eng, enc, z, sc.z_norm, TT, C);
+        eng.linear(enc, sc.z_norm, self.p_in, sc.z_2c_a, TT);
+        eng.linear(enc, sc.z_norm, self.g_in, sc.z_2c_b, TT);
+        eng.sigmoidMul(enc, sc.z_2c_b, sc.z_2c_a, sc.z_2c_a, TT * 2 * C);
+        eng.triMulPacked(enc, sc.z_2c_a, sc.z_tmp1, T, C, self.outgoing);
+        self.norm_out.forward(eng, enc, sc.z_tmp1, sc.z_tmp2, TT, C);
+        eng.linear(enc, sc.z_tmp2, self.p_out, sc.z_tmp1, TT);
+        eng.linear(enc, sc.z_norm, self.g_out, sc.z_tmp2, TT);
+        eng.sigmoidMulAdd(enc, z, sc.z_tmp2, sc.z_tmp1, TT * C);
+    }
+};
+
+pub const TriAttn = struct {
+    norm: LayerNorm,
+    linear_b: gpu.Linear, // [H, C]
+    q: gpu.Linear,
+    k: gpu.Linear,
+    v: gpu.Linear,
+    g: gpu.Linear,
+    o: gpu.Linear,
+    num_heads: u32,
+    head_dim: u32,
+    starting: bool,
+
+    pub fn load(eng: *gpu.Engine, store: *const st.Store, prefix: []const u8, starting: bool, prefer_bf16: bool) !TriAttn {
+        var b: [256]u8 = undefined;
+        const norm = try LayerNorm.load(eng, store, try std.fmt.bufPrint(&b, "{s}.layer_norm", .{prefix}), true, true);
+        errdefer norm.deinit();
+        const linear_b = try eng.loadLinear(store, try std.fmt.bufPrint(&b, "{s}.linear", .{prefix}), false, prefer_bf16);
+        errdefer linear_b.deinit();
+        const q = try eng.loadLinear(store, try std.fmt.bufPrint(&b, "{s}.mha.linear_q", .{prefix}), false, prefer_bf16);
+        errdefer q.deinit();
+        const k = try eng.loadLinear(store, try std.fmt.bufPrint(&b, "{s}.mha.linear_k", .{prefix}), false, prefer_bf16);
+        errdefer k.deinit();
+        const v = try eng.loadLinear(store, try std.fmt.bufPrint(&b, "{s}.mha.linear_v", .{prefix}), false, prefer_bf16);
+        errdefer v.deinit();
+        const g = try eng.loadLinear(store, try std.fmt.bufPrint(&b, "{s}.mha.linear_g", .{prefix}), false, prefer_bf16);
+        errdefer g.deinit();
+        const o = try eng.loadLinear(store, try std.fmt.bufPrint(&b, "{s}.mha.linear_o", .{prefix}), false, prefer_bf16);
+        const num_heads = linear_b.out_dim;
+        return .{
+            .norm = norm,
+            .linear_b = linear_b,
+            .q = q,
+            .k = k,
+            .v = v,
+            .g = g,
+            .o = o,
+            .num_heads = num_heads,
+            .head_dim = q.out_dim / num_heads,
+            .starting = starting,
+        };
+    }
+
+    pub fn deinit(self: TriAttn) void {
+        self.norm.deinit();
+        self.linear_b.deinit();
+        self.q.deinit();
+        self.k.deinit();
+        self.v.deinit();
+        self.g.deinit();
+        self.o.deinit();
+    }
+
+    pub fn forwardAdd(
+        self: TriAttn,
+        eng: *const gpu.Engine,
+        enc: *const metal.Encoder,
+        z: metal.Buffer,
+        T: u32,
+        sc: *const Scratch,
+    ) void {
+        const C = self.q.in_dim;
+        const TT = T * T;
+        self.norm.forward(eng, enc, z, sc.z_norm, TT, C);
+        eng.linear(enc, sc.z_norm, self.linear_b, sc.tri_bias, TT);
+        eng.linear(enc, sc.z_norm, self.q, sc.tri_q, TT);
+        eng.linear(enc, sc.z_norm, self.k, sc.tri_k, TT);
+        eng.linear(enc, sc.z_norm, self.v, sc.tri_v, TT);
+        eng.linear(enc, sc.z_norm, self.g, sc.tri_g, TT);
+        eng.triAttn(enc, sc.tri_q, sc.tri_k, sc.tri_v, sc.tri_g, sc.tri_bias, sc.tri_o, T, self.num_heads, self.head_dim, self.starting);
+        eng.gemmNT(enc, sc.tri_o, self.o.w, null, z, TT, self.o.out_dim, self.o.in_dim, true);
+    }
+};
+
+pub const AttentionPairBias = struct {
+    proj_q: gpu.Linear, // with bias
+    proj_k: gpu.Linear,
+    proj_v: gpu.Linear,
+    proj_g: gpu.Linear,
+    proj_o: gpu.Linear,
+    proj_z_norm: ?LayerNorm = null,
+    proj_z_lin: ?gpu.Linear = null,
+    num_heads: u32,
+    head_dim: u32,
+
+    pub fn load(eng: *gpu.Engine, store: *const st.Store, prefix: []const u8, num_heads: u32, compute_pair_bias: bool, prefer_bf16: bool) !AttentionPairBias {
+        var b: [256]u8 = undefined;
+        const proj_q = try eng.loadLinear(store, try std.fmt.bufPrint(&b, "{s}.proj_q", .{prefix}), true, prefer_bf16);
+        errdefer proj_q.deinit();
+        const proj_k = try eng.loadLinear(store, try std.fmt.bufPrint(&b, "{s}.proj_k", .{prefix}), false, prefer_bf16);
+        errdefer proj_k.deinit();
+        const proj_v = try eng.loadLinear(store, try std.fmt.bufPrint(&b, "{s}.proj_v", .{prefix}), false, prefer_bf16);
+        errdefer proj_v.deinit();
+        const proj_g = try eng.loadLinear(store, try std.fmt.bufPrint(&b, "{s}.proj_g", .{prefix}), false, prefer_bf16);
+        errdefer proj_g.deinit();
+        const proj_o = try eng.loadLinear(store, try std.fmt.bufPrint(&b, "{s}.proj_o", .{prefix}), false, prefer_bf16);
+        errdefer proj_o.deinit();
+        var pz_n: ?LayerNorm = null;
+        var pz_l: ?gpu.Linear = null;
+        if (compute_pair_bias) {
+            pz_n = try LayerNorm.load(eng, store, try std.fmt.bufPrint(&b, "{s}.proj_z.0", .{prefix}), true, true);
+            errdefer if (pz_n) |n| n.deinit();
+            pz_l = try eng.loadLinear(store, try std.fmt.bufPrint(&b, "{s}.proj_z.1", .{prefix}), false, prefer_bf16);
+        }
+        return .{
+            .proj_q = proj_q,
+            .proj_k = proj_k,
+            .proj_v = proj_v,
+            .proj_g = proj_g,
+            .proj_o = proj_o,
+            .proj_z_norm = pz_n,
+            .proj_z_lin = pz_l,
+            .num_heads = num_heads,
+            .head_dim = proj_q.out_dim / num_heads,
+        };
+    }
+
+    pub fn deinit(self: AttentionPairBias) void {
+        self.proj_q.deinit();
+        self.proj_k.deinit();
+        self.proj_v.deinit();
+        self.proj_g.deinit();
+        self.proj_o.deinit();
+        if (self.proj_z_norm) |n| n.deinit();
+        if (self.proj_z_lin) |l| l.deinit();
+    }
+
+    /// Pairformer single-track self-attention with pair bias computed from `z`:
+    /// Adds result directly into `s_dst`.
+    pub fn forwardFromZAdd(
+        self: AttentionPairBias,
+        eng: *const gpu.Engine,
+        enc: *const metal.Encoder,
+        s_normed: metal.Buffer,
+        z: metal.Buffer,
+        s_dst: metal.Buffer,
+        T: u32,
+        sc: *const Scratch,
+    ) void {
+        const TT = T * T;
+        const pzl = self.proj_z_lin.?;
+        self.proj_z_norm.?.forward(eng, enc, z, sc.z_norm, TT, pzl.in_dim);
+        eng.linear(enc, sc.z_norm, pzl, sc.s_bias, TT);
+
+        eng.linear(enc, s_normed, self.proj_q, sc.s_q, T);
+        eng.linear(enc, s_normed, self.proj_k, sc.s_k, T);
+        eng.linear(enc, s_normed, self.proj_v, sc.s_v, T);
+        eng.linear(enc, s_normed, self.proj_g, sc.s_g, T);
+        eng.sdpaPairBiasGated(enc, sc.s_q, sc.s_k, sc.s_v, sc.s_g, sc.s_bias, sc.s_o, T, self.num_heads, self.head_dim, self.num_heads, 0);
+        eng.gemmNT(enc, sc.s_o, self.proj_o.w, null, s_dst, T, self.proj_o.out_dim, self.proj_o.in_dim, true);
+    }
+};
+
+pub const PairformerNoSeqLayer = struct {
+    tri_mul_out: TriMul,
+    tri_mul_in: TriMul,
+    tri_att_start: TriAttn,
+    tri_att_end: TriAttn,
+    transition_z: Transition,
+
+    pub fn load(eng: *gpu.Engine, store: *const st.Store, prefix: []const u8, prefer_bf16: bool) !PairformerNoSeqLayer {
+        var b: [256]u8 = undefined;
+        const tmo = try TriMul.load(eng, store, try std.fmt.bufPrint(&b, "{s}.tri_mul_out", .{prefix}), true, prefer_bf16);
+        errdefer tmo.deinit();
+        const tmi = try TriMul.load(eng, store, try std.fmt.bufPrint(&b, "{s}.tri_mul_in", .{prefix}), false, prefer_bf16);
+        errdefer tmi.deinit();
+        const tas = try TriAttn.load(eng, store, try std.fmt.bufPrint(&b, "{s}.tri_att_start", .{prefix}), true, prefer_bf16);
+        errdefer tas.deinit();
+        const tae = try TriAttn.load(eng, store, try std.fmt.bufPrint(&b, "{s}.tri_att_end", .{prefix}), false, prefer_bf16);
+        errdefer tae.deinit();
+        const tz = try Transition.load(eng, store, try std.fmt.bufPrint(&b, "{s}.transition_z", .{prefix}), prefer_bf16);
+        return .{
+            .tri_mul_out = tmo,
+            .tri_mul_in = tmi,
+            .tri_att_start = tas,
+            .tri_att_end = tae,
+            .transition_z = tz,
+        };
+    }
+
+    pub fn deinit(self: PairformerNoSeqLayer) void {
+        self.tri_mul_out.deinit();
+        self.tri_mul_in.deinit();
+        self.tri_att_start.deinit();
+        self.tri_att_end.deinit();
+        self.transition_z.deinit();
+    }
+
+    pub fn forward(self: PairformerNoSeqLayer, eng: *const gpu.Engine, enc: *const metal.Encoder, z: metal.Buffer, T: u32, sc: *const Scratch) void {
+        self.tri_mul_out.forwardAdd(eng, enc, z, T, sc);
+        self.tri_mul_in.forwardAdd(eng, enc, z, T, sc);
+        self.tri_att_start.forwardAdd(eng, enc, z, T, sc);
+        self.tri_att_end.forwardAdd(eng, enc, z, T, sc);
+        self.transition_z.forwardAdd(eng, enc, z, T * T, sc.z_norm, sc.z_trans_h1, sc.z_trans_h2);
+    }
+};
+
+pub const PairformerLayer = struct {
+    pair: PairformerNoSeqLayer,
+    pre_norm_s: LayerNorm,
+    attention: AttentionPairBias,
+    transition_s: Transition,
+
+    pub fn load(eng: *gpu.Engine, store: *const st.Store, prefix: []const u8, num_heads: u32, prefer_bf16: bool) !PairformerLayer {
+        var b: [256]u8 = undefined;
+        const pair = try PairformerNoSeqLayer.load(eng, store, prefix, prefer_bf16);
+        errdefer pair.deinit();
+        const pns = try LayerNorm.load(eng, store, try std.fmt.bufPrint(&b, "{s}.pre_norm_s", .{prefix}), true, true);
+        errdefer pns.deinit();
+        const attn = try AttentionPairBias.load(eng, store, try std.fmt.bufPrint(&b, "{s}.attention", .{prefix}), num_heads, true, prefer_bf16);
+        errdefer attn.deinit();
+        const ts = try Transition.load(eng, store, try std.fmt.bufPrint(&b, "{s}.transition_s", .{prefix}), prefer_bf16);
+        return .{
+            .pair = pair,
+            .pre_norm_s = pns,
+            .attention = attn,
+            .transition_s = ts,
+        };
+    }
+
+    pub fn deinit(self: PairformerLayer) void {
+        self.pair.deinit();
+        self.pre_norm_s.deinit();
+        self.attention.deinit();
+        self.transition_s.deinit();
+    }
+
+    pub fn forward(
+        self: PairformerLayer,
+        eng: *const gpu.Engine,
+        enc: *const metal.Encoder,
+        s: metal.Buffer,
+        z: metal.Buffer,
+        T: u32,
+        sc: *const Scratch,
+    ) void {
+        self.pair.forward(eng, enc, z, T, sc);
+        const token_s = self.attention.proj_q.in_dim;
+        self.pre_norm_s.forward(eng, enc, s, sc.s_norm, T, token_s);
+        self.attention.forwardFromZAdd(eng, enc, sc.s_norm, z, s, T, sc);
+        self.transition_s.forwardAdd(eng, enc, s, T, sc.s_norm, sc.s_trans_h1, sc.s_trans_h2);
+    }
+};
+
+/// Reusable GPU workspace for Pairformer / MSA / Confidence pairformer passes.
+pub const Scratch = struct {
+    z_norm: metal.Buffer, // [T*T, token_z]
+    z_2c_a: metal.Buffer, // [T*T, 2*token_z]
+    z_2c_b: metal.Buffer, // [T*T, 2*token_z]
+    z_tmp1: metal.Buffer, // [T*T, token_z]
+    z_tmp2: metal.Buffer, // [T*T, token_z]
+    tri_bias: metal.Buffer, // [T*T, tri_heads]
+    tri_q: metal.Buffer, // [T*T, tri_hd]
+    tri_k: metal.Buffer, // [T*T, tri_hd]
+    tri_v: metal.Buffer, // [T*T, tri_hd]
+    tri_g: metal.Buffer, // [T*T, tri_hd]
+    tri_o: metal.Buffer, // [T*T, tri_hd]
+    z_trans_h1: metal.Buffer, // [T*T, 4*token_z]
+    z_trans_h2: metal.Buffer, // [T*T, 4*token_z]
+    s_norm: metal.Buffer, // [T, token_s]
+    s_bias: metal.Buffer, // [T*T, s_heads]
+    s_q: metal.Buffer, // [T, token_s]
+    s_k: metal.Buffer, // [T, token_s]
+    s_v: metal.Buffer, // [T, token_s]
+    s_g: metal.Buffer, // [T, token_s]
+    s_o: metal.Buffer, // [T, token_s]
+    s_trans_h1: metal.Buffer, // [T, 4*token_s]
+    s_trans_h2: metal.Buffer, // [T, 4*token_s]
+
+    pub fn init(eng: *gpu.Engine, T: u32, token_s: u32, token_z: u32, s_heads: u32, tri_heads: u32, tri_head_dim: u32) !Scratch {
+        const TT: usize = @as(usize, T) * T;
+        const tri_hd: usize = @as(usize, tri_heads) * tri_head_dim;
+        return .{
+            .z_norm = try eng.allocF32(TT * token_z),
+            .z_2c_a = try eng.allocF32(TT * 2 * token_z),
+            .z_2c_b = try eng.allocF32(TT * 2 * token_z),
+            .z_tmp1 = try eng.allocF32(TT * token_z),
+            .z_tmp2 = try eng.allocF32(TT * token_z),
+            .tri_bias = try eng.allocF32(TT * tri_heads),
+            .tri_q = try eng.allocF32(TT * tri_hd),
+            .tri_k = try eng.allocF32(TT * tri_hd),
+            .tri_v = try eng.allocF32(TT * tri_hd),
+            .tri_g = try eng.allocF32(TT * tri_hd),
+            .tri_o = try eng.allocF32(TT * tri_hd),
+            .z_trans_h1 = try eng.allocF32(TT * 4 * token_z),
+            .z_trans_h2 = try eng.allocF32(TT * 4 * token_z),
+            .s_norm = try eng.allocF32(@as(usize, T) * token_s),
+            .s_bias = try eng.allocF32(TT * s_heads),
+            .s_q = try eng.allocF32(@as(usize, T) * token_s),
+            .s_k = try eng.allocF32(@as(usize, T) * token_s),
+            .s_v = try eng.allocF32(@as(usize, T) * token_s),
+            .s_g = try eng.allocF32(@as(usize, T) * token_s),
+            .s_o = try eng.allocF32(@as(usize, T) * token_s),
+            .s_trans_h1 = try eng.allocF32(@as(usize, T) * 4 * token_s),
+            .s_trans_h2 = try eng.allocF32(@as(usize, T) * 4 * token_s),
+        };
+    }
+
+    pub fn deinit(self: *Scratch) void {
+        self.z_norm.deinit();
+        self.z_2c_a.deinit();
+        self.z_2c_b.deinit();
+        self.z_tmp1.deinit();
+        self.z_tmp2.deinit();
+        self.tri_bias.deinit();
+        self.tri_q.deinit();
+        self.tri_k.deinit();
+        self.tri_v.deinit();
+        self.tri_g.deinit();
+        self.tri_o.deinit();
+        self.z_trans_h1.deinit();
+        self.z_trans_h2.deinit();
+        self.s_norm.deinit();
+        self.s_bias.deinit();
+        self.s_q.deinit();
+        self.s_k.deinit();
+        self.s_v.deinit();
+        self.s_g.deinit();
+        self.s_o.deinit();
+        self.s_trans_h1.deinit();
+        self.s_trans_h2.deinit();
+    }
+};

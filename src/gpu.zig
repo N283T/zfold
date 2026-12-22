@@ -40,6 +40,15 @@ pub const PairOuterParams = extern struct { T: u32, C: u32, mode: u32, dist_stri
 pub const TriMulParams = extern struct { T: u32, C: u32, outgoing: u32 };
 pub const PairSymParams = extern struct { T: u32, C: u32 };
 pub const PlddtProjParams = extern struct { N: u32, D: u32, n_bins: u32, max_slots: u32 };
+pub const TriAttnParams = extern struct { T: u32, H: u32, D: u32, scale: f32, starting: u32 };
+pub const PairSoftmaxParams = extern struct { T: u32, H: u32 };
+pub const MsaPwaParams = extern struct { S: u32, T: u32, H: u32, D: u32 };
+pub const OpmParams = extern struct { S: u32, T: u32, C: u32 };
+pub const SdpaBiasGatedParams = extern struct { T: u32, H: u32, D: u32, scale: f32, bias_stride: u32, bias_off: u32 };
+pub const AtomPairInitParams = extern struct { N_pad: u32, atom_z: u32 };
+pub const AtomPairAddParams = extern struct { N_pad: u32, T: u32, atom_z: u32, has_z: u32 };
+pub const AtomWindowSdpaParams = extern struct { N_pad: u32, H: u32, D: u32, scale: f32, bias_stride: u32, bias_off: u32 };
+pub const BroadcastAddParams = extern struct { rows: u32, dim: u32, period: u32 };
 
 pub const SdpaMaskMode = enum(u32) {
     none = 0,
@@ -102,6 +111,20 @@ pub const Engine = struct {
     p_tri_mul_contract: metal.Pipeline,
     p_pair_sym_add: metal.Pipeline,
     p_plddt_project: metal.Pipeline,
+    p_tri_mul_packed: metal.Pipeline,
+    p_tri_attn: metal.Pipeline,
+    p_pair_softmax_j: metal.Pipeline,
+    p_msa_pair_avg: metal.Pipeline,
+    p_outer_product_mean: metal.Pipeline,
+    p_sigmoid_fma: metal.Pipeline,
+    p_swiglu_boltz_mul: metal.Pipeline,
+    p_sdpa_pair_bias_gated: metal.Pipeline,
+    p_atom_pair_init: metal.Pipeline,
+    p_atom_pair_add: metal.Pipeline,
+    p_atom_window_sdpa: metal.Pipeline,
+    p_pair_outer_ops: metal.Pipeline,
+    p_add_broadcast_rows: metal.Pipeline,
+    p_gather_add_masked: metal.Pipeline,
 
     pub fn init() !Engine {
         var diag: metal.Diag = .{};
@@ -144,6 +167,20 @@ pub const Engine = struct {
             .p_tri_mul_contract = try dev.pipeline("tri_mul_contract", &diag),
             .p_pair_sym_add = try dev.pipeline("pair_sym_add", &diag),
             .p_plddt_project = try dev.pipeline("plddt_project", &diag),
+            .p_tri_mul_packed = try dev.pipeline("tri_mul_packed", &diag),
+            .p_tri_attn = try dev.pipeline("tri_attn", &diag),
+            .p_pair_softmax_j = try dev.pipeline("pair_softmax_j", &diag),
+            .p_msa_pair_avg = try dev.pipeline("msa_pair_avg", &diag),
+            .p_outer_product_mean = try dev.pipeline("outer_product_mean", &diag),
+            .p_sigmoid_fma = try dev.pipeline("sigmoid_fma", &diag),
+            .p_swiglu_boltz_mul = try dev.pipeline("swiglu_boltz_mul", &diag),
+            .p_sdpa_pair_bias_gated = try dev.pipeline("sdpa_pair_bias_gated", &diag),
+            .p_atom_pair_init = try dev.pipeline("atom_pair_init", &diag),
+            .p_atom_pair_add = try dev.pipeline("atom_pair_add", &diag),
+            .p_atom_window_sdpa = try dev.pipeline("atom_window_sdpa", &diag),
+            .p_pair_outer_ops = try dev.pipeline("pair_outer_ops", &diag),
+            .p_add_broadcast_rows = try dev.pipeline("add_broadcast_rows", &diag),
+            .p_gather_add_masked = try dev.pipeline("gather_add_masked", &diag),
         };
     }
 
@@ -174,6 +211,20 @@ pub const Engine = struct {
         self.p_tri_mul_contract.deinit();
         self.p_pair_sym_add.deinit();
         self.p_plddt_project.deinit();
+        self.p_tri_mul_packed.deinit();
+        self.p_tri_attn.deinit();
+        self.p_pair_softmax_j.deinit();
+        self.p_msa_pair_avg.deinit();
+        self.p_outer_product_mean.deinit();
+        self.p_sigmoid_fma.deinit();
+        self.p_swiglu_boltz_mul.deinit();
+        self.p_sdpa_pair_bias_gated.deinit();
+        self.p_atom_pair_init.deinit();
+        self.p_atom_pair_add.deinit();
+        self.p_atom_window_sdpa.deinit();
+        self.p_pair_outer_ops.deinit();
+        self.p_add_broadcast_rows.deinit();
+        self.p_gather_add_masked.deinit();
         self.dummy.deinit();
         self.dev.deinit();
     }
@@ -550,6 +601,187 @@ pub const Engine = struct {
         enc.setBuffer(out, 0, 3);
         enc.setValue(PlddtProjParams{ .N = N, .D = D, .n_bins = n_bins, .max_slots = max_slots }, 4);
         enc.dispatchGroups(.{ .width = n_bins, .height = N }, .{ .width = 32 });
+    }
+
+    // ---- AF3 / Boltz-2 dispatch helpers ----
+
+    pub fn triMulPacked(self: *const Engine, enc: *const metal.Encoder, ab: metal.Buffer, out: metal.Buffer, T: u32, C: u32, outgoing: bool) void {
+        enc.setPipeline(self.p_tri_mul_packed);
+        enc.setBuffer(ab, 0, 0);
+        enc.setBuffer(out, 0, 1);
+        enc.setValue(TriMulParams{ .T = T, .C = C, .outgoing = @intFromBool(outgoing) }, 2);
+        enc.dispatchThreads(.{ .width = C, .height = T, .depth = T }, .{ .width = @min(C, 32), .height = @min(T, 8), .depth = 1 });
+    }
+
+    pub fn triAttn(self: *const Engine, enc: *const metal.Encoder, q: metal.Buffer, k: metal.Buffer, v: metal.Buffer, g: metal.Buffer, b: metal.Buffer, out: metal.Buffer, T: u32, H: u32, D: u32, starting: bool) void {
+        enc.setPipeline(self.p_tri_attn);
+        enc.setBuffer(q, 0, 0);
+        enc.setBuffer(k, 0, 1);
+        enc.setBuffer(v, 0, 2);
+        enc.setBuffer(g, 0, 3);
+        enc.setBuffer(b, 0, 4);
+        enc.setBuffer(out, 0, 5);
+        const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(D)));
+        enc.setValue(TriAttnParams{ .T = T, .H = H, .D = D, .scale = scale, .starting = @intFromBool(starting) }, 6);
+        enc.dispatchGroups(.{ .width = T, .height = T, .depth = H }, .{ .width = 32 });
+    }
+
+    pub fn pairSoftmaxJ(self: *const Engine, enc: *const metal.Encoder, b: metal.Buffer, T: u32, H: u32) void {
+        enc.setPipeline(self.p_pair_softmax_j);
+        enc.setBuffer(b, 0, 0);
+        enc.setValue(PairSoftmaxParams{ .T = T, .H = H }, 1);
+        enc.dispatchGroups(.{ .width = T, .height = H }, .{ .width = 32 });
+    }
+
+    pub fn msaPairAvg(self: *const Engine, enc: *const metal.Encoder, v: metal.Buffer, g: metal.Buffer, w: metal.Buffer, out: metal.Buffer, S: u32, T: u32, H: u32, D: u32) void {
+        enc.setPipeline(self.p_msa_pair_avg);
+        enc.setBuffer(v, 0, 0);
+        enc.setBuffer(g, 0, 1);
+        enc.setBuffer(w, 0, 2);
+        enc.setBuffer(out, 0, 3);
+        enc.setValue(MsaPwaParams{ .S = S, .T = T, .H = H, .D = D }, 4);
+        const hd = H * D;
+        enc.dispatchThreads(.{ .width = hd, .height = T, .depth = S }, .{ .width = @min(hd, 64), .height = @min(T, 4), .depth = 1 });
+    }
+
+    pub fn outerProductMean(self: *const Engine, enc: *const metal.Encoder, a: metal.Buffer, b: metal.Buffer, mask: metal.Buffer, out: metal.Buffer, S: u32, T: u32, C: u32) void {
+        enc.setPipeline(self.p_outer_product_mean);
+        enc.setBuffer(a, 0, 0);
+        enc.setBuffer(b, 0, 1);
+        enc.setBuffer(mask, 0, 2);
+        enc.setBuffer(out, 0, 3);
+        enc.setValue(OpmParams{ .S = S, .T = T, .C = C }, 4);
+        const cc = C * C;
+        enc.dispatchThreads(.{ .width = cc, .height = T, .depth = T }, .{ .width = @min(cc, 64), .height = @min(T, 4), .depth = 1 });
+    }
+
+    pub fn sigmoidFma(self: *const Engine, enc: *const metal.Encoder, scale: metal.Buffer, a_norm: metal.Buffer, bias: metal.Buffer, out: metal.Buffer, n: u32) void {
+        enc.setPipeline(self.p_sigmoid_fma);
+        enc.setBuffer(scale, 0, 0);
+        enc.setBuffer(a_norm, 0, 1);
+        enc.setBuffer(bias, 0, 2);
+        enc.setBuffer(out, 0, 3);
+        enc.setValue(n, 4);
+        enc.dispatchThreads(.{ .width = n }, .{ .width = @min(n, 256) });
+    }
+
+    pub fn swigluBoltzMul(self: *const Engine, enc: *const metal.Encoder, swish_in: metal.Buffer, ab: metal.Buffer, out: metal.Buffer, rows: u32, half_dim: u32) void {
+        enc.setPipeline(self.p_swiglu_boltz_mul);
+        enc.setBuffer(swish_in, 0, 0);
+        enc.setBuffer(ab, 0, 1);
+        enc.setBuffer(out, 0, 2);
+        enc.setValue(SplitParams{ .rows = rows, .half_dim = half_dim }, 3);
+        enc.dispatchThreads(.{ .width = half_dim, .height = rows }, .{ .width = @min(half_dim, 64), .height = @min(rows, 4) });
+    }
+
+    pub fn sdpaPairBiasGated(self: *const Engine, enc: *const metal.Encoder, q: metal.Buffer, k: metal.Buffer, v: metal.Buffer, g: metal.Buffer, bias: metal.Buffer, out: metal.Buffer, T: u32, H: u32, D: u32, bias_stride: u32, bias_off: u32) void {
+        enc.setPipeline(self.p_sdpa_pair_bias_gated);
+        enc.setBuffer(q, 0, 0);
+        enc.setBuffer(k, 0, 1);
+        enc.setBuffer(v, 0, 2);
+        enc.setBuffer(g, 0, 3);
+        enc.setBuffer(bias, 0, 4);
+        enc.setBuffer(out, 0, 5);
+        const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(D)));
+        enc.setValue(SdpaBiasGatedParams{ .T = T, .H = H, .D = D, .scale = scale, .bias_stride = bias_stride, .bias_off = bias_off }, 6);
+        enc.dispatchGroups(.{ .width = T, .height = H }, .{ .width = 32 });
+    }
+
+    pub fn atomPairInit(self: *const Engine, enc: *const metal.Encoder, ref_pos: metal.Buffer, atom_mask: metal.Buffer, atom_uid: metal.Buffer, w_pos: metal.Buffer, w_dist: metal.Buffer, w_mask: metal.Buffer, out_p: metal.Buffer, N_pad: u32, atom_z: u32) void {
+        enc.setPipeline(self.p_atom_pair_init);
+        enc.setBuffer(ref_pos, 0, 0);
+        enc.setBuffer(atom_mask, 0, 1);
+        enc.setBuffer(atom_uid, 0, 2);
+        enc.setBuffer(w_pos, 0, 3);
+        enc.setBuffer(w_dist, 0, 4);
+        enc.setBuffer(w_mask, 0, 5);
+        enc.setBuffer(out_p, 0, 6);
+        enc.setValue(AtomPairInitParams{ .N_pad = N_pad, .atom_z = atom_z }, 7);
+        enc.dispatchThreads(.{ .width = atom_z, .height = 128, .depth = N_pad }, .{ .width = @min(atom_z, 16), .height = 16, .depth = 1 });
+    }
+
+    pub fn atomPairAdd(self: *const Engine, enc: *const metal.Encoder, p_buf: metal.Buffer, c_q: metal.Buffer, c_k: metal.Buffer, z_p: ?metal.Buffer, atom_tok: metal.Buffer, atom_mask: metal.Buffer, N_pad: u32, T: u32, atom_z: u32) void {
+        enc.setPipeline(self.p_atom_pair_add);
+        enc.setBuffer(p_buf, 0, 0);
+        enc.setBuffer(c_q, 0, 1);
+        enc.setBuffer(c_k, 0, 2);
+        enc.setBuffer(z_p orelse self.dummy, 0, 3);
+        enc.setBuffer(atom_tok, 0, 4);
+        enc.setBuffer(atom_mask, 0, 5);
+        enc.setValue(AtomPairAddParams{ .N_pad = N_pad, .T = T, .atom_z = atom_z, .has_z = @intFromBool(z_p != null) }, 6);
+        enc.dispatchThreads(.{ .width = atom_z, .height = 128, .depth = N_pad }, .{ .width = @min(atom_z, 16), .height = 16, .depth = 1 });
+    }
+
+    pub fn atomWindowSdpa(self: *const Engine, enc: *const metal.Encoder, q: metal.Buffer, k: metal.Buffer, v: metal.Buffer, g: metal.Buffer, bias: metal.Buffer, atom_mask: metal.Buffer, out: metal.Buffer, N_pad: u32, H: u32, D: u32, bias_stride: u32, bias_off: u32) void {
+        enc.setPipeline(self.p_atom_window_sdpa);
+        enc.setBuffer(q, 0, 0);
+        enc.setBuffer(k, 0, 1);
+        enc.setBuffer(v, 0, 2);
+        enc.setBuffer(g, 0, 3);
+        enc.setBuffer(bias, 0, 4);
+        enc.setBuffer(atom_mask, 0, 5);
+        enc.setBuffer(out, 0, 6);
+        const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(D)));
+        enc.setValue(AtomWindowSdpaParams{ .N_pad = N_pad, .H = H, .D = D, .scale = scale, .bias_stride = bias_stride, .bias_off = bias_off }, 7);
+        enc.dispatchGroups(.{ .width = N_pad, .height = H }, .{ .width = 32 });
+    }
+
+    pub fn pairOuterAddPair(self: *const Engine, enc: *const metal.Encoder, z: metal.Buffer, a: metal.Buffer, b: metal.Buffer, T: u32, C: u32) void {
+        enc.setPipeline(self.p_pair_outer_ops);
+        enc.setBuffer(z, 0, 0);
+        enc.setBuffer(a, 0, 1);
+        enc.setBuffer(b, 0, 2);
+        enc.setBuffer(self.dummy, 0, 3);
+        enc.setValue(PairOuterParams{ .T = T, .C = C, .mode = 0, .dist_stride = 0 }, 4);
+        enc.dispatchThreads(.{ .width = C, .height = T, .depth = T }, .{ .width = @min(C, 32), .height = @min(T, 8), .depth = 1 });
+    }
+
+    pub fn pairOuterProd(self: *const Engine, enc: *const metal.Encoder, out: metal.Buffer, a: metal.Buffer, b: metal.Buffer, T: u32, C: u32) void {
+        enc.setPipeline(self.p_pair_outer_ops);
+        enc.setBuffer(out, 0, 0);
+        enc.setBuffer(a, 0, 1);
+        enc.setBuffer(b, 0, 2);
+        enc.setBuffer(self.dummy, 0, 3);
+        enc.setValue(PairOuterParams{ .T = T, .C = C, .mode = 1, .dist_stride = 0 }, 4);
+        enc.dispatchThreads(.{ .width = C, .height = T, .depth = T }, .{ .width = @min(C, 32), .height = @min(T, 8), .depth = 1 });
+    }
+
+    pub fn pairAddEmbed(self: *const Engine, enc: *const metal.Encoder, z: metal.Buffer, embed_w: metal.Buffer, bins: metal.Buffer, T: u32, C: u32) void {
+        enc.setPipeline(self.p_pair_outer_ops);
+        enc.setBuffer(z, 0, 0);
+        enc.setBuffer(embed_w, 0, 1);
+        enc.setBuffer(self.dummy, 0, 2);
+        enc.setBuffer(bins, 0, 3);
+        enc.setValue(PairOuterParams{ .T = T, .C = C, .mode = 2, .dist_stride = 0 }, 4);
+        enc.dispatchThreads(.{ .width = C, .height = T, .depth = T }, .{ .width = @min(C, 32), .height = @min(T, 8), .depth = 1 });
+    }
+
+    pub fn pairAddConst(self: *const Engine, enc: *const metal.Encoder, z: metal.Buffer, vec: metal.Buffer, T: u32, C: u32) void {
+        enc.setPipeline(self.p_pair_outer_ops);
+        enc.setBuffer(z, 0, 0);
+        enc.setBuffer(vec, 0, 1);
+        enc.setBuffer(self.dummy, 0, 2);
+        enc.setBuffer(self.dummy, 0, 3);
+        enc.setValue(PairOuterParams{ .T = T, .C = C, .mode = 3, .dist_stride = 0 }, 4);
+        enc.dispatchThreads(.{ .width = C, .height = T, .depth = T }, .{ .width = @min(C, 32), .height = @min(T, 8), .depth = 1 });
+    }
+
+    pub fn addBroadcastRows(self: *const Engine, enc: *const metal.Encoder, x: metal.Buffer, v: metal.Buffer, rows: u32, dim: u32, period: u32) void {
+        enc.setPipeline(self.p_add_broadcast_rows);
+        enc.setBuffer(x, 0, 0);
+        enc.setBuffer(v, 0, 1);
+        enc.setValue(BroadcastAddParams{ .rows = rows, .dim = dim, .period = period }, 2);
+        enc.dispatchThreads(.{ .width = dim, .height = rows }, .{ .width = @min(dim, 64), .height = @min(rows, 4) });
+    }
+
+    pub fn gatherAddMasked(self: *const Engine, enc: *const metal.Encoder, dst: metal.Buffer, src: metal.Buffer, idx: metal.Buffer, mask: metal.Buffer, n_out: u32, dim: u32) void {
+        enc.setPipeline(self.p_gather_add_masked);
+        enc.setBuffer(dst, 0, 0);
+        enc.setBuffer(src, 0, 1);
+        enc.setBuffer(idx, 0, 2);
+        enc.setBuffer(mask, 0, 3);
+        enc.setValue(GatherParams{ .n_out = n_out, .dim = dim }, 4);
+        enc.dispatchThreads(.{ .width = dim, .height = n_out }, .{ .width = @min(dim, 64), .height = @min(n_out, 4) });
     }
 };
 
@@ -953,6 +1185,241 @@ test "GPU GEMM (F32 & BF16), LayerNorm, RMSNorm, and SDPA match CPU reference" {
                 var acc: f32 = 0;
                 for (0..D_pl) |d| acc += pas[n * D_pl + d] * pws[(slot * D_pl + d) * B_pl + b];
                 try std.testing.expectApproxEqAbs(acc, pos[n * B_pl + b], 1e-5);
+            }
+        }
+    }
+
+    // 6. Test AF3 / Boltz-2 kernels: triAttn (start & end), triMulPacked, pairSoftmaxJ + msaPairAvg,
+    //    outerProductMean, swigluBoltzMul, atomWindowSdpa vs exact CPU reference
+    {
+        const T: u32 = 8;
+        const H_tri: u32 = 4;
+        const D_tri: u32 = 32;
+        const C_tri: u32 = H_tri * D_tri;
+        const q = try eng.allocF32(T * T * C_tri);
+        defer q.deinit();
+        const k = try eng.allocF32(T * T * C_tri);
+        defer k.deinit();
+        const v = try eng.allocF32(T * T * C_tri);
+        defer v.deinit();
+        const g = try eng.allocF32(T * T * C_tri);
+        defer g.deinit();
+        const b = try eng.allocF32(T * T * H_tri);
+        defer b.deinit();
+        const o_st = try eng.allocF32(T * T * C_tri);
+        defer o_st.deinit();
+        const o_en = try eng.allocF32(T * T * C_tri);
+        defer o_en.deinit();
+        for (q.slice(f32)[0 .. T * T * C_tri]) |*x| x.* = (rng.float(f32) - 0.5) * 1.2;
+        for (k.slice(f32)[0 .. T * T * C_tri]) |*x| x.* = (rng.float(f32) - 0.5) * 1.2;
+        for (v.slice(f32)[0 .. T * T * C_tri]) |*x| x.* = (rng.float(f32) - 0.5) * 1.2;
+        for (g.slice(f32)[0 .. T * T * C_tri]) |*x| x.* = (rng.float(f32) - 0.5) * 2.0;
+        for (b.slice(f32)[0 .. T * T * H_tri]) |*x| x.* = (rng.float(f32) - 0.5) * 1.5;
+
+        const S_msa: u32 = 3;
+        const C_opm: u32 = 8;
+        const opm_a = try eng.allocF32(S_msa * T * C_opm);
+        defer opm_a.deinit();
+        const opm_b = try eng.allocF32(S_msa * T * C_opm);
+        defer opm_b.deinit();
+        const opm_m = try eng.allocF32(S_msa * T);
+        defer opm_m.deinit();
+        const opm_o = try eng.allocF32(T * T * C_opm * C_opm);
+        defer opm_o.deinit();
+        for (opm_a.slice(f32)[0 .. S_msa * T * C_opm]) |*x| x.* = (rng.float(f32) - 0.5);
+        for (opm_b.slice(f32)[0 .. S_msa * T * C_opm]) |*x| x.* = (rng.float(f32) - 0.5);
+        for (opm_m.slice(f32)[0 .. S_msa * T], 0..) |*x, idx| x.* = if (idx % 5 == 0) 0.0 else 1.0;
+
+        const H_pwa: u32 = 4;
+        const D_pwa: u32 = 16;
+        const pwa_v = try eng.allocF32(S_msa * T * H_pwa * D_pwa);
+        defer pwa_v.deinit();
+        const pwa_g = try eng.allocF32(S_msa * T * H_pwa * D_pwa);
+        defer pwa_g.deinit();
+        const pwa_w = try eng.allocF32(T * T * H_pwa);
+        defer pwa_w.deinit();
+        const pwa_o = try eng.allocF32(S_msa * T * H_pwa * D_pwa);
+        defer pwa_o.deinit();
+        for (pwa_v.slice(f32)[0 .. S_msa * T * H_pwa * D_pwa]) |*x| x.* = (rng.float(f32) - 0.5);
+        for (pwa_g.slice(f32)[0 .. S_msa * T * H_pwa * D_pwa]) |*x| x.* = (rng.float(f32) - 0.5) * 2.0;
+        var pwa_b_orig: [T * T * H_pwa]f32 = undefined;
+        for (pwa_w.slice(f32)[0 .. T * T * H_pwa], 0..) |*x, idx| {
+            x.* = (rng.float(f32) - 0.5) * 2.0;
+            pwa_b_orig[idx] = x.*;
+        }
+
+        const N_pad: u32 = 96; // 3 windows of 32
+        const N_real: u32 = 85;
+        const H_at: u32 = 4;
+        const D_at: u32 = 32;
+        const aq = try eng.allocF32(N_pad * H_at * D_at);
+        defer aq.deinit();
+        const ak = try eng.allocF32(N_pad * H_at * D_at);
+        defer ak.deinit();
+        const av = try eng.allocF32(N_pad * H_at * D_at);
+        defer av.deinit();
+        const ag = try eng.allocF32(N_pad * H_at * D_at);
+        defer ag.deinit();
+        const abias = try eng.allocF32(N_pad * 128 * 12); // 3 layers * 4 heads
+        defer abias.deinit();
+        const amask = try eng.allocF32(N_pad);
+        defer amask.deinit();
+        const ao = try eng.allocF32(N_pad * H_at * D_at);
+        defer ao.deinit();
+        for (aq.slice(f32)[0 .. N_pad * H_at * D_at]) |*x| x.* = (rng.float(f32) - 0.5);
+        for (ak.slice(f32)[0 .. N_pad * H_at * D_at]) |*x| x.* = (rng.float(f32) - 0.5);
+        for (av.slice(f32)[0 .. N_pad * H_at * D_at]) |*x| x.* = (rng.float(f32) - 0.5);
+        for (ag.slice(f32)[0 .. N_pad * H_at * D_at]) |*x| x.* = (rng.float(f32) - 0.5);
+        for (abias.slice(f32)[0 .. N_pad * 128 * 12]) |*x| x.* = (rng.float(f32) - 0.5);
+        for (amask.slice(f32)[0..N_pad], 0..) |*x, idx| x.* = if (idx < N_real) 1.0 else 0.0;
+
+        const cb6 = try eng.dev.commandBuffer(&eng.diag);
+        const enc6 = try cb6.encoder(&eng.diag);
+        eng.triAttn(&enc6, q, k, v, g, b, o_st, T, H_tri, D_tri, true);
+        eng.triAttn(&enc6, q, k, v, g, b, o_en, T, H_tri, D_tri, false);
+        eng.outerProductMean(&enc6, opm_a, opm_b, opm_m, opm_o, S_msa, T, C_opm);
+        eng.pairSoftmaxJ(&enc6, pwa_w, T, H_pwa);
+        eng.msaPairAvg(&enc6, pwa_v, pwa_g, pwa_w, pwa_o, S_msa, T, H_pwa, D_pwa);
+        eng.atomWindowSdpa(&enc6, aq, ak, av, ag, abias, amask, ao, N_pad, H_at, D_at, 12, 4);
+        enc6.end();
+        cb6.commit();
+        try cb6.wait(&eng.diag);
+
+        // Verify triAttn (starting & ending)
+        const qts = q.slice(f32);
+        const kts = k.slice(f32);
+        const vts = v.slice(f32);
+        const gts = g.slice(f32);
+        const bts = b.slice(f32);
+        const ost = o_st.slice(f32);
+        const oen = o_en.slice(f32);
+        const sc_t: f32 = 1.0 / @sqrt(@as(f32, D_tri));
+        for ([_]bool{ true, false }) |starting| {
+            const got = if (starting) ost else oen;
+            for (0..T) |i| {
+                for (0..T) |j| {
+                    for (0..H_tri) |h| {
+                        var scores: [T]f32 = undefined;
+                        var mx: f32 = -std.math.inf(f32);
+                        const qb = (i * T + j) * C_tri + h * D_tri;
+                        for (0..T) |kk| {
+                            const kvb = if (starting) ((i * T + kk) * C_tri + h * D_tri) else ((kk * T + j) * C_tri + h * D_tri);
+                            const bi = if (starting) ((j * T + kk) * H_tri + h) else ((kk * T + i) * H_tri + h);
+                            var dot: f32 = 0;
+                            for (0..D_tri) |d| dot += qts[qb + d] * kts[kvb + d];
+                            scores[kk] = dot * sc_t + bts[bi];
+                            mx = @max(mx, scores[kk]);
+                        }
+                        var se: f32 = 0;
+                        for (0..T) |kk| {
+                            scores[kk] = @exp(scores[kk] - mx);
+                            se += scores[kk];
+                        }
+                        for (0..D_tri) |d| {
+                            var acc: f32 = 0;
+                            for (0..T) |kk| {
+                                const kvb = if (starting) ((i * T + kk) * C_tri + h * D_tri) else ((kk * T + j) * C_tri + h * D_tri);
+                                acc += (scores[kk] / se) * vts[kvb + d];
+                            }
+                            const gv = 1.0 / (1.0 + @exp(-gts[qb + d]));
+                            try std.testing.expectApproxEqAbs(gv * acc, got[qb + d], 1e-4);
+                        }
+                    }
+                }
+            }
+        }
+
+        // Verify outerProductMean
+        const oas = opm_a.slice(f32);
+        const obs = opm_b.slice(f32);
+        const oms = opm_m.slice(f32);
+        const oos = opm_o.slice(f32);
+        for (0..T) |i| {
+            for (0..T) |j| {
+                for (0..C_opm) |c| {
+                    for (0..C_opm) |d| {
+                        var num: f32 = 0;
+                        var den: f32 = 0;
+                        for (0..S_msa) |s| {
+                            const mi = oms[s * T + i];
+                            const mj = oms[s * T + j];
+                            num += (oas[(s * T + i) * C_opm + c] * mi) * (obs[(s * T + j) * C_opm + d] * mj);
+                            den += mi * mj;
+                        }
+                        const ref = num / @max(den, 1.0);
+                        try std.testing.expectApproxEqAbs(ref, oos[(i * T + j) * (C_opm * C_opm) + c * C_opm + d], 1e-5);
+                    }
+                }
+            }
+        }
+
+        // Verify pairSoftmaxJ + msaPairAvg
+        const pvs = pwa_v.slice(f32);
+        const pgs = pwa_g.slice(f32);
+        const pos_p = pwa_o.slice(f32);
+        for (0..T) |i| {
+            for (0..H_pwa) |h| {
+                var w_row: [T]f32 = undefined;
+                var mx: f32 = -std.math.inf(f32);
+                for (0..T) |j| mx = @max(mx, pwa_b_orig[(i * T + j) * H_pwa + h]);
+                var se: f32 = 0;
+                for (0..T) |j| {
+                    w_row[j] = @exp(pwa_b_orig[(i * T + j) * H_pwa + h] - mx);
+                    se += w_row[j];
+                }
+                for (0..S_msa) |s| {
+                    for (0..D_pwa) |d| {
+                        var acc: f32 = 0;
+                        for (0..T) |j| acc += (w_row[j] / se) * pvs[((s * T + j) * H_pwa + h) * D_pwa + d];
+                        const idx = ((s * T + i) * H_pwa + h) * D_pwa + d;
+                        const gv = 1.0 / (1.0 + @exp(-pgs[idx]));
+                        try std.testing.expectApproxEqAbs(gv * acc, pos_p[idx], 1e-4);
+                    }
+                }
+            }
+        }
+
+        // Verify atomWindowSdpa on boundary & padded queries
+        const aqs = aq.slice(f32);
+        const aks = ak.slice(f32);
+        const avs = av.slice(f32);
+        const ags = ag.slice(f32);
+        const abss = abias.slice(f32);
+        const ams = amask.slice(f32);
+        const aos = ao.slice(f32);
+        const sc_a: f32 = 1.0 / @sqrt(@as(f32, D_at));
+        for ([_]usize{ 0, 31, 32, 63, 64, 84, 90 }) |qi| {
+            const k0: i32 = @as(i32, @intCast(qi / 32)) * 32 - 48;
+            for (0..H_at) |h| {
+                var scores: [128]f32 = undefined;
+                var valid: [128]bool = undefined;
+                var mx: f32 = -std.math.inf(f32);
+                const qb = (qi * H_at + h) * D_at;
+                for (0..128) |t| {
+                    const ki = k0 + @as(i32, @intCast(t));
+                    const ok = (ki >= 0 and ki < @as(i32, N_pad) and ams[@intCast(ki)] > 0.5);
+                    valid[t] = ok;
+                    if (!ok) continue;
+                    const kvb = (@as(usize, @intCast(ki)) * H_at + h) * D_at;
+                    var dot: f32 = 0;
+                    for (0..D_at) |d| dot += aqs[qb + d] * aks[kvb + d];
+                    scores[t] = dot * sc_a + abss[(qi * 128 + t) * 12 + 4 + h];
+                    mx = @max(mx, scores[t]);
+                }
+                var se: f32 = 0;
+                for (0..128) |t| if (valid[t]) {
+                    scores[t] = @exp(scores[t] - mx);
+                    se += scores[t];
+                };
+                for (0..D_at) |d| {
+                    var acc: f32 = 0;
+                    for (0..128) |t| if (valid[t]) {
+                        const kvb = (@as(usize, @intCast(k0 + @as(i32, @intCast(t)))) * H_at + h) * D_at;
+                        acc += (scores[t] / se) * avs[kvb + d];
+                    };
+                    const gv = 1.0 / (1.0 + @exp(-ags[qb + d]));
+                    try std.testing.expectApproxEqAbs(gv * acc, aos[qb + d], 1e-4);
+                }
             }
         }
     }

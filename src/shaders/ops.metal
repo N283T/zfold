@@ -168,18 +168,20 @@ kernel void layer_norm(
     device const float *xr = X + (ulong)row * p.dim;
     device float *yr = Y + (ulong)row * p.dim;
 
-    threadgroup float sbuf[32];
+    threadgroup float sbuf_m[32];
+    threadgroup float sbuf_v[32];
     float sum = 0.0f;
     for (uint i = tid; i < p.dim; i += tg_size) sum += xr[i];
     sum = simd_sum(sum);
-    if (tid % 32 == 0) sbuf[tid / 32] = sum;
+    if (tid % 32 == 0) sbuf_m[tid / 32] = sum;
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (tid < 32) {
-        float v = (tid < (tg_size + 31) / 32) ? sbuf[tid] : 0.0f;
-        sbuf[0] = simd_sum(v);
+        float v = (tid < (tg_size + 31) / 32) ? sbuf_m[tid] : 0.0f;
+        float tot = simd_sum(v);
+        if (tid == 0) sbuf_m[0] = tot;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    const float mean = sbuf[0] / float(p.dim);
+    const float mean = sbuf_m[0] / float(p.dim);
 
     float vsum = 0.0f;
     for (uint i = tid; i < p.dim; i += tg_size) {
@@ -187,14 +189,15 @@ kernel void layer_norm(
         vsum += d * d;
     }
     vsum = simd_sum(vsum);
-    if (tid % 32 == 0) sbuf[tid / 32] = vsum;
+    if (tid % 32 == 0) sbuf_v[tid / 32] = vsum;
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (tid < 32) {
-        float v = (tid < (tg_size + 31) / 32) ? sbuf[tid] : 0.0f;
-        sbuf[0] = simd_sum(v);
+        float v = (tid < (tg_size + 31) / 32) ? sbuf_v[tid] : 0.0f;
+        float tot = simd_sum(v);
+        if (tid == 0) sbuf_v[0] = tot;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    const float inv_std = rsqrt(sbuf[0] / float(p.dim) + p.eps);
+    const float inv_std = rsqrt(sbuf_v[0] / float(p.dim) + p.eps);
 
     const bool has_w = (p.flags & 1) != 0;
     const bool has_b = (p.flags & 2) != 0;
@@ -230,7 +233,8 @@ kernel void rms_norm(
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (tid < 32) {
         float v = (tid < (tg_size + 31) / 32) ? sbuf[tid] : 0.0f;
-        sbuf[0] = simd_sum(v);
+        float tot = simd_sum(v);
+        if (tid == 0) sbuf[0] = tot;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -269,18 +273,20 @@ kernel void modulate_ln(
     device const float *xr = X + (ulong)row * p.dim;
     device float *yr = Y + (ulong)row * p.dim;
 
-    threadgroup float sbuf[32];
+    threadgroup float sbuf_m[32];
+    threadgroup float sbuf_v[32];
     float sum = 0.0f;
     for (uint i = tid; i < p.dim; i += tg_size) sum += xr[i];
     sum = simd_sum(sum);
-    if (tid % 32 == 0) sbuf[tid / 32] = sum;
+    if (tid % 32 == 0) sbuf_m[tid / 32] = sum;
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (tid < 32) {
-        float v = (tid < (tg_size + 31) / 32) ? sbuf[tid] : 0.0f;
-        sbuf[0] = simd_sum(v);
+        float v = (tid < (tg_size + 31) / 32) ? sbuf_m[tid] : 0.0f;
+        float tot = simd_sum(v);
+        if (tid == 0) sbuf_m[0] = tot;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    const float mean = sbuf[0] / float(p.dim);
+    const float mean = sbuf_m[0] / float(p.dim);
 
     float vsum = 0.0f;
     for (uint i = tid; i < p.dim; i += tg_size) {
@@ -288,14 +294,15 @@ kernel void modulate_ln(
         vsum += d * d;
     }
     vsum = simd_sum(vsum);
-    if (tid % 32 == 0) sbuf[tid / 32] = vsum;
+    if (tid % 32 == 0) sbuf_v[tid / 32] = vsum;
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (tid < 32) {
-        float v = (tid < (tg_size + 31) / 32) ? sbuf[tid] : 0.0f;
-        sbuf[0] = simd_sum(v);
+        float v = (tid < (tg_size + 31) / 32) ? sbuf_v[tid] : 0.0f;
+        float tot = simd_sum(v);
+        if (tid == 0) sbuf_v[0] = tot;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    const float inv_std = rsqrt(sbuf[0] / float(p.dim) + p.eps);
+    const float inv_std = rsqrt(sbuf_v[0] / float(p.dim) + p.eps);
 
     device const float *shift = mod + p.shift_off;
     device const float *scale = mod + p.scale_off;
@@ -761,4 +768,500 @@ kernel void plddt_project(
     }
     sum = simd_sum(sum);
     if (lane == 0) out[(ulong)n * p.n_bins + b] = sum;
+}
+
+// ============================================================================
+// 8. AF3 / Boltz-2 kernels: Triangle Attention, Packed TriMul, MSA PairWeightedAvg,
+//    OuterProductMean, AdaLN FMA, Boltz SwiGLU, Windowed Atom Pair & SDPA
+// ============================================================================
+
+// Packed Triangle Multiplicative contraction: AB is [T, T, 2*C] where first C = a, second C = b.
+//   outgoing == 1: out[i, j, c] = sum_k a[i, k, c] * b[j, k, c]
+//   outgoing == 0: out[i, j, c] = sum_k a[k, i, c] * b[k, j, c]
+kernel void tri_mul_packed(
+    device const float *AB [[buffer(0)]],
+    device float *O [[buffer(1)]],
+    constant TriMulParams &p [[buffer(2)]],
+    uint3 gid [[thread_position_in_grid]]
+) {
+    const uint c = gid.x;
+    const uint j = gid.y;
+    const uint i = gid.z;
+    if (c >= p.C || j >= p.T || i >= p.T) return;
+    const ulong c2 = (ulong)p.C * 2;
+    float sum = 0.0f;
+    if (p.outgoing != 0) {
+        const ulong row_i = (ulong)i * p.T * c2 + c;
+        const ulong row_j = (ulong)j * p.T * c2 + p.C + c;
+        for (uint k = 0; k < p.T; k++) {
+            sum += AB[row_i + (ulong)k * c2] * AB[row_j + (ulong)k * c2];
+        }
+    } else {
+        const ulong col_i = (ulong)i * c2 + c;
+        const ulong col_j = (ulong)j * c2 + p.C + c;
+        const ulong stride = (ulong)p.T * c2;
+        for (uint k = 0; k < p.T; k++) {
+            sum += AB[(ulong)k * stride + col_i] * AB[(ulong)k * stride + col_j];
+        }
+    }
+    O[((ulong)i * p.T + j) * p.C + c] = sum;
+}
+
+// Triangle Attention (StartingNode / EndingNode) with fused sigmoid gate G.
+// Q, K, V, G, O: [T, T, H, D] (flattened [T*T, H*D]), B: [T, T, H].
+//   starting == 1: row i, query (i,j), key/val (i,k), bias B[j, k, h]
+//   starting == 0: col j, query (i,j), key/val (k,j), bias B[k, i, h]
+// 1 simdgroup (32 threads) per (j, i, h). Supports D <= 256.
+struct TriAttnParams { uint T; uint H; uint D; float scale; uint starting; };
+kernel void tri_attn(
+    device const float *Q [[buffer(0)]],
+    device const float *K [[buffer(1)]],
+    device const float *V [[buffer(2)]],
+    device const float *G [[buffer(3)]],
+    device const float *B [[buffer(4)]],
+    device float *O [[buffer(5)]],
+    constant TriAttnParams &p [[buffer(6)]],
+    uint3 tg [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_threadgroup]]
+) {
+    const uint j = tg.x;
+    const uint i = tg.y;
+    const uint h = tg.z;
+    if (i >= p.T || j >= p.T || h >= p.H) return;
+
+    const ulong hd = (ulong)p.H * p.D;
+    const ulong q_base = ((ulong)i * p.T + j) * hd + (ulong)h * p.D;
+
+    float q_reg[8];
+    float acc[8];
+    const uint chunks = (p.D + 31) / 32;
+    for (uint c = 0; c < chunks; c++) {
+        const uint d = lane + c * 32;
+        q_reg[c] = (d < p.D) ? Q[q_base + d] : 0.0f;
+        acc[c] = 0.0f;
+    }
+
+    float m_i = -INFINITY;
+    float l_i = 0.0f;
+
+    for (uint k = 0; k < p.T; k++) {
+        const ulong kv_base = (p.starting != 0)
+            ? (((ulong)i * p.T + k) * hd + (ulong)h * p.D)
+            : (((ulong)k * p.T + j) * hd + (ulong)h * p.D);
+        const ulong b_idx = (p.starting != 0)
+            ? (((ulong)j * p.T + k) * p.H + h)
+            : (((ulong)k * p.T + i) * p.H + h);
+
+        float partial = 0.0f;
+        for (uint c = 0; c < chunks; c++) {
+            const uint d = lane + c * 32;
+            if (d < p.D) partial += q_reg[c] * K[kv_base + d];
+        }
+        const float score = simd_sum(partial) * p.scale + B[b_idx];
+        const float m_new = max(m_i, score);
+        const float alpha = (m_i == -INFINITY) ? 0.0f : exp(m_i - m_new);
+        const float prob = exp(score - m_new);
+        l_i = l_i * alpha + prob;
+        for (uint c = 0; c < chunks; c++) {
+            const uint d = lane + c * 32;
+            if (d < p.D) acc[c] = acc[c] * alpha + prob * V[kv_base + d];
+        }
+        m_i = m_new;
+    }
+
+    const float inv_l = (l_i > 0.0f) ? (1.0f / l_i) : 0.0f;
+    for (uint c = 0; c < chunks; c++) {
+        const uint d = lane + c * 32;
+        if (d < p.D) {
+            O[q_base + d] = sigmoid_f(G[q_base + d]) * (acc[c] * inv_l);
+        }
+    }
+}
+
+// Softmax along j in B[T, T, H] in-place: W[i, j, h] = softmax_j(B[i, j, h]).
+// 1 simdgroup per (i, h).
+struct PairSoftmaxParams { uint T; uint H; };
+kernel void pair_softmax_j(
+    device float *B [[buffer(0)]],
+    constant PairSoftmaxParams &p [[buffer(1)]],
+    uint2 tg [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_threadgroup]]
+) {
+    const uint i = tg.x;
+    const uint h = tg.y;
+    if (i >= p.T || h >= p.H) return;
+    const ulong row = (ulong)i * p.T * p.H + h;
+    float mx = -INFINITY;
+    for (uint j = lane; j < p.T; j += 32) {
+        mx = max(mx, B[row + (ulong)j * p.H]);
+    }
+    mx = simd_max(mx);
+    float sum = 0.0f;
+    for (uint j = lane; j < p.T; j += 32) {
+        float e = exp(B[row + (ulong)j * p.H] - mx);
+        B[row + (ulong)j * p.H] = e;
+        sum += e;
+    }
+    sum = simd_sum(sum);
+    const float inv = (sum > 0.0f) ? (1.0f / sum) : 0.0f;
+    for (uint j = lane; j < p.T; j += 32) {
+        B[row + (ulong)j * p.H] *= inv;
+    }
+}
+
+// MSA PairWeightedAveraging contraction + fused sigmoid gate:
+// V, G, O: [S, T, H, D], W: [T, T, H] (softmaxed over j).
+// O[s, i, h, d] = sigmoid(G[s, i, h, d]) * sum_j W[i, j, h] * V[s, j, h, d].
+struct MsaPwaParams { uint S; uint T; uint H; uint D; };
+kernel void msa_pair_avg(
+    device const float *V [[buffer(0)]],
+    device const float *G [[buffer(1)]],
+    device const float *W [[buffer(2)]],
+    device float *O [[buffer(3)]],
+    constant MsaPwaParams &p [[buffer(4)]],
+    uint3 gid [[thread_position_in_grid]]
+) {
+    const uint hd_idx = gid.x; // h * D + d
+    const uint i = gid.y;
+    const uint s = gid.z;
+    const uint HD = p.H * p.D;
+    if (hd_idx >= HD || i >= p.T || s >= p.S) return;
+    const uint h = hd_idx / p.D;
+    const ulong w_row = (ulong)i * p.T * p.H + h;
+    const ulong v_base = (ulong)s * p.T * HD + hd_idx;
+    float sum = 0.0f;
+    for (uint j = 0; j < p.T; j++) {
+        sum += W[w_row + (ulong)j * p.H] * V[v_base + (ulong)j * HD];
+    }
+    const ulong out_idx = ((ulong)s * p.T + i) * HD + hd_idx;
+    O[out_idx] = sigmoid_f(G[out_idx]) * sum;
+}
+
+// OuterProductMean: A, B: [S, T, C], mask: [S, T].
+// O[i, j, c * C + d] = (sum_s (mask[s,i]*A[s,i,c]) * (mask[s,j]*B[s,j,d])) / max(sum_s mask[s,i]*mask[s,j], 1.0)
+struct OpmParams { uint S; uint T; uint C; };
+kernel void outer_product_mean(
+    device const float *A [[buffer(0)]],
+    device const float *B [[buffer(1)]],
+    device const float *mask [[buffer(2)]],
+    device float *O [[buffer(3)]],
+    constant OpmParams &p [[buffer(4)]],
+    uint3 gid [[thread_position_in_grid]]
+) {
+    const uint cd = gid.x;
+    const uint j = gid.y;
+    const uint i = gid.z;
+    const uint CC = p.C * p.C;
+    if (cd >= CC || j >= p.T || i >= p.T) return;
+    const uint c = cd / p.C;
+    const uint d = cd % p.C;
+    float num = 0.0f;
+    float den = 0.0f;
+    for (uint s = 0; s < p.S; s++) {
+        const float mi = mask[(ulong)s * p.T + i];
+        const float mj = mask[(ulong)s * p.T + j];
+        const float ai = A[((ulong)s * p.T + i) * p.C + c] * mi;
+        const float bj = B[((ulong)s * p.T + j) * p.C + d] * mj;
+        num += ai * bj;
+        den += mi * mj;
+    }
+    O[((ulong)i * p.T + j) * CC + cd] = num / max(den, 1.0f);
+}
+
+// Boltz-2 AdaLN combine: out[i] = sigmoid(scale[i]) * a_norm[i] + bias[i]
+kernel void sigmoid_fma(
+    device const float *scale [[buffer(0)]],
+    device const float *a_norm [[buffer(1)]],
+    device const float *bias [[buffer(2)]],
+    device float *out [[buffer(3)]],
+    constant uint &n [[buffer(4)]],
+    uint i [[thread_position_in_grid]]
+) {
+    if (i < n) out[i] = sigmoid_f(scale[i]) * a_norm[i] + bias[i];
+}
+
+// Boltz-2 ConditionedTransitionBlock SwiGLU * a_to_b:
+// swish_in is [rows, 2*H] -> SwiGLU(x) = silu(second_half) * first_half;
+// out[r, j] = silu(swish_in[r, H + j]) * swish_in[r, j] * ab[r, j].
+kernel void swiglu_boltz_mul(
+    device const float *swish_in [[buffer(0)]],
+    device const float *ab [[buffer(1)]],
+    device float *out [[buffer(2)]],
+    constant SplitParams &p [[buffer(3)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    const uint j = gid.x, r = gid.y;
+    if (r >= p.rows || j >= p.half_dim) return;
+    const ulong sbase = (ulong)r * (2 * p.half_dim);
+    const ulong obase = (ulong)r * p.half_dim + j;
+    out[obase] = silu_f(swish_in[sbase + p.half_dim + j]) * swish_in[sbase + j] * ab[obase];
+}
+
+// Pair-biased SDPA with strided bias slice & fused sigmoid gate G.
+// Q, K, V, G, O: [T, H, D]. Bias: [T, T, bias_stride], reads bias[(i*T + k)*bias_stride + bias_off + h].
+// 1 simdgroup (32 threads) per (i, h). Supports D <= 256.
+struct SdpaBiasGatedParams {
+    uint T;
+    uint H;
+    uint D;
+    float scale;
+    uint bias_stride;
+    uint bias_off;
+};
+kernel void sdpa_pair_bias_gated(
+    device const float *Q [[buffer(0)]],
+    device const float *K [[buffer(1)]],
+    device const float *V [[buffer(2)]],
+    device const float *G [[buffer(3)]],
+    device const float *bias [[buffer(4)]],
+    device float *O [[buffer(5)]],
+    constant SdpaBiasGatedParams &p [[buffer(6)]],
+    uint2 tg [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_threadgroup]]
+) {
+    const uint i = tg.x;
+    const uint h = tg.y;
+    if (i >= p.T || h >= p.H) return;
+    const ulong hd = (ulong)p.H * p.D;
+    const ulong q_base = (ulong)i * hd + (ulong)h * p.D;
+
+    float q_reg[8];
+    float acc[8];
+    const uint chunks = (p.D + 31) / 32;
+    for (uint c = 0; c < chunks; c++) {
+        const uint d = lane + c * 32;
+        q_reg[c] = (d < p.D) ? Q[q_base + d] : 0.0f;
+        acc[c] = 0.0f;
+    }
+
+    float m_i = -INFINITY;
+    float l_i = 0.0f;
+    for (uint k = 0; k < p.T; k++) {
+        const ulong kv_base = (ulong)k * hd + (ulong)h * p.D;
+        float partial = 0.0f;
+        for (uint c = 0; c < chunks; c++) {
+            const uint d = lane + c * 32;
+            if (d < p.D) partial += q_reg[c] * K[kv_base + d];
+        }
+        const float score = simd_sum(partial) * p.scale
+            + bias[((ulong)i * p.T + k) * p.bias_stride + p.bias_off + h];
+        const float m_new = max(m_i, score);
+        const float alpha = (m_i == -INFINITY) ? 0.0f : exp(m_i - m_new);
+        const float prob = exp(score - m_new);
+        l_i = l_i * alpha + prob;
+        for (uint c = 0; c < chunks; c++) {
+            const uint d = lane + c * 32;
+            if (d < p.D) acc[c] = acc[c] * alpha + prob * V[kv_base + d];
+        }
+        m_i = m_new;
+    }
+
+    const float inv_l = (l_i > 0.0f) ? (1.0f / l_i) : 0.0f;
+    for (uint c = 0; c < chunks; c++) {
+        const uint d = lane + c * 32;
+        if (d < p.D) {
+            O[q_base + d] = sigmoid_f(G[q_base + d]) * (acc[c] * inv_l);
+        }
+    }
+}
+
+// Boltz-2 / AF3 windowed atom-pair geometry + initial linear embedding:
+// For q in 0..N_pad-1 (window k_w = q / 32), key slot t in 0..127:
+//   k = int(k_w) * 32 - 48 + int(t)
+//   v = (0 <= k < N_pad && mask[q] > 0.5 && mask[k] > 0.5 && uid[q] == uid[k]) ? 1 : 0
+//   d = ref_pos[k] - ref_pos[q]
+//   d_norm = 1 / (1 + dot(d, d))
+//   P[q, t, c] = v * (w_pos[c,0..2]·d + w_dist[c]*d_norm + w_mask[c])
+struct AtomPairInitParams { uint N_pad; uint atom_z; };
+kernel void atom_pair_init(
+    device const float *ref_pos [[buffer(0)]],
+    device const float *atom_mask [[buffer(1)]],
+    device const uint *atom_uid [[buffer(2)]],
+    device const float *w_pos [[buffer(3)]],
+    device const float *w_dist [[buffer(4)]],
+    device const float *w_mask [[buffer(5)]],
+    device float *P [[buffer(6)]],
+    constant AtomPairInitParams &p [[buffer(7)]],
+    uint3 gid [[thread_position_in_grid]]
+) {
+    const uint c = gid.x;
+    const uint t = gid.y;
+    const uint q = gid.z;
+    if (c >= p.atom_z || t >= 128 || q >= p.N_pad) return;
+
+    const int k_w = int(q / 32);
+    const int k = k_w * 32 - 48 + int(t);
+    float val = 0.0f;
+    if (k >= 0 && k < int(p.N_pad) && atom_mask[q] > 0.5f && atom_mask[k] > 0.5f && atom_uid[q] == atom_uid[k]) {
+        const float dx = ref_pos[(ulong)k * 3 + 0] - ref_pos[(ulong)q * 3 + 0];
+        const float dy = ref_pos[(ulong)k * 3 + 1] - ref_pos[(ulong)q * 3 + 1];
+        const float dz = ref_pos[(ulong)k * 3 + 2] - ref_pos[(ulong)q * 3 + 2];
+        const float dn = 1.0f / (1.0f + dx * dx + dy * dy + dz * dz);
+        const ulong wp = (ulong)c * 3;
+        val = w_pos[wp + 0] * dx + w_pos[wp + 1] * dy + w_pos[wp + 2] * dz + w_dist[c] * dn + w_mask[c];
+    }
+    P[((ulong)q * 128 + t) * p.atom_z + c] = val;
+}
+
+// Add c_q[q, c] + c_k[k, c] (+ optional z_p[tok[q], tok[k], c]) into P[N_pad, 128, atom_z].
+struct AtomPairAddParams { uint N_pad; uint T; uint atom_z; uint has_z; };
+kernel void atom_pair_add(
+    device float *P [[buffer(0)]],
+    device const float *c_q [[buffer(1)]],
+    device const float *c_k [[buffer(2)]],
+    device const float *z_p [[buffer(3)]],
+    device const uint *atom_tok [[buffer(4)]],
+    device const float *atom_mask [[buffer(5)]],
+    constant AtomPairAddParams &p [[buffer(6)]],
+    uint3 gid [[thread_position_in_grid]]
+) {
+    const uint c = gid.x;
+    const uint t = gid.y;
+    const uint q = gid.z;
+    if (c >= p.atom_z || t >= 128 || q >= p.N_pad) return;
+
+    const int k_w = int(q / 32);
+    const int k = k_w * 32 - 48 + int(t);
+    float acc = c_q[(ulong)q * p.atom_z + c];
+    if (k >= 0 && k < int(p.N_pad)) {
+        acc += c_k[(ulong)k * p.atom_z + c];
+        if (p.has_z != 0 && atom_mask[q] > 0.5f && atom_mask[k] > 0.5f) {
+            const uint tq = atom_tok[q];
+            const uint tk = atom_tok[k];
+            acc += z_p[((ulong)tq * p.T + tk) * p.atom_z + c];
+        }
+    }
+    P[((ulong)q * 128 + t) * p.atom_z + c] += acc;
+}
+
+// Windowed Atom Pair-Biased SDPA (W=32 queries, H=128 centered keys) with fused sigmoid gate G.
+// Q, K, V, G, O: [N_pad, H, D]. bias: [N_pad * 128, bias_stride]. atom_mask: [N_pad].
+// 1 simdgroup (32 threads) per (q, h).
+struct AtomWindowSdpaParams {
+    uint N_pad;
+    uint H;
+    uint D;
+    float scale;
+    uint bias_stride;
+    uint bias_off;
+};
+kernel void atom_window_sdpa(
+    device const float *Q [[buffer(0)]],
+    device const float *K [[buffer(1)]],
+    device const float *V [[buffer(2)]],
+    device const float *G [[buffer(3)]],
+    device const float *bias [[buffer(4)]],
+    device const float *atom_mask [[buffer(5)]],
+    device float *O [[buffer(6)]],
+    constant AtomWindowSdpaParams &p [[buffer(7)]],
+    uint2 tg [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_threadgroup]]
+) {
+    const uint q = tg.x;
+    const uint h = tg.y;
+    if (q >= p.N_pad || h >= p.H) return;
+
+    const ulong hd = (ulong)p.H * p.D;
+    const ulong q_base = (ulong)q * hd + (ulong)h * p.D;
+    const int k_base_idx = int(q / 32) * 32 - 48;
+
+    float q_reg[8];
+    float acc[8];
+    const uint chunks = (p.D + 31) / 32;
+    for (uint c = 0; c < chunks; c++) {
+        const uint d = lane + c * 32;
+        q_reg[c] = (d < p.D) ? Q[q_base + d] : 0.0f;
+        acc[c] = 0.0f;
+    }
+
+    float m_i = -INFINITY;
+    float l_i = 0.0f;
+    for (uint t = 0; t < 128; t++) {
+        const int k = k_base_idx + int(t);
+        if (k < 0 || k >= int(p.N_pad) || atom_mask[k] <= 0.5f) continue;
+        const ulong kv_base = (ulong)k * hd + (ulong)h * p.D;
+        float partial = 0.0f;
+        for (uint c = 0; c < chunks; c++) {
+            const uint d = lane + c * 32;
+            if (d < p.D) partial += q_reg[c] * K[kv_base + d];
+        }
+        const float score = simd_sum(partial) * p.scale
+            + bias[((ulong)q * 128 + t) * p.bias_stride + p.bias_off + h];
+        const float m_new = max(m_i, score);
+        const float alpha = (m_i == -INFINITY) ? 0.0f : exp(m_i - m_new);
+        const float prob = exp(score - m_new);
+        l_i = l_i * alpha + prob;
+        for (uint c = 0; c < chunks; c++) {
+            const uint d = lane + c * 32;
+            if (d < p.D) acc[c] = acc[c] * alpha + prob * V[kv_base + d];
+        }
+        m_i = m_new;
+    }
+
+    const float inv_l = (l_i > 0.0f) ? (1.0f / l_i) : 0.0f;
+    for (uint c = 0; c < chunks; c++) {
+        const uint d = lane + c * 32;
+        if (d < p.D) {
+            O[q_base + d] = sigmoid_f(G[q_base + d]) * (acc[c] * inv_l);
+        }
+    }
+}
+
+// Generic pair outer ops for AF3 / Boltz-2:
+//   mode 0: Z[i, j, c] += A[i, c] + B[j, c]
+//   mode 1: Z[i, j, c]  = A[i, c] * B[j, c]
+//   mode 2: Z[i, j, c] += A[bin[i, j], c]     (Embedding layout [num_bins, C])
+//   mode 3: Z[i, j, c] += A[c]                (broadcast constant vector [C])
+kernel void pair_outer_ops(
+    device float *Z [[buffer(0)]],
+    device const float *A [[buffer(1)]],
+    device const float *B [[buffer(2)]],
+    device const uint *bins [[buffer(3)]],
+    constant PairOuterParams &p [[buffer(4)]],
+    uint3 gid [[thread_position_in_grid]]
+) {
+    const uint c = gid.x;
+    const uint j = gid.y;
+    const uint i = gid.z;
+    if (c >= p.C || j >= p.T || i >= p.T) return;
+    const ulong z_idx = ((ulong)i * p.T + j) * p.C + c;
+    if (p.mode == 0) {
+        Z[z_idx] += A[(ulong)i * p.C + c] + B[(ulong)j * p.C + c];
+    } else if (p.mode == 1) {
+        Z[z_idx] = A[(ulong)i * p.C + c] * B[(ulong)j * p.C + c];
+    } else if (p.mode == 2) {
+        const uint bin = bins[(ulong)i * p.T + j];
+        Z[z_idx] += A[(ulong)bin * p.C + c];
+    } else {
+        Z[z_idx] += A[c];
+    }
+}
+
+// Broadcast-add rows: X[r, c] += V[(r % period) * dim + c]
+struct BroadcastAddParams { uint rows; uint dim; uint period; };
+kernel void add_broadcast_rows(
+    device float *X [[buffer(0)]],
+    device const float *V [[buffer(1)]],
+    constant BroadcastAddParams &p [[buffer(2)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    const uint c = gid.x, r = gid.y;
+    if (r >= p.rows || c >= p.dim) return;
+    X[(ulong)r * p.dim + c] += V[(ulong)(r % p.period) * p.dim + c];
+}
+
+// Masked gather-add: dst[i, d] += (mask[i] > 0.5) ? src[idx[i], d] : 0.0
+kernel void gather_add_masked(
+    device float *dst [[buffer(0)]],
+    device const float *src [[buffer(1)]],
+    device const uint *idx [[buffer(2)]],
+    device const float *mask [[buffer(3)]],
+    constant GatherParams &p [[buffer(4)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    const uint d = gid.x, i = gid.y;
+    if (i >= p.n_out || d >= p.dim) return;
+    if (mask[i] > 0.5f) {
+        dst[(ulong)i * p.dim + d] += src[(ulong)idx[i] * p.dim + d];
+    }
 }

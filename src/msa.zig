@@ -19,23 +19,35 @@ pub const Msa = struct {
     allocator: Allocator,
     /// Aligned rows (insertions stripped; gaps '-' kept). Row 0 is the query.
     rows: [][]u8,
+    /// Per-column deletion counts (number of lowercase insertions preceding each column).
+    deletions: [][]u16 = &.{},
 
     pub fn deinit(self: *Msa) void {
         for (self.rows) |r| self.allocator.free(r);
         self.allocator.free(self.rows);
+        for (self.deletions) |d| self.allocator.free(d);
+        if (self.deletions.len > 0) self.allocator.free(self.deletions);
         self.* = undefined;
     }
 
-    /// Parse an A3M text buffer (insertions `a..z` and `.` stripped).
+    /// Parse an A3M text buffer (insertions `a..z` counted into `deletions`, `.` ignored).
     pub fn parseA3m(allocator: Allocator, data: []const u8, limit: usize) !Msa {
         var rows: std.ArrayList([]u8) = .empty;
         errdefer {
             for (rows.items) |r| allocator.free(r);
             rows.deinit(allocator);
         }
+        var dels: std.ArrayList([]u16) = .empty;
+        errdefer {
+            for (dels.items) |d| allocator.free(d);
+            dels.deinit(allocator);
+        }
 
         var cur: std.ArrayList(u8) = .empty;
         defer cur.deinit(allocator);
+        var cur_del: std.ArrayList(u16) = .empty;
+        defer cur_del.deinit(allocator);
+        var pending_del: u16 = 0;
         var in_record = false;
 
         var lines = std.mem.splitScalar(u8, data, '\n');
@@ -45,20 +57,29 @@ pub const Msa = struct {
             if (line[0] == '>') {
                 if (in_record and cur.items.len > 0) {
                     try rows.append(allocator, try cur.toOwnedSlice(allocator));
+                    try dels.append(allocator, try cur_del.toOwnedSlice(allocator));
                     if (rows.items.len >= limit) break;
                 }
                 cur.clearRetainingCapacity();
+                cur_del.clearRetainingCapacity();
+                pending_del = 0;
                 in_record = true;
             } else if (in_record) {
                 for (line) |ch| {
-                    // Strip lowercase insertions and '.' insert-column gaps.
-                    if ((ch >= 'a' and ch <= 'z') or ch == '.') continue;
+                    if (ch >= 'a' and ch <= 'z') {
+                        pending_del +|= 1;
+                        continue;
+                    }
+                    if (ch == '.') continue;
                     try cur.append(allocator, ch);
+                    try cur_del.append(allocator, pending_del);
+                    pending_del = 0;
                 }
             }
         }
         if (in_record and cur.items.len > 0 and rows.items.len < limit) {
             try rows.append(allocator, try cur.toOwnedSlice(allocator));
+            try dels.append(allocator, try cur_del.toOwnedSlice(allocator));
         }
 
         if (rows.items.len > 0) {
@@ -71,6 +92,7 @@ pub const Msa = struct {
         return .{
             .allocator = allocator,
             .rows = try rows.toOwnedSlice(allocator),
+            .deletions = try dels.toOwnedSlice(allocator),
         };
     }
 

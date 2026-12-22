@@ -3,11 +3,11 @@ const build_options = @import("build_options");
 const zfold = @import("zfold");
 
 const usage_text =
-    \\zfold {s} — standalone protein structure prediction in Zig + Apple Metal
+    \\zfold {s} — standalone multi-model protein structure prediction in Zig + Apple Metal
     \\
-    \\Runs Apple SimpleFold2 (E1-600M + ESMC-6B + BioMoleculeFlowTransformer +
-    \\optional Confidence Head & A3M MSA) directly on Apple silicon Metal GPUs
-    \\with zero Python/PyTorch/MLX runtime.
+    \\Supported models (zero Python/PyTorch/MLX runtime):
+    \\  - SimpleFold2 (`155m`, `410m`, `850m`, `3b` + E1-600M + ESMC-6B + Confidence)
+    \\  - Boltz-2 (`boltz2` — full Pairformer trunk + EDM AtomDiffusion + Confidence)
     \\
     \\USAGE:
     \\  zfold --sequence <SEQ[:SEQ2...]> -o <output.cif|output.pdb> [OPTIONS]
@@ -16,18 +16,21 @@ const usage_text =
     \\OPTIONS:
     \\      --sequence SEQ       Amino-acid sequence (use ':' to separate chains)
     \\      --fasta PATH         Input FASTA file (multiple records become chains)
-    \\      --msa PATH[:PATH2]   Per-chain A3M MSA file(s) for E1-600M context
-    \\      --n-msa N            Homologous MSA rows sampled per chain (default: 8)
+    \\      --msa PATH[:PATH2]   Per-chain A3M MSA file(s)
+    \\      --n-msa N            Homologous MSA rows (E1 default: 8; Boltz-2 max: 1024)
     \\  -o, --out PATH           Output structure file (.cif or .pdb, default: fold.cif)
-    \\      --model NAME         SimpleFold2 variant: 155m, 410m, 850m, 3b (default: 155m)
+    \\      --model NAME         Model: 155m, 410m, 850m, 3b, or boltz2 (default: 155m)
+    \\      --recycles N         Trunk recycling iterations for Boltz-2 (default: 3)
     \\      --steps N            Sampling steps (default: 200)
     \\      --seed N             Random seed (default: 42)
     \\      --num-samples K      Generate K samples (seeds seed..seed+K-1, default: 1)
-    \\      --confidence         Score & rank samples with SimpleFold2-Confidence (writes pLDDT B-factors)
+    \\      --confidence         Score & rank samples (writes pLDDT B-factors; always on for boltz2)
     \\      --confidence-dir DIR Override SimpleFold2-Confidence safetensors directory
     \\      --json-summary PATH  Write run metadata and confidence metrics as JSON
-    \\      --bf16               Store ESMC-6B and SimpleFold2 linear weights in BF16 (half memory)
+    \\      --bf16               Store linear weights in BF16 (half memory)
     \\      --cache-dir DIR      Weight cache root (default: ~/.cache/simplefold2)
+    \\      --boltz2-dir DIR     Override Boltz-2 safetensors directory (default: ~/.cache/zfold/boltz2)
+    \\      --boltz2-oracle DIR  Run stage-by-stage Boltz-2 oracle verification dump into DIR
     \\      --e1-dir DIR         Override E1-600M safetensors directory
     \\      --esmc-dir DIR       Override ESMC-6B safetensors directory
     \\      --sf2-dir DIR        Override SimpleFold2 safetensors directory
@@ -46,8 +49,10 @@ const Config = struct {
     fasta: ?[]const u8 = null,
     msa_spec: ?[]const u8 = null,
     n_msa: u32 = 8,
+    n_msa_set: bool = false,
     out_path: []const u8 = "fold.cif",
     model: []const u8 = "155m",
+    recycles: u32 = 3,
     steps: u32 = 200,
     seed: u64 = 42,
     num_samples: u32 = 1,
@@ -56,6 +61,8 @@ const Config = struct {
     json_summary: ?[]const u8 = null,
     bf16: bool = false,
     cache_dir: ?[]const u8 = null,
+    boltz2_dir: ?[]const u8 = null,
+    boltz2_oracle: ?[]const u8 = null,
     e1_dir: ?[]const u8 = null,
     esmc_dir: ?[]const u8 = null,
     sf2_dir: ?[]const u8 = null,
@@ -99,10 +106,18 @@ fn parseArgs(args: []const []const u8) Config {
         } else if (std.mem.eql(u8, a, "--n-msa")) {
             const v = nextVal(args, &i, a);
             c.n_msa = std.fmt.parseInt(u32, v, 10) catch fail("invalid --n-msa '{s}'", .{v});
+            c.n_msa_set = true;
         } else if (std.mem.eql(u8, a, "-o") or std.mem.eql(u8, a, "--out")) {
             c.out_path = nextVal(args, &i, a);
         } else if (std.mem.eql(u8, a, "--model")) {
             c.model = nextVal(args, &i, a);
+        } else if (std.mem.eql(u8, a, "--recycles")) {
+            const v = nextVal(args, &i, a);
+            c.recycles = std.fmt.parseInt(u32, v, 10) catch fail("invalid --recycles '{s}'", .{v});
+        } else if (std.mem.eql(u8, a, "--boltz2-dir")) {
+            c.boltz2_dir = nextVal(args, &i, a);
+        } else if (std.mem.eql(u8, a, "--boltz2-oracle")) {
+            c.boltz2_oracle = nextVal(args, &i, a);
         } else if (std.mem.eql(u8, a, "--steps")) {
             const v = nextVal(args, &i, a);
             c.steps = std.fmt.parseInt(u32, v, 10) catch fail("invalid --steps '{s}'", .{v});
@@ -225,7 +240,25 @@ pub fn main(init: std.process.Init) !void {
     var pf = zfold.featurize.buildProtein(gpa, seq_spec) catch |err| fail("featurize: {s}", .{@errorName(err)});
     defer pf.deinit();
 
-    // Parse optional per-chain MSA files
+    var eng = zfold.gpu.Engine.init() catch |err| fail("Metal GPU init: {s}", .{@errorName(err)});
+    defer eng.deinit();
+
+    if (!cfg.quiet) {
+        std.debug.print("zfold {s} on {s} ({d:.1} GiB working set)\n", .{
+            build_options.version,
+            eng.dev.name(),
+            @as(f64, @floatFromInt(eng.dev.working_set)) / (1024.0 * 1024.0 * 1024.0),
+        });
+        std.debug.print("Target: {d} chain(s), {d} residues, {d} heavy atoms\n", .{ pf.chains.len, pf.n_tokens, pf.n_atoms });
+    }
+
+    const t_start = std.Io.Clock.awake.now(io);
+    if (std.mem.eql(u8, cfg.model, "boltz2")) {
+        try runBoltz2(arena, gpa, io, &eng, &pf, &cfg, home, t_start);
+        return;
+    }
+
+    // Parse optional per-chain MSA files for SimpleFold2 E1-600M
     var msa_contexts: ?[][][]u8 = null;
     var msa_const_views: ?[][]const []const u8 = null;
     defer {
@@ -270,20 +303,6 @@ pub fn main(init: std.process.Init) !void {
             }
         }
     }
-
-    var eng = zfold.gpu.Engine.init() catch |err| fail("Metal GPU init: {s}", .{@errorName(err)});
-    defer eng.deinit();
-
-    if (!cfg.quiet) {
-        std.debug.print("zfold {s} on {s} ({d:.1} GiB working set)\n", .{
-            build_options.version,
-            eng.dev.name(),
-            @as(f64, @floatFromInt(eng.dev.working_set)) / (1024.0 * 1024.0 * 1024.0),
-        });
-        std.debug.print("Target: {d} chain(s), {d} residues, {d} heavy atoms\n", .{ pf.chains.len, pf.n_tokens, pf.n_atoms });
-    }
-
-    const t_start = std.Io.Clock.awake.now(io);
     const total_phases: u32 = if (cfg.confidence) 4 else 3;
 
     // Phase 1 & 2: PLM embeddings (E1-600M and ESMC-6B), run sequentially and freed immediately to minimize peak VRAM!
@@ -481,6 +500,222 @@ pub fn main(init: std.process.Init) !void {
                     .{ rank + 1, cfg.seed +% si, spath, comma },
                 );
             }
+        }
+        try jw.writeAll("  ]\n}\n");
+        try jw.flush();
+    }
+
+    const t_end = std.Io.Clock.awake.now(io);
+    if (!cfg.quiet) {
+        std.debug.print("Wrote {s} ({d} atoms) in {d:.2} s total.\n", .{ cfg.out_path, pf.n_atoms, elapsedMs(t_start, t_end) / 1000.0 });
+    }
+}
+
+fn runBoltz2(
+    arena: std.mem.Allocator,
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    eng: *zfold.gpu.Engine,
+    pf: *const zfold.featurize.ProteinFeatures,
+    cfg: *const Config,
+    home: []const u8,
+    t_start: std.Io.Timestamp,
+) !void {
+    const b2_dir = cfg.boltz2_dir orelse try std.fs.path.join(arena, &.{ home, ".cache", "zfold", "boltz2" });
+    const st_path = try std.fs.path.join(arena, &.{ b2_dir, "model.safetensors" });
+
+    // Extract chain sequences
+    const chain_seqs = try arena.alloc([]const u8, pf.chains.len);
+    for (pf.chains, 0..) |ch, i| chain_seqs[i] = ch.sequence;
+
+    // Optional A3M MSA (for single-chain or paired multi-chain A3M)
+    var msa_parsed: ?zfold.msa.Msa = null;
+    defer if (msa_parsed) |*m| m.deinit();
+    const max_msa: u32 = if (cfg.n_msa_set) cfg.n_msa else 1024;
+    if (cfg.msa_spec) |spec| {
+        const path = std.mem.trim(u8, spec, " \t\r\n");
+        if (path.len > 0) {
+            msa_parsed = zfold.msa.Msa.readA3mFile(gpa, io, path, max_msa) catch |err|
+                fail("MSA load ({s}): {s}", .{ path, @errorName(err) });
+            if (msa_parsed.?.rows.len > 0 and msa_parsed.?.rows[0].len != pf.n_tokens) {
+                std.debug.print("Warning: MSA width ({d}) != sequence length ({d}); falling back to single-sequence mode\n", .{
+                    msa_parsed.?.rows[0].len, pf.n_tokens,
+                });
+            } else if (!cfg.quiet) {
+                std.debug.print("Loaded Boltz-2 MSA: {d} rows (cap {d})\n", .{ msa_parsed.?.rows.len, max_msa });
+            }
+        }
+    }
+
+    // Optional oracle ref_pos override
+    var ref_pos_ov: ?[]f32 = null;
+    defer if (ref_pos_ov) |r| gpa.free(r);
+    if (cfg.boltz2_oracle) |odir| {
+        const rp_path = try std.fs.path.join(arena, &.{ odir, "ref_pos.bin" });
+        ref_pos_ov = readF32File(gpa, io, rp_path) catch null;
+    }
+
+    var inp = try zfold.boltz2.Boltz2Input.build(
+        gpa,
+        eng,
+        chain_seqs,
+        if (msa_parsed) |*m| m else null,
+        max_msa,
+        ref_pos_ov,
+    );
+    defer inp.deinit();
+
+    const t0 = std.Io.Clock.awake.now(io);
+    if (!cfg.quiet) std.debug.print("[1/4] Loading Boltz-2 ({s}, bf16={any})...\n", .{ st_path, cfg.bf16 });
+    var store = zfold.safetensors.Store.open(gpa, st_path) catch |err| fail("Boltz-2 open ({s}): {s}", .{ st_path, @errorName(err) });
+    defer store.deinit();
+    var model = zfold.boltz2.Boltz2.load(gpa, eng, &store, cfg.bf16) catch |err| fail("Boltz-2 load: {s}", .{@errorName(err)});
+    defer model.deinit();
+    const t1 = std.Io.Clock.awake.now(io);
+    if (!cfg.quiet) std.debug.print("      Boltz-2 loaded in {d:.0} ms\n", .{elapsedMs(t0, t1)});
+
+    if (!cfg.quiet) std.debug.print("[2/4] Running Boltz-2 trunk ({d} recycles, S={d} MSA rows, L={d} tokens)...\n", .{ cfg.recycles, inp.n_msa, inp.n_tokens });
+    var trunk = try model.runTrunk(eng, &inp, cfg.recycles);
+    defer trunk.deinit();
+    const t2 = std.Io.Clock.awake.now(io);
+    if (!cfg.quiet) std.debug.print("      Trunk done in {d:.0} ms\n", .{elapsedMs(t1, t2)});
+
+    var dc = try model.runDiffusionConditioning(eng, &inp, &trunk);
+    defer dc.deinit();
+    const t2b = std.Io.Clock.awake.now(io);
+    if (!cfg.quiet) std.debug.print("      DiffusionConditioning done in {d:.0} ms\n", .{elapsedMs(t2, t2b)});
+
+    // Stage-by-stage oracle dump mode
+    if (cfg.boltz2_oracle) |odir| {
+        const T: usize = inp.n_tokens;
+        const N_pad: usize = inp.n_atoms_pad;
+        try writeF32File(io, try std.fs.path.join(arena, &.{ odir, "zfold_s_inputs.bin" }), trunk.s_inputs.slice(f32)[0 .. T * zfold.boltz2.token_s]);
+        try writeF32File(io, try std.fs.path.join(arena, &.{ odir, "zfold_z_init.bin" }), trunk.z_init.slice(f32)[0 .. T * T * zfold.boltz2.token_z]);
+        try writeF32File(io, try std.fs.path.join(arena, &.{ odir, "zfold_s_trunk.bin" }), trunk.s_trunk.slice(f32)[0 .. T * zfold.boltz2.token_s]);
+        try writeF32File(io, try std.fs.path.join(arena, &.{ odir, "zfold_z_trunk.bin" }), trunk.z_trunk.slice(f32)[0 .. T * T * zfold.boltz2.token_z]);
+        try writeF32File(io, try std.fs.path.join(arena, &.{ odir, "zfold_pdistogram.bin" }), trunk.pdistogram.slice(f32)[0 .. T * T * 64]);
+        try writeF32File(io, try std.fs.path.join(arena, &.{ odir, "zfold_diff_q.bin" }), dc.q.slice(f32)[0 .. N_pad * zfold.boltz2.atom_s]);
+        try writeF32File(io, try std.fs.path.join(arena, &.{ odir, "zfold_diff_c.bin" }), dc.c.slice(f32)[0 .. N_pad * zfold.boltz2.atom_s]);
+
+        // Deterministic step-0 denoiser check
+        const rn_path = try std.fs.path.join(arena, &.{ odir, "step0_r_noisy.bin" });
+        if (readF32File(gpa, io, rn_path)) |r_noisy0| {
+            defer gpa.free(r_noisy0);
+            var dsc = try zfold.boltz2.Boltz2.DiffusionScratch.init(eng, inp.n_tokens, inp.n_atoms_pad);
+            defer dsc.deinit();
+            try model.prepareSingleBase(eng, &trunk, &dsc, inp.n_tokens);
+            const den0 = try gpa.alloc(f32, N_pad * 3);
+            defer gpa.free(den0);
+            const sigma0: f32 = zfold.boltz2.sigma_data * zfold.boltz2.sigma_max * (1.0 + zfold.boltz2.gamma_0);
+            try model.denoiseStep(eng, &inp, &dc, &dsc, r_noisy0, sigma0, den0);
+            try writeF32File(io, try std.fs.path.join(arena, &.{ odir, "zfold_step0_denoised.bin" }), den0);
+        } else |_| {}
+
+        // Confidence check on oracle's sample_coords.bin
+        const sc_path = try std.fs.path.join(arena, &.{ odir, "sample_coords.bin" });
+        if (readF32File(gpa, io, sc_path)) |ocoords| {
+            defer gpa.free(ocoords);
+            var oconf = try model.runConfidence(eng, &inp, &trunk, ocoords);
+            defer oconf.deinit();
+            try writeF32File(io, try std.fs.path.join(arena, &.{ odir, "zfold_plddt.bin" }), oconf.plddt_token);
+            std.debug.print("Oracle confidence check: pLDDT={d:.2} pTM={d:.4} ipTM={d:.4} gPDE={d:.4}\n", .{
+                oconf.mean_plddt, oconf.ptm, oconf.iptm, oconf.gpde,
+            });
+        } else |_| {}
+    }
+
+    const K: usize = cfg.num_samples;
+    if (!cfg.quiet) std.debug.print("[3/4] Sampling Boltz-2 diffusion ({d} sample(s) x {d} steps, seed={d})...\n", .{ K, cfg.steps, cfg.seed });
+    const samples = try gpa.alloc([]f32, K);
+    var samples_done: usize = 0;
+    defer {
+        for (samples[0..samples_done]) |s| gpa.free(s);
+        gpa.free(samples);
+    }
+    for (0..K) |si| {
+        samples[si] = try model.sample(
+            eng,
+            &inp,
+            &trunk,
+            &dc,
+            cfg.steps,
+            cfg.seed +% si,
+            zfold.boltz2.default_noise_scale,
+            zfold.boltz2.default_step_scale,
+        );
+        samples_done += 1;
+    }
+    const t3 = std.Io.Clock.awake.now(io);
+    if (!cfg.quiet) std.debug.print("      Diffusion done in {d:.0} ms\n", .{elapsedMs(t2b, t3)});
+
+    if (!cfg.quiet) std.debug.print("[4/4] Running Boltz-2 ConfidenceModule...\n", .{});
+    const scores = try gpa.alloc(zfold.boltz2.ConfidenceResult, K);
+    var scores_done: usize = 0;
+    defer {
+        for (scores[0..scores_done]) |*s| s.deinit();
+        gpa.free(scores);
+    }
+    for (0..K) |si| {
+        scores[si] = try model.runConfidence(eng, &inp, &trunk, samples[si]);
+        scores_done += 1;
+    }
+    const order = try gpa.alloc(usize, K);
+    defer gpa.free(order);
+    for (order, 0..) |*o, i| o.* = i;
+    const SortCtx = struct {
+        sc: []const zfold.boltz2.ConfidenceResult,
+        pub fn lessThan(ctx: @This(), a: usize, b: usize) bool {
+            return ctx.sc[a].ranking_score > ctx.sc[b].ranking_score;
+        }
+    };
+    std.mem.sort(usize, order, SortCtx{ .sc = scores }, SortCtx.lessThan);
+    const t4 = std.Io.Clock.awake.now(io);
+
+    if (!cfg.quiet) {
+        std.debug.print("      Confidence done in {d:.0} ms:\n", .{elapsedMs(t3, t4)});
+        for (order, 0..) |si, rank| {
+            const m = scores[si];
+            if (pf.chains.len > 1) {
+                std.debug.print("        rank {d} (seed={d}): score={d:.4} pLDDT={d:.2} pTM={d:.4} ipTM={d:.4} gPDE={d:.3}\n", .{
+                    rank + 1, cfg.seed +% si, m.ranking_score, m.mean_plddt, m.ptm, m.iptm, m.gpde,
+                });
+            } else {
+                std.debug.print("        rank {d} (seed={d}): score={d:.4} pLDDT={d:.2} pTM={d:.4} gPDE={d:.3}\n", .{
+                    rank + 1, cfg.seed +% si, m.ranking_score, m.mean_plddt, m.ptm, m.gpde,
+                });
+            }
+        }
+    }
+
+    const best = order[0];
+    const nr3: usize = @as(usize, inp.n_atoms_real) * 3;
+    try zfold.cif_writer.writeStructure(io, cfg.out_path, pf, samples[best][0..nr3], scores[best].plddt_atom);
+    if (K > 1) {
+        for (order, 0..) |si, rank| {
+            const p = try sampleOutPath(arena, cfg.out_path, rank + 1);
+            try zfold.cif_writer.writeStructure(io, p, pf, samples[si][0..nr3], scores[si].plddt_atom);
+        }
+    }
+
+    if (cfg.json_summary) |jpath| {
+        const jfile = try std.Io.Dir.cwd().createFile(io, jpath, .{});
+        defer jfile.close(io);
+        var jbuf: [16 * 1024]u8 = undefined;
+        var jfw = jfile.writerStreaming(io, &jbuf);
+        const jw = &jfw.interface;
+        const total_s = elapsedMs(t_start, std.Io.Clock.awake.now(io)) / 1000.0;
+        try jw.print(
+            "{{\n  \"version\": \"{s}\",\n  \"model\": \"boltz2\",\n  \"bf16\": {any},\n  \"recycles\": {d},\n  \"steps\": {d},\n  \"n_chains\": {d},\n  \"n_tokens\": {d},\n  \"n_atoms\": {d},\n  \"elapsed_s\": {d:.3},\n  \"samples\": [\n",
+            .{ build_options.version, cfg.bf16, cfg.recycles, cfg.steps, pf.chains.len, pf.n_tokens, pf.n_atoms, total_s },
+        );
+        for (order, 0..) |si, rank| {
+            const spath = if (K == 1) cfg.out_path else try sampleOutPath(arena, cfg.out_path, rank + 1);
+            const comma: []const u8 = if (rank + 1 < K) "," else "";
+            const m = scores[si];
+            try jw.print(
+                "    {{\"rank\": {d}, \"seed\": {d}, \"path\": \"{s}\", \"ranking_score\": {d:.5}, \"mean_plddt\": {d:.2}, \"ptm\": {d:.5}, \"iptm\": {d:.5}, \"gpde\": {d:.3}}}{s}\n",
+                .{ rank + 1, cfg.seed +% si, spath, m.ranking_score, m.mean_plddt, m.ptm, m.iptm, m.gpde, comma },
+            );
         }
         try jw.writeAll("  ]\n}\n");
         try jw.flush();

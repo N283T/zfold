@@ -136,7 +136,8 @@ def main():
         ("1BRS (Barnase-Barstar)", fix_root / "1brs-crystal.pdb", ["C", "F"], "pdb"),
     ]
 
-    print(f"Model: SimpleFold2-{args.model} (samples={args.num_samples}, confidence={args.confidence})")
+    model_label = "Boltz-2" if args.model == "boltz2" else f"SimpleFold2-{args.model}"
+    print(f"Model: {model_label} (samples={args.num_samples}, confidence={args.confidence})")
     print(f"{'Target':<24} {'Len':>5} {'Chains':>6} {'Ca RMSD':>9} {'TM-score':>9} {'Wall (s)':>9}")
     print("-" * 68)
     with tempfile.TemporaryDirectory() as td:

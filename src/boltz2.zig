@@ -1,0 +1,2458 @@
+//! Boltz-2 all-atom biomolecular structure prediction engine in Zig + Apple Metal.
+//!
+//! Implements the full official Boltz-2 architecture (`jwohlwend/boltz`):
+//! 1. Protein monomer/multimer + A3M MSA featurization (`W=32, H=128` padded atom windows)
+//! 2. `InputEmbedder` (`AtomEncoder` + 3-layer `AtomAttentionEncoder` + residue/MSA/method embeddings)
+//! 3. `RelativePositionEncoder` + `ContactConditioning` + `token_bonds_type`
+//! 4. Recycling trunk (`recycles + 1` passes): `MSAModule` (4 blocks) + `PairformerModule` (64 blocks)
+//! 5. `DistogramModule` (64 bins on `z + z^T`)
+//! 6. `DiffusionConditioning` (`PairwiseConditioning` + `AtomEncoder` + per-layer bias projections)
+//! 7. `AtomDiffusion` EDM sampler (`SingleConditioning`, `AtomAttentionEncoder`, 24-layer `TokenTransformer`,
+//!    `AtomAttentionDecoder`, per-step SO(3) augmentation & Kabsch `weightedRigidAlign`)
+//! 8. `ConfidenceModule` (8-block Pairformer + separate intra/inter PAE & PDE heads + pLDDT/pTM/ipTM/gPDE).
+
+const std = @import("std");
+const Allocator = std.mem.Allocator;
+const gpu = @import("gpu.zig");
+const metal = gpu.metal;
+const st = @import("safetensors.zig");
+const pf = @import("pairformer.zig");
+const aa = @import("aa_templates.zig");
+const feat = @import("featurize.zig");
+const msa_mod = @import("msa.zig");
+const conf_mod = @import("confidence.zig");
+
+pub const token_s: u32 = 384;
+pub const token_z: u32 = 128;
+pub const atom_s: u32 = 128;
+pub const atom_z: u32 = 16;
+pub const msa_s: u32 = 64;
+pub const atom_feature_dim: u32 = 388;
+pub const num_tokens: u32 = 33;
+pub const num_elements: u32 = 128;
+pub const window_q: u32 = 32;
+pub const window_k: u32 = 128;
+pub const sigma_data: f32 = 16.0;
+pub const sigma_max: f32 = 160.0;
+pub const sigma_min: f32 = 0.0004;
+pub const rho_sched: f32 = 7.0;
+pub const gamma_0: f32 = 0.8;
+pub const gamma_min: f32 = 1.0;
+pub const default_noise_scale: f32 = 1.003;
+pub const default_step_scale: f32 = 1.5;
+
+const ln_eps: f32 = 1e-5;
+const method_xray: u32 = 1; // const.method_types_ids["x-ray diffraction"]
+
+// ============================================================================
+// Sub-modules: AdaLN, ConditionedTransitionBlock, DiffusionTransformer
+// ============================================================================
+
+const AdaLN = struct {
+    s_norm_w: metal.Buffer, // weight-only LayerNorm
+    s_scale: gpu.Linear, // with bias
+    s_bias: gpu.Linear, // no bias
+
+    fn load(eng: *gpu.Engine, store: *const st.Store, prefix: []const u8, prefer_bf16: bool) !AdaLN {
+        var b: [256]u8 = undefined;
+        const snw = try eng.loadF32(store, try std.fmt.bufPrint(&b, "{s}.s_norm.weight", .{prefix}));
+        errdefer snw.deinit();
+        const ss = try eng.loadLinear(store, try std.fmt.bufPrint(&b, "{s}.s_scale", .{prefix}), true, prefer_bf16);
+        errdefer ss.deinit();
+        const sb = try eng.loadLinear(store, try std.fmt.bufPrint(&b, "{s}.s_bias", .{prefix}), false, prefer_bf16);
+        return .{ .s_norm_w = snw, .s_scale = ss, .s_bias = sb };
+    }
+
+    fn deinit(self: AdaLN) void {
+        self.s_norm_w.deinit();
+        self.s_scale.deinit();
+        self.s_bias.deinit();
+    }
+
+    fn forward(
+        self: AdaLN,
+        eng: *const gpu.Engine,
+        enc: *const metal.Encoder,
+        a: metal.Buffer,
+        s: metal.Buffer,
+        out: metal.Buffer,
+        rows: u32,
+        dim: u32,
+        tmp_a: metal.Buffer,
+        tmp_s: metal.Buffer,
+        tmp_scale: metal.Buffer,
+        tmp_bias: metal.Buffer,
+    ) void {
+        eng.layerNorm(enc, a, null, null, tmp_a, rows, dim, ln_eps);
+        eng.layerNorm(enc, s, self.s_norm_w, null, tmp_s, rows, dim, ln_eps);
+        eng.linear(enc, tmp_s, self.s_scale, tmp_scale, rows);
+        eng.linear(enc, tmp_s, self.s_bias, tmp_bias, rows);
+        eng.sigmoidFma(enc, tmp_scale, tmp_a, tmp_bias, out, rows * dim);
+    }
+};
+
+const ConditionedTransition = struct {
+    adaln: AdaLN,
+    swish_gate: gpu.Linear, // [2 * dim_inner, dim]
+    a_to_b: gpu.Linear, // [dim_inner, dim]
+    b_to_a: gpu.Linear, // [dim, dim_inner]
+    out_proj: gpu.Linear, // [dim, dim] with bias -> sigmoid
+
+    fn load(eng: *gpu.Engine, store: *const st.Store, prefix: []const u8, prefer_bf16: bool) !ConditionedTransition {
+        var b: [256]u8 = undefined;
+        const adaln = try AdaLN.load(eng, store, try std.fmt.bufPrint(&b, "{s}.adaln", .{prefix}), prefer_bf16);
+        errdefer adaln.deinit();
+        const sg = try eng.loadLinear(store, try std.fmt.bufPrint(&b, "{s}.swish_gate.0", .{prefix}), false, prefer_bf16);
+        errdefer sg.deinit();
+        const a2b = try eng.loadLinear(store, try std.fmt.bufPrint(&b, "{s}.a_to_b", .{prefix}), false, prefer_bf16);
+        errdefer a2b.deinit();
+        const b2a = try eng.loadLinear(store, try std.fmt.bufPrint(&b, "{s}.b_to_a", .{prefix}), false, prefer_bf16);
+        errdefer b2a.deinit();
+        const op = try eng.loadLinear(store, try std.fmt.bufPrint(&b, "{s}.output_projection.0", .{prefix}), true, prefer_bf16);
+        return .{ .adaln = adaln, .swish_gate = sg, .a_to_b = a2b, .b_to_a = b2a, .out_proj = op };
+    }
+
+    fn deinit(self: ConditionedTransition) void {
+        self.adaln.deinit();
+        self.swish_gate.deinit();
+        self.a_to_b.deinit();
+        self.b_to_a.deinit();
+        self.out_proj.deinit();
+    }
+
+    fn forwardAdd(
+        self: ConditionedTransition,
+        eng: *const gpu.Engine,
+        enc: *const metal.Encoder,
+        a: metal.Buffer,
+        s: metal.Buffer,
+        rows: u32,
+        sc: *const DiffLayerScratch,
+    ) void {
+        const dim = self.a_to_b.in_dim;
+        const inner = self.a_to_b.out_dim;
+        self.adaln.forward(eng, enc, a, s, sc.b_norm, rows, dim, sc.tmp1, sc.tmp2, sc.tmp3, sc.tmp4);
+        eng.linear(enc, sc.b_norm, self.swish_gate, sc.swish_in, rows);
+        eng.linear(enc, sc.b_norm, self.a_to_b, sc.h_inner, rows);
+        eng.swigluBoltzMul(enc, sc.swish_in, sc.h_inner, sc.h_inner, rows, inner);
+        eng.linear(enc, sc.h_inner, self.b_to_a, sc.tmp1, rows);
+        eng.linear(enc, s, self.out_proj, sc.tmp2, rows);
+        eng.sigmoidMulAdd(enc, a, sc.tmp2, sc.tmp1, rows * dim);
+    }
+};
+
+const DiffusionTransformerLayer = struct {
+    adaln: AdaLN,
+    attn: pf.AttentionPairBias,
+    out_proj: gpu.Linear, // [dim, dim] with bias -> sigmoid
+    transition: ConditionedTransition,
+
+    fn load(eng: *gpu.Engine, store: *const st.Store, prefix: []const u8, num_heads: u32, prefer_bf16: bool) !DiffusionTransformerLayer {
+        var b: [256]u8 = undefined;
+        const adaln = try AdaLN.load(eng, store, try std.fmt.bufPrint(&b, "{s}.adaln", .{prefix}), prefer_bf16);
+        errdefer adaln.deinit();
+        const attn = try pf.AttentionPairBias.load(eng, store, try std.fmt.bufPrint(&b, "{s}.pair_bias_attn", .{prefix}), num_heads, false, prefer_bf16);
+        errdefer attn.deinit();
+        const op = try eng.loadLinear(store, try std.fmt.bufPrint(&b, "{s}.output_projection.0", .{prefix}), true, prefer_bf16);
+        errdefer op.deinit();
+        const tr = try ConditionedTransition.load(eng, store, try std.fmt.bufPrint(&b, "{s}.transition", .{prefix}), prefer_bf16);
+        return .{ .adaln = adaln, .attn = attn, .out_proj = op, .transition = tr };
+    }
+
+    fn deinit(self: DiffusionTransformerLayer) void {
+        self.adaln.deinit();
+        self.attn.deinit();
+        self.out_proj.deinit();
+        self.transition.deinit();
+    }
+
+    fn forwardWindowedAtom(
+        self: DiffusionTransformerLayer,
+        eng: *const gpu.Engine,
+        enc: *const metal.Encoder,
+        q_state: metal.Buffer,
+        c_cond: metal.Buffer,
+        bias: metal.Buffer,
+        atom_mask: metal.Buffer,
+        N_pad: u32,
+        bias_stride: u32,
+        bias_off: u32,
+        sc: *const DiffLayerScratch,
+    ) void {
+        const dim = self.attn.proj_q.in_dim;
+        self.adaln.forward(eng, enc, q_state, c_cond, sc.b_norm, N_pad, dim, sc.tmp1, sc.tmp2, sc.tmp3, sc.tmp4);
+        eng.linear(enc, sc.b_norm, self.attn.proj_q, sc.q, N_pad);
+        eng.linear(enc, sc.b_norm, self.attn.proj_k, sc.k, N_pad);
+        eng.linear(enc, sc.b_norm, self.attn.proj_v, sc.v, N_pad);
+        eng.linear(enc, sc.b_norm, self.attn.proj_g, sc.g, N_pad);
+        eng.atomWindowSdpa(enc, sc.q, sc.k, sc.v, sc.g, bias, atom_mask, sc.o, N_pad, self.attn.num_heads, self.attn.head_dim, bias_stride, bias_off);
+        eng.linear(enc, sc.o, self.attn.proj_o, sc.tmp1, N_pad);
+        eng.linear(enc, c_cond, self.out_proj, sc.tmp2, N_pad);
+        eng.sigmoidMulAdd(enc, q_state, sc.tmp2, sc.tmp1, N_pad * dim);
+        self.transition.forwardAdd(eng, enc, q_state, c_cond, N_pad, sc);
+    }
+
+    fn forwardGlobalToken(
+        self: DiffusionTransformerLayer,
+        eng: *const gpu.Engine,
+        enc: *const metal.Encoder,
+        a_state: metal.Buffer,
+        s_cond: metal.Buffer,
+        bias: metal.Buffer,
+        T: u32,
+        bias_stride: u32,
+        bias_off: u32,
+        sc: *const DiffLayerScratch,
+    ) void {
+        const dim = self.attn.proj_q.in_dim;
+        self.adaln.forward(eng, enc, a_state, s_cond, sc.b_norm, T, dim, sc.tmp1, sc.tmp2, sc.tmp3, sc.tmp4);
+        eng.linear(enc, sc.b_norm, self.attn.proj_q, sc.q, T);
+        eng.linear(enc, sc.b_norm, self.attn.proj_k, sc.k, T);
+        eng.linear(enc, sc.b_norm, self.attn.proj_v, sc.v, T);
+        eng.linear(enc, sc.b_norm, self.attn.proj_g, sc.g, T);
+        eng.sdpaPairBiasGated(enc, sc.q, sc.k, sc.v, sc.g, bias, sc.o, T, self.attn.num_heads, self.attn.head_dim, bias_stride, bias_off);
+        eng.linear(enc, sc.o, self.attn.proj_o, sc.tmp1, T);
+        eng.linear(enc, s_cond, self.out_proj, sc.tmp2, T);
+        eng.sigmoidMulAdd(enc, a_state, sc.tmp2, sc.tmp1, T * dim);
+        self.transition.forwardAdd(eng, enc, a_state, s_cond, T, sc);
+    }
+};
+
+const DiffLayerScratch = struct {
+    b_norm: metal.Buffer,
+    tmp1: metal.Buffer,
+    tmp2: metal.Buffer,
+    tmp3: metal.Buffer,
+    tmp4: metal.Buffer,
+    q: metal.Buffer,
+    k: metal.Buffer,
+    v: metal.Buffer,
+    g: metal.Buffer,
+    o: metal.Buffer,
+    swish_in: metal.Buffer, // [rows, 4 * dim]
+    h_inner: metal.Buffer, // [rows, 2 * dim]
+
+    fn init(eng: *gpu.Engine, rows: u32, dim: u32) !DiffLayerScratch {
+        const rd: usize = @as(usize, rows) * dim;
+        return .{
+            .b_norm = try eng.allocF32(rd),
+            .tmp1 = try eng.allocF32(rd),
+            .tmp2 = try eng.allocF32(rd),
+            .tmp3 = try eng.allocF32(rd),
+            .tmp4 = try eng.allocF32(rd),
+            .q = try eng.allocF32(rd),
+            .k = try eng.allocF32(rd),
+            .v = try eng.allocF32(rd),
+            .g = try eng.allocF32(rd),
+            .o = try eng.allocF32(rd),
+            .swish_in = try eng.allocF32(rd * 4),
+            .h_inner = try eng.allocF32(rd * 2),
+        };
+    }
+
+    fn deinit(self: *DiffLayerScratch) void {
+        self.b_norm.deinit();
+        self.tmp1.deinit();
+        self.tmp2.deinit();
+        self.tmp3.deinit();
+        self.tmp4.deinit();
+        self.q.deinit();
+        self.k.deinit();
+        self.v.deinit();
+        self.g.deinit();
+        self.o.deinit();
+        self.swish_in.deinit();
+        self.h_inner.deinit();
+    }
+};
+
+// ============================================================================
+// AtomEncoder, AtomAttentionEncoder, AtomAttentionDecoder
+// ============================================================================
+
+const AtomEncoder = struct {
+    embed_atom_features: gpu.Linear, // [128, 388] with bias
+    w_pos: metal.Buffer, // [16, 3]
+    w_dist: metal.Buffer, // [16]
+    w_mask: metal.Buffer, // [16]
+    s_to_c_norm: ?pf.LayerNorm = null,
+    s_to_c_lin: ?gpu.Linear = null,
+    z_to_p_norm: ?pf.LayerNorm = null,
+    z_to_p_lin: ?gpu.Linear = null,
+    c_to_p_q: gpu.Linear, // [16, 128]
+    c_to_p_k: gpu.Linear, // [16, 128]
+    p_mlp_1: gpu.Linear, // [16, 16]
+    p_mlp_3: gpu.Linear, // [16, 16]
+    p_mlp_5: gpu.Linear, // [16, 16]
+    structure_prediction: bool,
+
+    fn load(eng: *gpu.Engine, store: *const st.Store, prefix: []const u8, structure_prediction: bool, prefer_bf16: bool) !AtomEncoder {
+        var b: [256]u8 = undefined;
+        const eaf = try eng.loadLinear(store, try std.fmt.bufPrint(&b, "{s}.embed_atom_features", .{prefix}), true, prefer_bf16);
+        errdefer eaf.deinit();
+        const wp = try eng.loadF32(store, try std.fmt.bufPrint(&b, "{s}.embed_atompair_ref_pos.weight", .{prefix}));
+        errdefer wp.deinit();
+        const wd = try eng.loadF32(store, try std.fmt.bufPrint(&b, "{s}.embed_atompair_ref_dist.weight", .{prefix}));
+        errdefer wd.deinit();
+        const wm = try eng.loadF32(store, try std.fmt.bufPrint(&b, "{s}.embed_atompair_mask.weight", .{prefix}));
+        errdefer wm.deinit();
+
+        var s2c_n: ?pf.LayerNorm = null;
+        var s2c_l: ?gpu.Linear = null;
+        var z2p_n: ?pf.LayerNorm = null;
+        var z2p_l: ?gpu.Linear = null;
+        if (structure_prediction) {
+            s2c_n = try pf.LayerNorm.load(eng, store, try std.fmt.bufPrint(&b, "{s}.s_to_c_trans.0", .{prefix}), true, true);
+            errdefer if (s2c_n) |n| n.deinit();
+            s2c_l = try eng.loadLinear(store, try std.fmt.bufPrint(&b, "{s}.s_to_c_trans.1", .{prefix}), false, prefer_bf16);
+            errdefer if (s2c_l) |l| l.deinit();
+            z2p_n = try pf.LayerNorm.load(eng, store, try std.fmt.bufPrint(&b, "{s}.z_to_p_trans.0", .{prefix}), true, true);
+            errdefer if (z2p_n) |n| n.deinit();
+            z2p_l = try eng.loadLinear(store, try std.fmt.bufPrint(&b, "{s}.z_to_p_trans.1", .{prefix}), false, prefer_bf16);
+        }
+        errdefer if (s2c_n) |n| n.deinit();
+        errdefer if (s2c_l) |l| l.deinit();
+        errdefer if (z2p_n) |n| n.deinit();
+        errdefer if (z2p_l) |l| l.deinit();
+
+        const c2pq = try eng.loadLinear(store, try std.fmt.bufPrint(&b, "{s}.c_to_p_trans_q.1", .{prefix}), false, prefer_bf16);
+        errdefer c2pq.deinit();
+        const c2pk = try eng.loadLinear(store, try std.fmt.bufPrint(&b, "{s}.c_to_p_trans_k.1", .{prefix}), false, prefer_bf16);
+        errdefer c2pk.deinit();
+        const pm1 = try eng.loadLinear(store, try std.fmt.bufPrint(&b, "{s}.p_mlp.1", .{prefix}), false, prefer_bf16);
+        errdefer pm1.deinit();
+        const pm3 = try eng.loadLinear(store, try std.fmt.bufPrint(&b, "{s}.p_mlp.3", .{prefix}), false, prefer_bf16);
+        errdefer pm3.deinit();
+        const pm5 = try eng.loadLinear(store, try std.fmt.bufPrint(&b, "{s}.p_mlp.5", .{prefix}), false, prefer_bf16);
+
+        return .{
+            .embed_atom_features = eaf,
+            .w_pos = wp,
+            .w_dist = wd,
+            .w_mask = wm,
+            .s_to_c_norm = s2c_n,
+            .s_to_c_lin = s2c_l,
+            .z_to_p_norm = z2p_n,
+            .z_to_p_lin = z2p_l,
+            .c_to_p_q = c2pq,
+            .c_to_p_k = c2pk,
+            .p_mlp_1 = pm1,
+            .p_mlp_3 = pm3,
+            .p_mlp_5 = pm5,
+            .structure_prediction = structure_prediction,
+        };
+    }
+
+    fn deinit(self: AtomEncoder) void {
+        self.embed_atom_features.deinit();
+        self.w_pos.deinit();
+        self.w_dist.deinit();
+        self.w_mask.deinit();
+        if (self.s_to_c_norm) |n| n.deinit();
+        if (self.s_to_c_lin) |l| l.deinit();
+        if (self.z_to_p_norm) |n| n.deinit();
+        if (self.z_to_p_lin) |l| l.deinit();
+        self.c_to_p_q.deinit();
+        self.c_to_p_k.deinit();
+        self.p_mlp_1.deinit();
+        self.p_mlp_3.deinit();
+        self.p_mlp_5.deinit();
+    }
+
+    fn forward(
+        self: AtomEncoder,
+        eng: *gpu.Engine,
+        enc: *const metal.Encoder,
+        inp: *const Boltz2Input,
+        s_trunk: ?metal.Buffer,
+        z_cond: ?metal.Buffer,
+        q_out: metal.Buffer,
+        c_out: metal.Buffer,
+        p_out: metal.Buffer,
+        c_tmp: metal.Buffer, // [N_pad, atom_s]
+        cq_tmp: metal.Buffer, // [N_pad, atom_z]
+        ck_tmp: metal.Buffer, // [N_pad, atom_z]
+        p_tmp1: metal.Buffer, // [N_pad*128, atom_z]
+        p_tmp2: metal.Buffer, // [N_pad*128, atom_z]
+        s_tmp: ?metal.Buffer, // [T, token_s]
+        s2c_tmp: ?metal.Buffer, // [T, atom_s]
+        z_norm_tmp: ?metal.Buffer, // [T*T, token_z]
+        z2p_tmp: ?metal.Buffer, // [T*T, atom_z]
+    ) void {
+        const N_pad = inp.n_atoms_pad;
+        const T = inp.n_tokens;
+        const NP128 = N_pad * window_k;
+
+        eng.linear(enc, inp.atom_feats_buf, self.embed_atom_features, c_out, N_pad);
+        // q = c (before s_to_c is added to c!)
+        eng.copyCols(enc, c_out, q_out, N_pad, atom_s, atom_s, 0, atom_s, 0);
+
+        // Initial pairwise geometric features
+        eng.atomPairInit(enc, inp.ref_pos_buf, inp.atom_mask_buf, inp.atom_uid_buf, self.w_pos, self.w_dist, self.w_mask, p_out, N_pad, atom_z);
+
+        var zp_opt: ?metal.Buffer = null;
+        if (self.structure_prediction) {
+            self.s_to_c_norm.?.forward(eng, enc, s_trunk.?, s_tmp.?, T, token_s);
+            eng.linear(enc, s_tmp.?, self.s_to_c_lin.?, s2c_tmp.?, T);
+            eng.gatherAddMasked(enc, c_out, s2c_tmp.?, inp.atom_tok_buf, inp.atom_mask_buf, N_pad, atom_s);
+
+            self.z_to_p_norm.?.forward(eng, enc, z_cond.?, z_norm_tmp.?, T * T, token_z);
+            eng.linear(enc, z_norm_tmp.?, self.z_to_p_lin.?, z2p_tmp.?, T * T);
+            zp_opt = z2p_tmp.?;
+        }
+
+        // c_to_p_q(relu(c)) and c_to_p_k(relu(c))
+        eng.copyCols(enc, c_out, c_tmp, N_pad, atom_s, atom_s, 0, atom_s, 0);
+        eng.reluInplace(enc, c_tmp, N_pad * atom_s);
+        eng.linear(enc, c_tmp, self.c_to_p_q, cq_tmp, N_pad);
+        eng.linear(enc, c_tmp, self.c_to_p_k, ck_tmp, N_pad);
+        eng.atomPairAdd(enc, p_out, cq_tmp, ck_tmp, zp_opt, inp.atom_tok_buf, inp.atom_mask_buf, N_pad, T, atom_z);
+
+        // p += p_mlp(p): ReLU -> L1 -> ReLU -> L3 -> ReLU -> L5
+        eng.copyCols(enc, p_out, p_tmp1, NP128, atom_z, atom_z, 0, atom_z, 0);
+        eng.reluInplace(enc, p_tmp1, NP128 * atom_z);
+        eng.linear(enc, p_tmp1, self.p_mlp_1, p_tmp2, NP128);
+        eng.reluInplace(enc, p_tmp2, NP128 * atom_z);
+        eng.linear(enc, p_tmp2, self.p_mlp_3, p_tmp1, NP128);
+        eng.reluInplace(enc, p_tmp1, NP128 * atom_z);
+        eng.gemmNT(enc, p_tmp1, self.p_mlp_5.w, null, p_out, NP128, atom_z, atom_z, true);
+    }
+};
+
+// ============================================================================
+// MSAModule (4 blocks)
+// ============================================================================
+
+const PairWeightedAvg = struct {
+    norm_m: pf.LayerNorm,
+    norm_z: pf.LayerNorm,
+    proj_m: gpu.Linear, // [256, 64]
+    proj_g: gpu.Linear, // [256, 64]
+    proj_z: gpu.Linear, // [8, 128]
+    proj_o: gpu.Linear, // [64, 256]
+
+    fn load(eng: *gpu.Engine, store: *const st.Store, prefix: []const u8, prefer_bf16: bool) !PairWeightedAvg {
+        var b: [256]u8 = undefined;
+        const nm = try pf.LayerNorm.load(eng, store, try std.fmt.bufPrint(&b, "{s}.norm_m", .{prefix}), true, true);
+        errdefer nm.deinit();
+        const nz = try pf.LayerNorm.load(eng, store, try std.fmt.bufPrint(&b, "{s}.norm_z", .{prefix}), true, true);
+        errdefer nz.deinit();
+        const pm = try eng.loadLinear(store, try std.fmt.bufPrint(&b, "{s}.proj_m", .{prefix}), false, prefer_bf16);
+        errdefer pm.deinit();
+        const pg = try eng.loadLinear(store, try std.fmt.bufPrint(&b, "{s}.proj_g", .{prefix}), false, prefer_bf16);
+        errdefer pg.deinit();
+        const pz = try eng.loadLinear(store, try std.fmt.bufPrint(&b, "{s}.proj_z", .{prefix}), false, prefer_bf16);
+        errdefer pz.deinit();
+        const po = try eng.loadLinear(store, try std.fmt.bufPrint(&b, "{s}.proj_o", .{prefix}), false, prefer_bf16);
+        return .{ .norm_m = nm, .norm_z = nz, .proj_m = pm, .proj_g = pg, .proj_z = pz, .proj_o = po };
+    }
+
+    fn deinit(self: PairWeightedAvg) void {
+        self.norm_m.deinit();
+        self.norm_z.deinit();
+        self.proj_m.deinit();
+        self.proj_g.deinit();
+        self.proj_z.deinit();
+        self.proj_o.deinit();
+    }
+};
+
+const OuterProductMean = struct {
+    norm: pf.LayerNorm,
+    proj_a: gpu.Linear, // [32, 64]
+    proj_b: gpu.Linear, // [32, 64]
+    proj_o: gpu.Linear, // [128, 1024] with bias!
+
+    fn load(eng: *gpu.Engine, store: *const st.Store, prefix: []const u8, prefer_bf16: bool) !OuterProductMean {
+        var b: [256]u8 = undefined;
+        const n = try pf.LayerNorm.load(eng, store, try std.fmt.bufPrint(&b, "{s}.norm", .{prefix}), true, true);
+        errdefer n.deinit();
+        const pa = try eng.loadLinear(store, try std.fmt.bufPrint(&b, "{s}.proj_a", .{prefix}), false, prefer_bf16);
+        errdefer pa.deinit();
+        const pb = try eng.loadLinear(store, try std.fmt.bufPrint(&b, "{s}.proj_b", .{prefix}), false, prefer_bf16);
+        errdefer pb.deinit();
+        const po = try eng.loadLinear(store, try std.fmt.bufPrint(&b, "{s}.proj_o", .{prefix}), true, prefer_bf16);
+        return .{ .norm = n, .proj_a = pa, .proj_b = pb, .proj_o = po };
+    }
+
+    fn deinit(self: OuterProductMean) void {
+        self.norm.deinit();
+        self.proj_a.deinit();
+        self.proj_b.deinit();
+        self.proj_o.deinit();
+    }
+};
+
+const MsaLayer = struct {
+    pwa: PairWeightedAvg,
+    msa_transition: pf.Transition,
+    opm: OuterProductMean,
+    pair: pf.PairformerNoSeqLayer,
+
+    fn load(eng: *gpu.Engine, store: *const st.Store, prefix: []const u8, prefer_bf16: bool) !MsaLayer {
+        var b: [256]u8 = undefined;
+        const pwa = try PairWeightedAvg.load(eng, store, try std.fmt.bufPrint(&b, "{s}.pair_weighted_averaging", .{prefix}), prefer_bf16);
+        errdefer pwa.deinit();
+        const mt = try pf.Transition.load(eng, store, try std.fmt.bufPrint(&b, "{s}.msa_transition", .{prefix}), prefer_bf16);
+        errdefer mt.deinit();
+        const opm = try OuterProductMean.load(eng, store, try std.fmt.bufPrint(&b, "{s}.outer_product_mean", .{prefix}), prefer_bf16);
+        errdefer opm.deinit();
+        const pair = try pf.PairformerNoSeqLayer.load(eng, store, try std.fmt.bufPrint(&b, "{s}.pairformer_layer", .{prefix}), prefer_bf16);
+        return .{ .pwa = pwa, .msa_transition = mt, .opm = opm, .pair = pair };
+    }
+
+    fn deinit(self: MsaLayer) void {
+        self.pwa.deinit();
+        self.msa_transition.deinit();
+        self.opm.deinit();
+        self.pair.deinit();
+    }
+};
+
+const ProjZLayer = struct {
+    norm: pf.LayerNorm,
+    lin: gpu.Linear,
+
+    fn load(eng: *gpu.Engine, store: *const st.Store, prefix: []const u8, prefer_bf16: bool) !ProjZLayer {
+        var b: [256]u8 = undefined;
+        const n = try pf.LayerNorm.load(eng, store, try std.fmt.bufPrint(&b, "{s}.0", .{prefix}), true, true);
+        errdefer n.deinit();
+        const l = try eng.loadLinear(store, try std.fmt.bufPrint(&b, "{s}.1", .{prefix}), false, prefer_bf16);
+        return .{ .norm = n, .lin = l };
+    }
+
+    fn deinit(self: ProjZLayer) void {
+        self.norm.deinit();
+        self.lin.deinit();
+    }
+};
+
+// ============================================================================
+// Boltz-2 Input Featurization (Protein Monomer/Multimer + Optional A3M MSA)
+// ============================================================================
+
+pub const Boltz2Input = struct {
+    allocator: Allocator,
+    n_tokens: u32,
+    n_atoms_real: u32,
+    n_atoms_pad: u32,
+    n_msa: u32,
+    max_atoms_per_token: u32,
+
+    // Host metadata (for CIF output & confidence metrics)
+    residue_index: []u32,
+    asym_id: []u32,
+    entity_id: []u32,
+    sym_id: []u32,
+    token_res_type: []u32, // Boltz-2 token IDs (2..21)
+    token_to_rep_atom: []u32, // CB (or CA for GLY)
+    frames_idx: [][3]u32, // (N, CA, C) atom indices per token
+    atom_to_token: []u32, // [n_atoms_pad]
+
+    // GPU input buffers
+    atom_feats_buf: metal.Buffer, // [N_pad, 388]
+    ref_pos_buf: metal.Buffer, // [N_pad, 3]
+    atom_mask_buf: metal.Buffer, // [N_pad]
+    atom_uid_buf: metal.Buffer, // [N_pad] u32
+    atom_tok_buf: metal.Buffer, // [N_pad] u32
+    pool_idx_buf: metal.Buffer, // [T, max_atoms] u32
+    pool_w_buf: metal.Buffer, // [T, max_atoms] f32
+    res_type_oh_buf: metal.Buffer, // [T, 33]
+    msa_profile_buf: metal.Buffer, // [T, 34] ([profile(33), deletion_mean(1)])
+    rel_pos_feats_buf: metal.Buffer, // [T*T, 139]
+    msa_feats_buf: metal.Buffer, // [S*T, 36] ([msa_oh(33), has_del(1), del_val(1), paired(1)])
+    msa_mask_buf: metal.Buffer, // [S*T]
+
+    pub fn deinit(self: *Boltz2Input) void {
+        self.allocator.free(self.residue_index);
+        self.allocator.free(self.asym_id);
+        self.allocator.free(self.entity_id);
+        self.allocator.free(self.sym_id);
+        self.allocator.free(self.token_res_type);
+        self.allocator.free(self.token_to_rep_atom);
+        self.allocator.free(self.frames_idx);
+        self.allocator.free(self.atom_to_token);
+        self.atom_feats_buf.deinit();
+        self.ref_pos_buf.deinit();
+        self.atom_mask_buf.deinit();
+        self.atom_uid_buf.deinit();
+        self.atom_tok_buf.deinit();
+        self.pool_idx_buf.deinit();
+        self.pool_w_buf.deinit();
+        self.res_type_oh_buf.deinit();
+        self.msa_profile_buf.deinit();
+        self.rel_pos_feats_buf.deinit();
+        self.msa_feats_buf.deinit();
+        self.msa_mask_buf.deinit();
+        self.* = undefined;
+    }
+
+    pub fn build(
+        allocator: Allocator,
+        eng: *gpu.Engine,
+        chains: []const []const u8,
+        msa_opt: ?*const msa_mod.Msa,
+        max_msa_seqs: u32,
+        ref_pos_override: ?[]const f32,
+    ) !Boltz2Input {
+        var total_tokens: usize = 0;
+        var total_atoms: usize = 0;
+        var max_apt: usize = 0;
+        for (chains) |seq| {
+            total_tokens += seq.len;
+            for (seq) |ch| {
+                const tmpl = aa.lookup(ch) orelse return error.UnknownAminoAcid;
+                total_atoms += tmpl.atoms.len;
+                max_apt = @max(max_apt, tmpl.atoms.len);
+            }
+        }
+        if (total_tokens == 0) return error.EmptySequence;
+
+        const T: u32 = @intCast(total_tokens);
+        const N_real: u32 = @intCast(total_atoms);
+        const N_pad: u32 = ((N_real + window_q - 1) / window_q) * window_q;
+        const max_apt_u32: u32 = @intCast(max_apt);
+
+        const residue_index = try allocator.alloc(u32, T);
+        errdefer allocator.free(residue_index);
+        const asym_id = try allocator.alloc(u32, T);
+        errdefer allocator.free(asym_id);
+        const entity_id = try allocator.alloc(u32, T);
+        errdefer allocator.free(entity_id);
+        const sym_id = try allocator.alloc(u32, T);
+        errdefer allocator.free(sym_id);
+        const token_res_type = try allocator.alloc(u32, T);
+        errdefer allocator.free(token_res_type);
+        const token_to_rep_atom = try allocator.alloc(u32, T);
+        errdefer allocator.free(token_to_rep_atom);
+        const frames_idx = try allocator.alloc([3]u32, T);
+        errdefer allocator.free(frames_idx);
+        const atom_to_token = try allocator.alloc(u32, N_pad);
+        errdefer allocator.free(atom_to_token);
+        @memset(atom_to_token, 0);
+
+        // Identify unique chain sequences -> entity_id & sym_id
+        var uniq_seqs: std.ArrayList([]const u8) = .empty;
+        defer uniq_seqs.deinit(allocator);
+        var uniq_counts: std.ArrayList(u32) = .empty;
+        defer uniq_counts.deinit(allocator);
+
+        const atom_feats_buf = try eng.allocF32(@as(usize, N_pad) * atom_feature_dim);
+        errdefer atom_feats_buf.deinit();
+        const ref_pos_buf = try eng.allocF32(@as(usize, N_pad) * 3);
+        errdefer ref_pos_buf.deinit();
+        const atom_mask_buf = try eng.allocF32(N_pad);
+        errdefer atom_mask_buf.deinit();
+        const atom_uid_buf = try eng.allocU32(N_pad);
+        errdefer atom_uid_buf.deinit();
+        const atom_tok_buf = try eng.allocU32(N_pad);
+        errdefer atom_tok_buf.deinit();
+        const pool_idx_buf = try eng.allocU32(@as(usize, T) * max_apt_u32);
+        errdefer pool_idx_buf.deinit();
+        const pool_w_buf = try eng.allocF32(@as(usize, T) * max_apt_u32);
+        errdefer pool_w_buf.deinit();
+        const res_type_oh_buf = try eng.allocF32(@as(usize, T) * num_tokens);
+        errdefer res_type_oh_buf.deinit();
+
+        const af = atom_feats_buf.slice(f32);
+        const rp = ref_pos_buf.slice(f32);
+        const am = atom_mask_buf.slice(f32);
+        const auid = atom_uid_buf.slice(u32);
+        const atok = atom_tok_buf.slice(u32);
+        const pidx = pool_idx_buf.slice(u32);
+        const pw = pool_w_buf.slice(f32);
+        const rtoh = res_type_oh_buf.slice(f32);
+
+        @memset(af, 0.0);
+        @memset(rp, 0.0);
+        @memset(am, 0.0);
+        @memset(auid, 0);
+        @memset(atok, 0);
+        @memset(pidx, 0);
+        @memset(pw, 0.0);
+        @memset(rtoh, 0.0);
+
+        var t_idx: u32 = 0;
+        var a_idx: u32 = 0;
+        for (chains, 0..) |seq, c_idx| {
+            var eid: u32 = 0;
+            var found = false;
+            for (uniq_seqs.items, 0..) |u, ui| {
+                if (std.mem.eql(u8, u, seq)) {
+                    eid = @intCast(ui);
+                    found = true;
+                    break;
+                }
+            }
+            if (!found) {
+                eid = @intCast(uniq_seqs.items.len);
+                try uniq_seqs.append(allocator, seq);
+                try uniq_counts.append(allocator, 0);
+            }
+            const sid = uniq_counts.items[eid];
+            uniq_counts.items[eid] += 1;
+
+            for (seq, 0..) |ch, r_idx| {
+                const tmpl = aa.lookup(ch).?;
+                const boltz_tok: u32 = @as(u32, tmpl.restype_idx) + 2;
+                residue_index[t_idx] = @intCast(r_idx);
+                asym_id[t_idx] = @intCast(c_idx);
+                entity_id[t_idx] = eid;
+                sym_id[t_idx] = sid;
+                token_res_type[t_idx] = boltz_tok;
+                rtoh[@as(usize, t_idx) * num_tokens + boltz_tok] = 1.0;
+
+                // Compute centered conformer coords (unless overridden)
+                var mean: [3]f32 = .{ 0, 0, 0 };
+                for (tmpl.atoms) |at| {
+                    mean[0] += at.ref_pos[0];
+                    mean[1] += at.ref_pos[1];
+                    mean[2] += at.ref_pos[2];
+                }
+                const inv_n: f32 = 1.0 / @as(f32, @floatFromInt(tmpl.atoms.len));
+                mean[0] *= inv_n;
+                mean[1] *= inv_n;
+                mean[2] *= inv_n;
+
+                const pool_weight: f32 = 1.0 / (@as(f32, @floatFromInt(tmpl.atoms.len)) + 1e-6);
+                token_to_rep_atom[t_idx] = a_idx + tmpl.rep_atom_local;
+                frames_idx[t_idx] = .{ a_idx + 0, a_idx + 1, a_idx + 2 }; // N, CA, C
+
+                for (tmpl.atoms, 0..) |at, li| {
+                    const px: f32 = if (ref_pos_override) |ov| ov[@as(usize, a_idx) * 3 + 0] else (at.ref_pos[0] - mean[0]);
+                    const py: f32 = if (ref_pos_override) |ov| ov[@as(usize, a_idx) * 3 + 1] else (at.ref_pos[1] - mean[1]);
+                    const pz: f32 = if (ref_pos_override) |ov| ov[@as(usize, a_idx) * 3 + 2] else (at.ref_pos[2] - mean[2]);
+                    rp[@as(usize, a_idx) * 3 + 0] = px;
+                    rp[@as(usize, a_idx) * 3 + 1] = py;
+                    rp[@as(usize, a_idx) * 3 + 2] = pz;
+
+                    const base = @as(usize, a_idx) * atom_feature_dim;
+                    af[base + 0] = px;
+                    af[base + 1] = py;
+                    af[base + 2] = pz;
+                    af[base + 3] = at.charge;
+                    af[base + 4 + at.element] = 1.0;
+
+                    // 4-char atom name one-hot (64 classes each: ord(c) - 32, padded with 0)
+                    for (0..4) |ci| {
+                        const code: usize = if (ci < at.name.len) @as(usize, at.name[ci] - 32) else 0;
+                        af[base + 4 + num_elements + ci * 64 + code] = 1.0;
+                    }
+
+                    am[a_idx] = 1.0;
+                    auid[a_idx] = t_idx;
+                    atok[a_idx] = t_idx;
+                    atom_to_token[a_idx] = t_idx;
+
+                    pidx[@as(usize, t_idx) * max_apt_u32 + li] = a_idx;
+                    pw[@as(usize, t_idx) * max_apt_u32 + li] = pool_weight;
+                    a_idx += 1;
+                }
+                t_idx += 1;
+            }
+        }
+
+        // RelativePositionEncoder features: [T*T, 139]
+        // r_max=32 (66 + 66), same_entity (1), s_max=2 (6), fix_sym_check=true
+        const rel_pos_feats_buf = try eng.allocF32(@as(usize, T) * T * 139);
+        errdefer rel_pos_feats_buf.deinit();
+        const rpf = rel_pos_feats_buf.slice(f32);
+        @memset(rpf, 0.0);
+        for (0..T) |i| {
+            for (0..T) |j| {
+                const base = (i * T + j) * 139;
+                const same_chain = asym_id[i] == asym_id[j];
+                const same_res = residue_index[i] == residue_index[j];
+                const same_ent = entity_id[i] == entity_id[j];
+
+                const d_res: usize = if (same_chain)
+                    @intCast(std.math.clamp(@as(i64, residue_index[i]) - @as(i64, residue_index[j]) + 32, 0, 64))
+                else
+                    65;
+                rpf[base + d_res] = 1.0;
+
+                const d_tok: usize = if (same_chain and same_res)
+                    @intCast(std.math.clamp(@as(i64, @intCast(i)) - @as(i64, @intCast(j)) + 32, 0, 64))
+                else
+                    65;
+                rpf[base + 66 + d_tok] = 1.0;
+
+                rpf[base + 132] = if (same_ent) 1.0 else 0.0;
+
+                const d_chain: usize = if (!same_ent)
+                    5
+                else
+                    @intCast(std.math.clamp(@as(i64, sym_id[i]) - @as(i64, sym_id[j]) + 2, 0, 4));
+                rpf[base + 133 + d_chain] = 1.0;
+            }
+        }
+
+        // MSA features ([S, T, 36]) & profile ([T, 34])
+        const use_msa = (msa_opt != null and msa_opt.?.rows.len > 0 and msa_opt.?.rows[0].len == T);
+        const S: u32 = if (use_msa) @intCast(@min(msa_opt.?.rows.len, max_msa_seqs)) else 1;
+
+        const msa_profile_buf = try eng.allocF32(@as(usize, T) * (num_tokens + 1));
+        errdefer msa_profile_buf.deinit();
+        const msa_feats_buf = try eng.allocF32(@as(usize, S) * T * (num_tokens + 3));
+        errdefer msa_feats_buf.deinit();
+        const msa_mask_buf = try eng.allocF32(@as(usize, S) * T);
+        errdefer msa_mask_buf.deinit();
+
+        const prof = msa_profile_buf.slice(f32);
+        const mf = msa_feats_buf.slice(f32);
+        const mm = msa_mask_buf.slice(f32);
+        @memset(prof, 0.0);
+        @memset(mf, 0.0);
+        @memset(mm, 1.0);
+
+        if (use_msa) {
+            const msa_data = msa_opt.?;
+            const inv_s: f32 = 1.0 / @as(f32, @floatFromInt(S));
+            for (0..S) |s_i| {
+                const row = msa_data.rows[s_i];
+                const dels = if (s_i < msa_data.deletions.len) msa_data.deletions[s_i] else null;
+                const paired_val: f32 = if (s_i == 0) 1.0 else 0.0;
+                for (0..T) |ti| {
+                    const tok: u32 = if (s_i == 0)
+                        token_res_type[ti]
+                    else
+                        aaCharToBoltzToken(row[ti]);
+                    const d_cnt: f32 = if (dels) |ds| @floatFromInt(ds[ti]) else 0.0;
+                    const has_del: f32 = if (d_cnt > 0.0) 1.0 else 0.0;
+                    // Exact Boltz-2 formula in featurizerv2.py line 1623: (pi / 2) * arctan(d / 3)
+                    const del_val: f32 = (std.math.pi / 2.0) * std.math.atan(d_cnt / 3.0);
+
+                    const base = (s_i * T + ti) * (num_tokens + 3);
+                    mf[base + tok] = 1.0;
+                    mf[base + num_tokens + 0] = has_del;
+                    mf[base + num_tokens + 1] = del_val;
+                    mf[base + num_tokens + 2] = paired_val;
+
+                    prof[ti * (num_tokens + 1) + tok] += inv_s;
+                    prof[ti * (num_tokens + 1) + num_tokens] += del_val * inv_s;
+                }
+            }
+        } else {
+            // Single-sequence dummy MSA (S = 1, paired = 1, deletions = 0)
+            for (0..T) |ti| {
+                const tok = token_res_type[ti];
+                const base = ti * (num_tokens + 3);
+                mf[base + tok] = 1.0;
+                mf[base + num_tokens + 2] = 1.0; // msa_paired = 1 for query row
+                prof[ti * (num_tokens + 1) + tok] = 1.0;
+            }
+        }
+
+        return .{
+            .allocator = allocator,
+            .n_tokens = T,
+            .n_atoms_real = N_real,
+            .n_atoms_pad = N_pad,
+            .n_msa = S,
+            .max_atoms_per_token = max_apt_u32,
+            .residue_index = residue_index,
+            .asym_id = asym_id,
+            .entity_id = entity_id,
+            .sym_id = sym_id,
+            .token_res_type = token_res_type,
+            .token_to_rep_atom = token_to_rep_atom,
+            .frames_idx = frames_idx,
+            .atom_to_token = atom_to_token,
+            .atom_feats_buf = atom_feats_buf,
+            .ref_pos_buf = ref_pos_buf,
+            .atom_mask_buf = atom_mask_buf,
+            .atom_uid_buf = atom_uid_buf,
+            .atom_tok_buf = atom_tok_buf,
+            .pool_idx_buf = pool_idx_buf,
+            .pool_w_buf = pool_w_buf,
+            .res_type_oh_buf = res_type_oh_buf,
+            .msa_profile_buf = msa_profile_buf,
+            .rel_pos_feats_buf = rel_pos_feats_buf,
+            .msa_feats_buf = msa_feats_buf,
+            .msa_mask_buf = msa_mask_buf,
+        };
+    }
+};
+
+fn aaCharToBoltzToken(ch: u8) u32 {
+    if (ch == '-') return 1;
+    if (aa.lookup(ch)) |tmpl| return @as(u32, tmpl.restype_idx) + 2;
+    return 22; // UNK
+}
+
+// ============================================================================
+// Full Boltz-2 Model Weights & Forward Passes
+// ============================================================================
+
+pub const ConfidenceResult = struct {
+    allocator: Allocator,
+    plddt_token: []f32, // [T] in [0, 100]
+    plddt_atom: []f32, // [N_real] in [0, 100] (broadcast from token)
+    mean_plddt: f32, // [0, 100]
+    ptm: f32,
+    iptm: f32,
+    gpde: f32,
+    has_clash: bool,
+    ranking_score: f32,
+
+    pub fn deinit(self: *ConfidenceResult) void {
+        self.allocator.free(self.plddt_token);
+        self.allocator.free(self.plddt_atom);
+        self.* = undefined;
+    }
+};
+
+pub const Boltz2 = struct {
+    allocator: Allocator,
+
+    // 1. InputEmbedder
+    in_atom_encoder: AtomEncoder,
+    in_atom_enc_proj_z: ProjZLayer,
+    in_atom_layers: []DiffusionTransformerLayer, // 3
+    in_atom_to_token: gpu.Linear, // [384, 128]
+    res_type_encoding: gpu.Linear, // [384, 33]
+    msa_profile_encoding: gpu.Linear, // [384, 34]
+    in_const_s_buf: metal.Buffer, // [384] = method[1] + modified[0] + mol_type[0]
+
+    // 2. Trunk init & recycle
+    s_init_lin: gpu.Linear,
+    z_init_1: gpu.Linear,
+    z_init_2: gpu.Linear,
+    rel_pos_lin: gpu.Linear, // [128, 139]
+    z_const_init_buf: metal.Buffer, // [128] = token_bonds_type[0] + contact.encoding_unspecified
+    s_norm: pf.LayerNorm,
+    z_norm: pf.LayerNorm,
+    s_recycle: gpu.Linear,
+    z_recycle: gpu.Linear,
+
+    // 3. MSAModule
+    msa_proj: gpu.Linear, // [64, 36]
+    msa_s_proj: gpu.Linear, // [64, 384]
+    msa_layers: []MsaLayer, // 4
+
+    // 4. PairformerModule (64) + Distogram
+    pairformer_layers: []pf.PairformerLayer, // 64
+    distogram_lin: gpu.Linear, // [64, 128] with bias
+
+    // 5. DiffusionConditioning
+    pw_init_norm: pf.LayerNorm, // 256
+    pw_init_lin: gpu.Linear, // [128, 256]
+    pw_transitions: [2]pf.Transition,
+    dc_atom_encoder: AtomEncoder,
+    dc_atom_enc_proj_z: [3]ProjZLayer,
+    dc_atom_dec_proj_z: [3]ProjZLayer,
+    dc_token_proj_z: []ProjZLayer, // 24
+
+    // 6. DiffusionModule (Score Model)
+    sc_norm_single: pf.LayerNorm, // 768
+    sc_single_embed: gpu.Linear, // [768, 768] with bias
+    sc_fourier_w: []f32, // [256] on CPU
+    sc_fourier_b: []f32, // [256] on CPU
+    sc_norm_fourier: pf.LayerNorm, // 256
+    sc_fourier_to_single: gpu.Linear, // [768, 256]
+    sc_transitions: [2]pf.Transition,
+    sm_r_to_q: gpu.Linear, // [128, 3]
+    sm_atom_enc_layers: []DiffusionTransformerLayer, // 3
+    sm_atom_to_token: gpu.Linear, // [768, 128]
+    sm_s_to_a_norm: pf.LayerNorm, // 768
+    sm_s_to_a_lin: gpu.Linear, // [768, 768]
+    sm_token_layers: []DiffusionTransformerLayer, // 24
+    sm_a_norm: pf.LayerNorm, // 768
+    sm_a_to_q: gpu.Linear, // [128, 768]
+    sm_atom_dec_layers: []DiffusionTransformerLayer, // 3
+    sm_pos_norm: pf.LayerNorm, // 128
+    sm_pos_lin: gpu.Linear, // [3, 128]
+
+    // 7. ConfidenceModule
+    conf_s_inputs_norm: pf.LayerNorm,
+    conf_s_norm: pf.LayerNorm,
+    conf_s_input_to_s: gpu.Linear,
+    conf_z_norm: pf.LayerNorm,
+    conf_rel_pos_lin: gpu.Linear,
+    conf_z_const_buf: metal.Buffer, // [128] = conf.token_bonds_type[0] + conf.contact.encoding_unspecified
+    conf_s_to_z: gpu.Linear,
+    conf_s_to_z_t: gpu.Linear,
+    conf_s_to_z_p1: gpu.Linear,
+    conf_s_to_z_p2: gpu.Linear,
+    conf_s_to_z_pout: gpu.Linear,
+    conf_boundaries: []f32, // [63]
+    conf_dist_embed: metal.Buffer, // [64, 128]
+    conf_pf_layers: []pf.PairformerLayer, // 8
+    conf_plddt: gpu.Linear, // [50, 384]
+    conf_pae_intra: gpu.Linear, // [64, 128]
+    conf_pae_inter: gpu.Linear, // [64, 128]
+    conf_pde_intra: gpu.Linear, // [64, 128]
+    conf_pde_inter: gpu.Linear, // [64, 128]
+
+    pub fn load(allocator: Allocator, eng: *gpu.Engine, store: *const st.Store, prefer_bf16: bool) !Boltz2 {
+        var b: [256]u8 = undefined;
+
+        const in_atom_encoder = try AtomEncoder.load(eng, store, "input_embedder.atom_encoder", false, prefer_bf16);
+        const in_atom_enc_proj_z = try ProjZLayer.load(eng, store, "input_embedder.atom_enc_proj_z", prefer_bf16);
+        const in_atom_layers = try allocator.alloc(DiffusionTransformerLayer, 3);
+        for (0..3) |i| {
+            in_atom_layers[i] = try DiffusionTransformerLayer.load(
+                eng,
+                store,
+                try std.fmt.bufPrint(&b, "input_embedder.atom_attention_encoder.atom_encoder.diffusion_transformer.layers.{d}", .{i}),
+                4,
+                prefer_bf16,
+            );
+        }
+        const in_atom_to_token = try eng.loadLinear(store, "input_embedder.atom_attention_encoder.atom_to_token_trans.0", false, prefer_bf16);
+        const res_type_encoding = try eng.loadLinear(store, "input_embedder.res_type_encoding", false, prefer_bf16);
+        const msa_profile_encoding = try eng.loadLinear(store, "input_embedder.msa_profile_encoding", false, prefer_bf16);
+
+        // Pre-sum constant conditioning vectors for standard protein tokens
+        const in_const_s_buf = try eng.allocF32(token_s);
+        {
+            const m_emb = try eng.loadF32(store, "input_embedder.method_conditioning_init.weight");
+            defer m_emb.deinit();
+            const mod_emb = try eng.loadF32(store, "input_embedder.modified_conditioning_init.weight");
+            defer mod_emb.deinit();
+            const mol_emb = try eng.loadF32(store, "input_embedder.mol_type_conditioning_init.weight");
+            defer mol_emb.deinit();
+            const dst = in_const_s_buf.slice(f32);
+            const ms = m_emb.slice(f32);
+            const mods = mod_emb.slice(f32);
+            const mols = mol_emb.slice(f32);
+            for (0..token_s) |c| {
+                dst[c] = ms[method_xray * token_s + c] + mods[0 * token_s + c] + mols[0 * token_s + c];
+            }
+        }
+
+        const s_init_lin = try eng.loadLinear(store, "s_init", false, prefer_bf16);
+        const z_init_1 = try eng.loadLinear(store, "z_init_1", false, prefer_bf16);
+        const z_init_2 = try eng.loadLinear(store, "z_init_2", false, prefer_bf16);
+        const rel_pos_lin = try eng.loadLinear(store, "rel_pos.linear_layer", false, prefer_bf16);
+
+        const z_const_init_buf = try eng.allocF32(token_z);
+        {
+            const tbt = try eng.loadF32(store, "token_bonds_type.weight");
+            defer tbt.deinit();
+            const cu = try eng.loadF32(store, "contact_conditioning.encoding_unspecified");
+            defer cu.deinit();
+            const dst = z_const_init_buf.slice(f32);
+            const tbts = tbt.slice(f32);
+            const cus = cu.slice(f32);
+            for (0..token_z) |c| dst[c] = tbts[c] + cus[c];
+        }
+
+        const s_norm = try pf.LayerNorm.load(eng, store, "s_norm", true, true);
+        const z_norm = try pf.LayerNorm.load(eng, store, "z_norm", true, true);
+        const s_recycle = try eng.loadLinear(store, "s_recycle", false, prefer_bf16);
+        const z_recycle = try eng.loadLinear(store, "z_recycle", false, prefer_bf16);
+
+        const msa_proj = try eng.loadLinear(store, "msa_module.msa_proj", false, prefer_bf16);
+        const msa_s_proj = try eng.loadLinear(store, "msa_module.s_proj", false, prefer_bf16);
+        const msa_layers = try allocator.alloc(MsaLayer, 4);
+        for (0..4) |i| {
+            msa_layers[i] = try MsaLayer.load(eng, store, try std.fmt.bufPrint(&b, "msa_module.layers.{d}", .{i}), prefer_bf16);
+        }
+
+        const pairformer_layers = try allocator.alloc(pf.PairformerLayer, 64);
+        for (0..64) |i| {
+            pairformer_layers[i] = try pf.PairformerLayer.load(eng, store, try std.fmt.bufPrint(&b, "pairformer_module.layers.{d}", .{i}), 16, prefer_bf16);
+        }
+        const distogram_lin = try eng.loadLinear(store, "distogram_module.distogram", true, false);
+
+        // DiffusionConditioning
+        const pw_init_norm = try pf.LayerNorm.load(eng, store, "diffusion_conditioning.pairwise_conditioner.dim_pairwise_init_proj.0", true, true);
+        const pw_init_lin = try eng.loadLinear(store, "diffusion_conditioning.pairwise_conditioner.dim_pairwise_init_proj.1", false, prefer_bf16);
+        var pw_transitions: [2]pf.Transition = undefined;
+        for (0..2) |i| {
+            pw_transitions[i] = try pf.Transition.load(eng, store, try std.fmt.bufPrint(&b, "diffusion_conditioning.pairwise_conditioner.transitions.{d}", .{i}), prefer_bf16);
+        }
+        const dc_atom_encoder = try AtomEncoder.load(eng, store, "diffusion_conditioning.atom_encoder", true, prefer_bf16);
+        var dc_atom_enc_proj_z: [3]ProjZLayer = undefined;
+        var dc_atom_dec_proj_z: [3]ProjZLayer = undefined;
+        for (0..3) |i| {
+            dc_atom_enc_proj_z[i] = try ProjZLayer.load(eng, store, try std.fmt.bufPrint(&b, "diffusion_conditioning.atom_enc_proj_z.{d}", .{i}), prefer_bf16);
+            dc_atom_dec_proj_z[i] = try ProjZLayer.load(eng, store, try std.fmt.bufPrint(&b, "diffusion_conditioning.atom_dec_proj_z.{d}", .{i}), prefer_bf16);
+        }
+        const dc_token_proj_z = try allocator.alloc(ProjZLayer, 24);
+        for (0..24) |i| {
+            dc_token_proj_z[i] = try ProjZLayer.load(eng, store, try std.fmt.bufPrint(&b, "diffusion_conditioning.token_trans_proj_z.{d}", .{i}), prefer_bf16);
+        }
+
+        // DiffusionModule
+        const sc_norm_single = try pf.LayerNorm.load(eng, store, "structure_module.score_model.single_conditioner.norm_single", true, true);
+        const sc_single_embed = try eng.loadLinear(store, "structure_module.score_model.single_conditioner.single_embed", true, prefer_bf16);
+        const sc_fourier_w = try allocator.alloc(f32, 256);
+        const sc_fourier_b = try allocator.alloc(f32, 256);
+        try store.copyAsF32("structure_module.score_model.single_conditioner.fourier_embed.proj.weight", sc_fourier_w);
+        try store.copyAsF32("structure_module.score_model.single_conditioner.fourier_embed.proj.bias", sc_fourier_b);
+        const sc_norm_fourier = try pf.LayerNorm.load(eng, store, "structure_module.score_model.single_conditioner.norm_fourier", true, true);
+        const sc_fourier_to_single = try eng.loadLinear(store, "structure_module.score_model.single_conditioner.fourier_to_single", false, prefer_bf16);
+        var sc_transitions: [2]pf.Transition = undefined;
+        for (0..2) |i| {
+            sc_transitions[i] = try pf.Transition.load(eng, store, try std.fmt.bufPrint(&b, "structure_module.score_model.single_conditioner.transitions.{d}", .{i}), prefer_bf16);
+        }
+        const sm_r_to_q = try eng.loadLinear(store, "structure_module.score_model.atom_attention_encoder.r_to_q_trans", false, false);
+        const sm_atom_enc_layers = try allocator.alloc(DiffusionTransformerLayer, 3);
+        for (0..3) |i| {
+            sm_atom_enc_layers[i] = try DiffusionTransformerLayer.load(
+                eng,
+                store,
+                try std.fmt.bufPrint(&b, "structure_module.score_model.atom_attention_encoder.atom_encoder.diffusion_transformer.layers.{d}", .{i}),
+                4,
+                prefer_bf16,
+            );
+        }
+        const sm_atom_to_token = try eng.loadLinear(store, "structure_module.score_model.atom_attention_encoder.atom_to_token_trans.0", false, prefer_bf16);
+        const sm_s_to_a_norm = try pf.LayerNorm.load(eng, store, "structure_module.score_model.s_to_a_linear.0", true, true);
+        const sm_s_to_a_lin = try eng.loadLinear(store, "structure_module.score_model.s_to_a_linear.1", false, prefer_bf16);
+        const sm_token_layers = try allocator.alloc(DiffusionTransformerLayer, 24);
+        for (0..24) |i| {
+            sm_token_layers[i] = try DiffusionTransformerLayer.load(
+                eng,
+                store,
+                try std.fmt.bufPrint(&b, "structure_module.score_model.token_transformer.layers.{d}", .{i}),
+                16,
+                prefer_bf16,
+            );
+        }
+        const sm_a_norm = try pf.LayerNorm.load(eng, store, "structure_module.score_model.a_norm", true, true);
+        const sm_a_to_q = try eng.loadLinear(store, "structure_module.score_model.atom_attention_decoder.a_to_q_trans", false, prefer_bf16);
+        const sm_atom_dec_layers = try allocator.alloc(DiffusionTransformerLayer, 3);
+        for (0..3) |i| {
+            sm_atom_dec_layers[i] = try DiffusionTransformerLayer.load(
+                eng,
+                store,
+                try std.fmt.bufPrint(&b, "structure_module.score_model.atom_attention_decoder.atom_decoder.diffusion_transformer.layers.{d}", .{i}),
+                4,
+                prefer_bf16,
+            );
+        }
+        const sm_pos_norm = try pf.LayerNorm.load(eng, store, "structure_module.score_model.atom_attention_decoder.atom_feat_to_atom_pos_update.0", true, true);
+        const sm_pos_lin = try eng.loadLinear(store, "structure_module.score_model.atom_attention_decoder.atom_feat_to_atom_pos_update.1", false, false);
+
+        // ConfidenceModule
+        const conf_s_inputs_norm = try pf.LayerNorm.load(eng, store, "confidence_module.s_inputs_norm", true, true);
+        const conf_s_norm = try pf.LayerNorm.load(eng, store, "confidence_module.s_norm", true, true);
+        const conf_s_input_to_s = try eng.loadLinear(store, "confidence_module.s_input_to_s", false, prefer_bf16);
+        const conf_z_norm = try pf.LayerNorm.load(eng, store, "confidence_module.z_norm", true, true);
+        const conf_rel_pos_lin = try eng.loadLinear(store, "confidence_module.rel_pos.linear_layer", false, prefer_bf16);
+        const conf_z_const_buf = try eng.allocF32(token_z);
+        {
+            const tbt = try eng.loadF32(store, "confidence_module.token_bonds_type.weight");
+            defer tbt.deinit();
+            const cu = try eng.loadF32(store, "confidence_module.contact_conditioning.encoding_unspecified");
+            defer cu.deinit();
+            const dst = conf_z_const_buf.slice(f32);
+            const tbts = tbt.slice(f32);
+            const cus = cu.slice(f32);
+            for (0..token_z) |c| dst[c] = tbts[c] + cus[c];
+        }
+        const conf_s_to_z = try eng.loadLinear(store, "confidence_module.s_to_z", false, prefer_bf16);
+        const conf_s_to_z_t = try eng.loadLinear(store, "confidence_module.s_to_z_transpose", false, prefer_bf16);
+        const conf_s_to_z_p1 = try eng.loadLinear(store, "confidence_module.s_to_z_prod_in1", false, prefer_bf16);
+        const conf_s_to_z_p2 = try eng.loadLinear(store, "confidence_module.s_to_z_prod_in2", false, prefer_bf16);
+        const conf_s_to_z_pout = try eng.loadLinear(store, "confidence_module.s_to_z_prod_out", false, prefer_bf16);
+        const conf_boundaries = try allocator.alloc(f32, 63);
+        try store.copyAsF32("confidence_module.boundaries", conf_boundaries);
+        const conf_dist_embed = try eng.loadF32(store, "confidence_module.dist_bin_pairwise_embed.weight");
+        const conf_pf_layers = try allocator.alloc(pf.PairformerLayer, 8);
+        for (0..8) |i| {
+            conf_pf_layers[i] = try pf.PairformerLayer.load(eng, store, try std.fmt.bufPrint(&b, "confidence_module.pairformer_stack.layers.{d}", .{i}), 16, prefer_bf16);
+        }
+        const conf_plddt = try eng.loadLinear(store, "confidence_module.confidence_heads.to_plddt_logits", false, false);
+        const conf_pae_intra = try eng.loadLinear(store, "confidence_module.confidence_heads.to_pae_intra_logits", false, false);
+        const conf_pae_inter = try eng.loadLinear(store, "confidence_module.confidence_heads.to_pae_inter_logits", false, false);
+        const conf_pde_intra = try eng.loadLinear(store, "confidence_module.confidence_heads.to_pde_intra_logits", false, false);
+        const conf_pde_inter = try eng.loadLinear(store, "confidence_module.confidence_heads.to_pde_inter_logits", false, false);
+
+        return .{
+            .allocator = allocator,
+            .in_atom_encoder = in_atom_encoder,
+            .in_atom_enc_proj_z = in_atom_enc_proj_z,
+            .in_atom_layers = in_atom_layers,
+            .in_atom_to_token = in_atom_to_token,
+            .res_type_encoding = res_type_encoding,
+            .msa_profile_encoding = msa_profile_encoding,
+            .in_const_s_buf = in_const_s_buf,
+            .s_init_lin = s_init_lin,
+            .z_init_1 = z_init_1,
+            .z_init_2 = z_init_2,
+            .rel_pos_lin = rel_pos_lin,
+            .z_const_init_buf = z_const_init_buf,
+            .s_norm = s_norm,
+            .z_norm = z_norm,
+            .s_recycle = s_recycle,
+            .z_recycle = z_recycle,
+            .msa_proj = msa_proj,
+            .msa_s_proj = msa_s_proj,
+            .msa_layers = msa_layers,
+            .pairformer_layers = pairformer_layers,
+            .distogram_lin = distogram_lin,
+            .pw_init_norm = pw_init_norm,
+            .pw_init_lin = pw_init_lin,
+            .pw_transitions = pw_transitions,
+            .dc_atom_encoder = dc_atom_encoder,
+            .dc_atom_enc_proj_z = dc_atom_enc_proj_z,
+            .dc_atom_dec_proj_z = dc_atom_dec_proj_z,
+            .dc_token_proj_z = dc_token_proj_z,
+            .sc_norm_single = sc_norm_single,
+            .sc_single_embed = sc_single_embed,
+            .sc_fourier_w = sc_fourier_w,
+            .sc_fourier_b = sc_fourier_b,
+            .sc_norm_fourier = sc_norm_fourier,
+            .sc_fourier_to_single = sc_fourier_to_single,
+            .sc_transitions = sc_transitions,
+            .sm_r_to_q = sm_r_to_q,
+            .sm_atom_enc_layers = sm_atom_enc_layers,
+            .sm_atom_to_token = sm_atom_to_token,
+            .sm_s_to_a_norm = sm_s_to_a_norm,
+            .sm_s_to_a_lin = sm_s_to_a_lin,
+            .sm_token_layers = sm_token_layers,
+            .sm_a_norm = sm_a_norm,
+            .sm_a_to_q = sm_a_to_q,
+            .sm_atom_dec_layers = sm_atom_dec_layers,
+            .sm_pos_norm = sm_pos_norm,
+            .sm_pos_lin = sm_pos_lin,
+            .conf_s_inputs_norm = conf_s_inputs_norm,
+            .conf_s_norm = conf_s_norm,
+            .conf_s_input_to_s = conf_s_input_to_s,
+            .conf_z_norm = conf_z_norm,
+            .conf_rel_pos_lin = conf_rel_pos_lin,
+            .conf_z_const_buf = conf_z_const_buf,
+            .conf_s_to_z = conf_s_to_z,
+            .conf_s_to_z_t = conf_s_to_z_t,
+            .conf_s_to_z_p1 = conf_s_to_z_p1,
+            .conf_s_to_z_p2 = conf_s_to_z_p2,
+            .conf_s_to_z_pout = conf_s_to_z_pout,
+            .conf_boundaries = conf_boundaries,
+            .conf_dist_embed = conf_dist_embed,
+            .conf_pf_layers = conf_pf_layers,
+            .conf_plddt = conf_plddt,
+            .conf_pae_intra = conf_pae_intra,
+            .conf_pae_inter = conf_pae_inter,
+            .conf_pde_intra = conf_pde_intra,
+            .conf_pde_inter = conf_pde_inter,
+        };
+    }
+
+    pub fn deinit(self: *Boltz2) void {
+        self.in_atom_encoder.deinit();
+        self.in_atom_enc_proj_z.deinit();
+        for (self.in_atom_layers) |l| l.deinit();
+        self.allocator.free(self.in_atom_layers);
+        self.in_atom_to_token.deinit();
+        self.res_type_encoding.deinit();
+        self.msa_profile_encoding.deinit();
+        self.in_const_s_buf.deinit();
+        self.s_init_lin.deinit();
+        self.z_init_1.deinit();
+        self.z_init_2.deinit();
+        self.rel_pos_lin.deinit();
+        self.z_const_init_buf.deinit();
+        self.s_norm.deinit();
+        self.z_norm.deinit();
+        self.s_recycle.deinit();
+        self.z_recycle.deinit();
+        self.msa_proj.deinit();
+        self.msa_s_proj.deinit();
+        for (self.msa_layers) |l| l.deinit();
+        self.allocator.free(self.msa_layers);
+        for (self.pairformer_layers) |l| l.deinit();
+        self.allocator.free(self.pairformer_layers);
+        self.distogram_lin.deinit();
+        self.pw_init_norm.deinit();
+        self.pw_init_lin.deinit();
+        for (self.pw_transitions) |t| t.deinit();
+        self.dc_atom_encoder.deinit();
+        for (self.dc_atom_enc_proj_z) |p| p.deinit();
+        for (self.dc_atom_dec_proj_z) |p| p.deinit();
+        for (self.dc_token_proj_z) |p| p.deinit();
+        self.allocator.free(self.dc_token_proj_z);
+        self.sc_norm_single.deinit();
+        self.sc_single_embed.deinit();
+        self.allocator.free(self.sc_fourier_w);
+        self.allocator.free(self.sc_fourier_b);
+        self.sc_norm_fourier.deinit();
+        self.sc_fourier_to_single.deinit();
+        for (self.sc_transitions) |t| t.deinit();
+        self.sm_r_to_q.deinit();
+        for (self.sm_atom_enc_layers) |l| l.deinit();
+        self.allocator.free(self.sm_atom_enc_layers);
+        self.sm_atom_to_token.deinit();
+        self.sm_s_to_a_norm.deinit();
+        self.sm_s_to_a_lin.deinit();
+        for (self.sm_token_layers) |l| l.deinit();
+        self.allocator.free(self.sm_token_layers);
+        self.sm_a_norm.deinit();
+        self.sm_a_to_q.deinit();
+        for (self.sm_atom_dec_layers) |l| l.deinit();
+        self.allocator.free(self.sm_atom_dec_layers);
+        self.sm_pos_norm.deinit();
+        self.sm_pos_lin.deinit();
+        self.conf_s_inputs_norm.deinit();
+        self.conf_s_norm.deinit();
+        self.conf_s_input_to_s.deinit();
+        self.conf_z_norm.deinit();
+        self.conf_rel_pos_lin.deinit();
+        self.conf_z_const_buf.deinit();
+        self.conf_s_to_z.deinit();
+        self.conf_s_to_z_t.deinit();
+        self.conf_s_to_z_p1.deinit();
+        self.conf_s_to_z_p2.deinit();
+        self.conf_s_to_z_pout.deinit();
+        self.allocator.free(self.conf_boundaries);
+        self.conf_dist_embed.deinit();
+        for (self.conf_pf_layers) |l| l.deinit();
+        self.allocator.free(self.conf_pf_layers);
+        self.conf_plddt.deinit();
+        self.conf_pae_intra.deinit();
+        self.conf_pae_inter.deinit();
+        self.conf_pde_intra.deinit();
+        self.conf_pde_inter.deinit();
+    }
+
+    pub const TrunkOutput = struct {
+        s_inputs: metal.Buffer, // [T, 384]
+        s_init: metal.Buffer, // [T, 384]
+        z_init: metal.Buffer, // [T*T, 128]
+        rel_pos_enc: metal.Buffer, // [T*T, 128]
+        s_trunk: metal.Buffer, // [T, 384]
+        z_trunk: metal.Buffer, // [T*T, 128]
+        pdistogram: metal.Buffer, // [T*T, 64]
+
+        pub fn deinit(self: *TrunkOutput) void {
+            self.s_inputs.deinit();
+            self.s_init.deinit();
+            self.z_init.deinit();
+            self.rel_pos_enc.deinit();
+            self.s_trunk.deinit();
+            self.z_trunk.deinit();
+            self.pdistogram.deinit();
+        }
+    };
+
+    pub const DiffCond = struct {
+        q: metal.Buffer, // [N_pad, 128]
+        c: metal.Buffer, // [N_pad, 128]
+        atom_enc_bias: metal.Buffer, // [N_pad*128, 12]
+        atom_dec_bias: metal.Buffer, // [N_pad*128, 12]
+        token_trans_bias: metal.Buffer, // [T*T, 384] (24 * 16)
+
+        pub fn deinit(self: *DiffCond) void {
+            self.q.deinit();
+            self.c.deinit();
+            self.atom_enc_bias.deinit();
+            self.atom_dec_bias.deinit();
+            self.token_trans_bias.deinit();
+        }
+    };
+
+    /// Run InputEmbedder + Recycling Trunk (MSAModule + 64-block Pairformer) + Distogram.
+    pub fn runTrunk(self: *const Boltz2, eng: *gpu.Engine, inp: *const Boltz2Input, recycles: u32) !TrunkOutput {
+        const T = inp.n_tokens;
+        const TT = T * T;
+        const N_pad = inp.n_atoms_pad;
+        const NP128 = N_pad * window_k;
+        const S = inp.n_msa;
+
+        const s_inputs = try eng.allocF32(@as(usize, T) * token_s);
+        errdefer s_inputs.deinit();
+        const s_init = try eng.allocF32(@as(usize, T) * token_s);
+        errdefer s_init.deinit();
+        const z_init = try eng.allocF32(@as(usize, TT) * token_z);
+        errdefer z_init.deinit();
+        const rel_pos_enc = try eng.allocF32(@as(usize, TT) * token_z);
+        errdefer rel_pos_enc.deinit();
+        const s_trunk = try eng.allocF32(@as(usize, T) * token_s);
+        errdefer s_trunk.deinit();
+        const z_trunk = try eng.allocF32(@as(usize, TT) * token_z);
+        errdefer z_trunk.deinit();
+        const pdistogram = try eng.allocF32(@as(usize, TT) * 64);
+        errdefer pdistogram.deinit();
+
+        // 1. InputEmbedder + z_init
+        {
+            const q_at = try eng.allocF32(@as(usize, N_pad) * atom_s);
+            defer q_at.deinit();
+            const c_at = try eng.allocF32(@as(usize, N_pad) * atom_s);
+            defer c_at.deinit();
+            const p_at = try eng.allocF32(@as(usize, NP128) * atom_z);
+            defer p_at.deinit();
+            const c_tmp = try eng.allocF32(@as(usize, N_pad) * atom_s);
+            defer c_tmp.deinit();
+            const cq_tmp = try eng.allocF32(@as(usize, N_pad) * atom_z);
+            defer cq_tmp.deinit();
+            const ck_tmp = try eng.allocF32(@as(usize, N_pad) * atom_z);
+            defer ck_tmp.deinit();
+            const p_tmp1 = try eng.allocF32(@as(usize, NP128) * atom_z);
+            defer p_tmp1.deinit();
+            const p_tmp2 = try eng.allocF32(@as(usize, NP128) * atom_z);
+            defer p_tmp2.deinit();
+            const bias_in = try eng.allocF32(@as(usize, NP128) * 12);
+            defer bias_in.deinit();
+            const q2a = try eng.allocF32(@as(usize, N_pad) * token_s);
+            defer q2a.deinit();
+            const z1 = try eng.allocF32(@as(usize, T) * token_z);
+            defer z1.deinit();
+            const z2 = try eng.allocF32(@as(usize, T) * token_z);
+            defer z2.deinit();
+            var at_sc = try DiffLayerScratch.init(eng, N_pad, atom_s);
+            defer at_sc.deinit();
+
+            const cb = try eng.dev.commandBuffer(&eng.diag);
+            const enc = try cb.encoder(&eng.diag);
+
+            self.in_atom_encoder.forward(
+                eng,
+                &enc,
+                inp,
+                null,
+                null,
+                q_at,
+                c_at,
+                p_at,
+                c_tmp,
+                cq_tmp,
+                ck_tmp,
+                p_tmp1,
+                p_tmp2,
+                null,
+                null,
+                null,
+                null,
+            );
+            self.in_atom_enc_proj_z.norm.forward(eng, &enc, p_at, p_tmp1, NP128, atom_z);
+            eng.linear(&enc, p_tmp1, self.in_atom_enc_proj_z.lin, bias_in, NP128);
+            for (self.in_atom_layers, 0..) |layer, li| {
+                layer.forwardWindowedAtom(eng, &enc, q_at, c_at, bias_in, inp.atom_mask_buf, N_pad, 12, @intCast(li * 4), &at_sc);
+            }
+            eng.linear(&enc, q_at, self.in_atom_to_token, q2a, N_pad);
+            eng.reluInplace(&enc, q2a, N_pad * token_s);
+            eng.poolTokens(&enc, q2a, inp.pool_idx_buf, inp.pool_w_buf, s_inputs, T, inp.max_atoms_per_token, token_s);
+
+            eng.gemmNT(&enc, inp.res_type_oh_buf, self.res_type_encoding.w, null, s_inputs, T, token_s, num_tokens, true);
+            eng.gemmNT(&enc, inp.msa_profile_buf, self.msa_profile_encoding.w, null, s_inputs, T, token_s, num_tokens + 1, true);
+            eng.addBroadcastRows(&enc, s_inputs, self.in_const_s_buf, T, token_s, 1);
+
+            eng.linear(&enc, s_inputs, self.s_init_lin, s_init, T);
+            eng.linear(&enc, inp.rel_pos_feats_buf, self.rel_pos_lin, rel_pos_enc, TT);
+            eng.copyCols(&enc, rel_pos_enc, z_init, TT, token_z, token_z, 0, token_z, 0);
+            eng.linear(&enc, s_inputs, self.z_init_1, z1, T);
+            eng.linear(&enc, s_inputs, self.z_init_2, z2, T);
+            eng.pairOuterAddPair(&enc, z_init, z1, z2, T, token_z);
+            eng.pairAddConst(&enc, z_init, self.z_const_init_buf, T, token_z);
+
+            enc.end();
+            cb.commit();
+            try cb.wait(&eng.diag);
+        }
+
+        // 2. Recycling passes
+        @memset(s_trunk.slice(f32), 0.0);
+        @memset(z_trunk.slice(f32), 0.0);
+
+        var pf_sc = try pf.Scratch.init(eng, T, token_s, token_z, 16, 4, 32);
+        defer pf_sc.deinit();
+
+        // MSA scratch buffers
+        const ST = S * T;
+        const m_buf = try eng.allocF32(@as(usize, ST) * msa_s);
+        defer m_buf.deinit();
+        const m_norm = try eng.allocF32(@as(usize, ST) * msa_s);
+        defer m_norm.deinit();
+        const m_s_proj = try eng.allocF32(@as(usize, T) * msa_s);
+        defer m_s_proj.deinit();
+        const pwa_v = try eng.allocF32(@as(usize, ST) * 256);
+        defer pwa_v.deinit();
+        const pwa_g = try eng.allocF32(@as(usize, ST) * 256);
+        defer pwa_g.deinit();
+        const pwa_o = try eng.allocF32(@as(usize, ST) * 256);
+        defer pwa_o.deinit();
+        const pwa_w = try eng.allocF32(@as(usize, TT) * 8);
+        defer pwa_w.deinit();
+        const m_tr_h1 = try eng.allocF32(@as(usize, ST) * 4 * msa_s);
+        defer m_tr_h1.deinit();
+        const m_tr_h2 = try eng.allocF32(@as(usize, ST) * 4 * msa_s);
+        defer m_tr_h2.deinit();
+        const opm_a = try eng.allocF32(@as(usize, ST) * 32);
+        defer opm_a.deinit();
+        const opm_b = try eng.allocF32(@as(usize, ST) * 32);
+        defer opm_b.deinit();
+        const opm_out = try eng.allocF32(@as(usize, TT) * 1024);
+        defer opm_out.deinit();
+        const z_msa = try eng.allocF32(@as(usize, TT) * token_z);
+        defer z_msa.deinit();
+        const opm_proj_tmp = try eng.allocF32(@as(usize, TT) * token_z);
+        defer opm_proj_tmp.deinit();
+
+        for (0..(recycles + 1)) |_| {
+            const pool = metal.AutoreleasePool.push();
+            defer pool.pop();
+
+            // Recycle + MSA pass
+            {
+                const cb = try eng.dev.commandBuffer(&eng.diag);
+                const enc = try cb.encoder(&eng.diag);
+
+                self.s_norm.forward(eng, &enc, s_trunk, pf_sc.s_norm, T, token_s);
+                eng.copyCols(&enc, s_init, s_trunk, T, token_s, token_s, 0, token_s, 0);
+                eng.gemmNT(&enc, pf_sc.s_norm, self.s_recycle.w, null, s_trunk, T, token_s, token_s, true);
+
+                self.z_norm.forward(eng, &enc, z_trunk, pf_sc.z_norm, TT, token_z);
+                eng.copyCols(&enc, z_init, z_trunk, TT, token_z, token_z, 0, token_z, 0);
+                eng.gemmNT(&enc, pf_sc.z_norm, self.z_recycle.w, null, z_trunk, TT, token_z, token_z, true);
+
+                // MSAModule operates on a copy z_msa, then boltz2.py does `z = z + z_msa`!
+                eng.copyCols(&enc, z_trunk, z_msa, TT, token_z, token_z, 0, token_z, 0);
+                eng.linear(&enc, inp.msa_feats_buf, self.msa_proj, m_buf, ST);
+                eng.linear(&enc, s_inputs, self.msa_s_proj, m_s_proj, T);
+                eng.addBroadcastRows(&enc, m_buf, m_s_proj, ST, msa_s, T);
+
+                for (self.msa_layers) |ml| {
+                    // PairWeightedAveraging
+                    ml.pwa.norm_m.forward(eng, &enc, m_buf, m_norm, ST, msa_s);
+                    ml.pwa.norm_z.forward(eng, &enc, z_msa, pf_sc.z_norm, TT, token_z);
+                    eng.linear(&enc, m_norm, ml.pwa.proj_m, pwa_v, ST);
+                    eng.linear(&enc, m_norm, ml.pwa.proj_g, pwa_g, ST);
+                    eng.linear(&enc, pf_sc.z_norm, ml.pwa.proj_z, pwa_w, TT);
+                    eng.pairSoftmaxJ(&enc, pwa_w, T, 8);
+                    eng.msaPairAvg(&enc, pwa_v, pwa_g, pwa_w, pwa_o, S, T, 8, 32);
+                    eng.gemmNT(&enc, pwa_o, ml.pwa.proj_o.w, null, m_buf, ST, msa_s, 256, true);
+
+                    // MSA Transition
+                    ml.msa_transition.forwardAdd(eng, &enc, m_buf, ST, m_norm, m_tr_h1, m_tr_h2);
+
+                    // OuterProductMean (has bias!)
+                    ml.opm.norm.forward(eng, &enc, m_buf, m_norm, ST, msa_s);
+                    eng.linear(&enc, m_norm, ml.opm.proj_a, opm_a, ST);
+                    eng.linear(&enc, m_norm, ml.opm.proj_b, opm_b, ST);
+                    eng.outerProductMean(&enc, opm_a, opm_b, inp.msa_mask_buf, opm_out, S, T, 32);
+                    eng.linear(&enc, opm_out, ml.opm.proj_o, opm_proj_tmp, TT);
+                    eng.addScaled(&enc, z_msa, opm_proj_tmp, TT * token_z, 1.0);
+
+                    // PairformerNoSeqLayer
+                    ml.pair.forward(eng, &enc, z_msa, T, &pf_sc);
+                }
+                eng.addScaled(&enc, z_trunk, z_msa, TT * token_z, 1.0);
+
+                enc.end();
+                cb.commit();
+                try cb.wait(&eng.diag);
+            }
+
+            // 64 Pairformer blocks (chunk command buffers by 8 blocks to stay responsive on large T)
+            var bi: usize = 0;
+            while (bi < self.pairformer_layers.len) : (bi += 8) {
+                const bend = @min(bi + 8, self.pairformer_layers.len);
+                const cb = try eng.dev.commandBuffer(&eng.diag);
+                const enc = try cb.encoder(&eng.diag);
+                for (self.pairformer_layers[bi..bend]) |layer| {
+                    layer.forward(eng, &enc, s_trunk, z_trunk, T, &pf_sc);
+                }
+                enc.end();
+                cb.commit();
+                try cb.wait(&eng.diag);
+            }
+        }
+
+        // 3. Distogram: linear(z + z^T)
+        {
+            const cb = try eng.dev.commandBuffer(&eng.diag);
+            const enc = try cb.encoder(&eng.diag);
+            eng.pairSymAdd(&enc, z_trunk, pf_sc.z_tmp1, T, token_z);
+            eng.linear(&enc, pf_sc.z_tmp1, self.distogram_lin, pdistogram, TT);
+            enc.end();
+            cb.commit();
+            try cb.wait(&eng.diag);
+        }
+
+        return .{
+            .s_inputs = s_inputs,
+            .s_init = s_init,
+            .z_init = z_init,
+            .rel_pos_enc = rel_pos_enc,
+            .s_trunk = s_trunk,
+            .z_trunk = z_trunk,
+            .pdistogram = pdistogram,
+        };
+    }
+
+    /// Precompute DiffusionConditioning tensors once per target (reused across all 200 steps & samples).
+    pub fn runDiffusionConditioning(
+        self: *const Boltz2,
+        eng: *gpu.Engine,
+        inp: *const Boltz2Input,
+        trunk: *const TrunkOutput,
+    ) !DiffCond {
+        const T = inp.n_tokens;
+        const TT = T * T;
+        const N_pad = inp.n_atoms_pad;
+        const NP128 = N_pad * window_k;
+
+        const q = try eng.allocF32(@as(usize, N_pad) * atom_s);
+        errdefer q.deinit();
+        const c = try eng.allocF32(@as(usize, N_pad) * atom_s);
+        errdefer c.deinit();
+        const atom_enc_bias = try eng.allocF32(@as(usize, NP128) * 12);
+        errdefer atom_enc_bias.deinit();
+        const atom_dec_bias = try eng.allocF32(@as(usize, NP128) * 12);
+        errdefer atom_dec_bias.deinit();
+        const token_trans_bias = try eng.allocF32(@as(usize, TT) * (24 * 16));
+        errdefer token_trans_bias.deinit();
+
+        // Scratch
+        const z_cat = try eng.allocF32(@as(usize, TT) * 2 * token_z);
+        defer z_cat.deinit();
+        const z_cat_n = try eng.allocF32(@as(usize, TT) * 2 * token_z);
+        defer z_cat_n.deinit();
+        const z_cond = try eng.allocF32(@as(usize, TT) * token_z);
+        defer z_cond.deinit();
+        const z_norm = try eng.allocF32(@as(usize, TT) * token_z);
+        defer z_norm.deinit();
+        const z_h1 = try eng.allocF32(@as(usize, TT) * 2 * token_z);
+        defer z_h1.deinit();
+        const z_h2 = try eng.allocF32(@as(usize, TT) * 2 * token_z);
+        defer z_h2.deinit();
+        const p_at = try eng.allocF32(@as(usize, NP128) * atom_z);
+        defer p_at.deinit();
+        const c_tmp = try eng.allocF32(@as(usize, N_pad) * atom_s);
+        defer c_tmp.deinit();
+        const cq_tmp = try eng.allocF32(@as(usize, N_pad) * atom_z);
+        defer cq_tmp.deinit();
+        const ck_tmp = try eng.allocF32(@as(usize, N_pad) * atom_z);
+        defer ck_tmp.deinit();
+        const p_tmp1 = try eng.allocF32(@as(usize, NP128) * atom_z);
+        defer p_tmp1.deinit();
+        const p_tmp2 = try eng.allocF32(@as(usize, NP128) * atom_z);
+        defer p_tmp2.deinit();
+        const s_tmp = try eng.allocF32(@as(usize, T) * token_s);
+        defer s_tmp.deinit();
+        const s2c_tmp = try eng.allocF32(@as(usize, T) * atom_s);
+        defer s2c_tmp.deinit();
+        const z2p_tmp = try eng.allocF32(@as(usize, TT) * atom_z);
+        defer z2p_tmp.deinit();
+        const bias_slice_at = try eng.allocF32(@as(usize, NP128) * 4);
+        defer bias_slice_at.deinit();
+        const bias_slice_tok = try eng.allocF32(@as(usize, TT) * 16);
+        defer bias_slice_tok.deinit();
+
+        const cb = try eng.dev.commandBuffer(&eng.diag);
+        const enc = try cb.encoder(&eng.diag);
+
+        // PairwiseConditioning: cat([z_trunk, rel_pos_enc]) -> LN -> Linear -> 2 Transitions
+        eng.copyCols(&enc, trunk.z_trunk, z_cat, TT, token_z, token_z, 0, 2 * token_z, 0);
+        eng.copyCols(&enc, trunk.rel_pos_enc, z_cat, TT, token_z, token_z, 0, 2 * token_z, token_z);
+        self.pw_init_norm.forward(eng, &enc, z_cat, z_cat_n, TT, 2 * token_z);
+        eng.linear(&enc, z_cat_n, self.pw_init_lin, z_cond, TT);
+        for (self.pw_transitions) |tr| {
+            tr.forwardAdd(eng, &enc, z_cond, TT, z_norm, z_h1, z_h2);
+        }
+
+        // AtomEncoder(structure_prediction=True)
+        self.dc_atom_encoder.forward(
+            eng,
+            &enc,
+            inp,
+            trunk.s_trunk,
+            z_cond,
+            q,
+            c,
+            p_at,
+            c_tmp,
+            cq_tmp,
+            ck_tmp,
+            p_tmp1,
+            p_tmp2,
+            s_tmp,
+            s2c_tmp,
+            z_norm,
+            z2p_tmp,
+        );
+
+        // Precompute atom_enc_bias [NP128, 12], atom_dec_bias [NP128, 12], token_trans_bias [TT, 384]
+        for (self.dc_atom_enc_proj_z, 0..) |pz, li| {
+            pz.norm.forward(eng, &enc, p_at, p_tmp1, NP128, atom_z);
+            eng.linear(&enc, p_tmp1, pz.lin, bias_slice_at, NP128);
+            eng.copyCols(&enc, bias_slice_at, atom_enc_bias, NP128, 4, 4, 0, 12, @intCast(li * 4));
+        }
+        for (self.dc_atom_dec_proj_z, 0..) |pz, li| {
+            pz.norm.forward(eng, &enc, p_at, p_tmp1, NP128, atom_z);
+            eng.linear(&enc, p_tmp1, pz.lin, bias_slice_at, NP128);
+            eng.copyCols(&enc, bias_slice_at, atom_dec_bias, NP128, 4, 4, 0, 12, @intCast(li * 4));
+        }
+        for (self.dc_token_proj_z, 0..) |pz, li| {
+            pz.norm.forward(eng, &enc, z_cond, z_norm, TT, token_z);
+            eng.linear(&enc, z_norm, pz.lin, bias_slice_tok, TT);
+            eng.copyCols(&enc, bias_slice_tok, token_trans_bias, TT, 16, 16, 0, 24 * 16, @intCast(li * 16));
+        }
+
+        enc.end();
+        cb.commit();
+        try cb.wait(&eng.diag);
+
+        return .{
+            .q = q,
+            .c = c,
+            .atom_enc_bias = atom_enc_bias,
+            .atom_dec_bias = atom_dec_bias,
+            .token_trans_bias = token_trans_bias,
+        };
+    }
+
+    pub const DiffusionScratch = struct {
+        s_cat: metal.Buffer, // [T, 768]
+        s_base: metal.Buffer, // [T, 768] = single_embed(norm_single(s_cat))
+        s_cond: metal.Buffer, // [T, 768]
+        s_norm_tmp: metal.Buffer, // [T, 768]
+        s_h1: metal.Buffer, // [T, 1536]
+        s_h2: metal.Buffer, // [T, 1536]
+        fourier_in: metal.Buffer, // [1, 256]
+        fourier_norm: metal.Buffer, // [1, 256]
+        fourier_s: metal.Buffer, // [1, 768]
+        r_in: metal.Buffer, // [N_pad, 3]
+        q_cur: metal.Buffer, // [N_pad, 128]
+        q_skip: metal.Buffer, // [N_pad, 128]
+        q_to_a: metal.Buffer, // [N_pad, 768]
+        a_tok: metal.Buffer, // [T, 768]
+        a_norm_out: metal.Buffer, // [T, 768]
+        a_to_q: metal.Buffer, // [T, 128]
+        r_upd: metal.Buffer, // [N_pad, 3]
+        at_sc: DiffLayerScratch,
+        tok_sc: DiffLayerScratch,
+
+        pub fn init(eng: *gpu.Engine, T: u32, N_pad: u32) !DiffusionScratch {
+            const d2 = 2 * token_s; // 768
+            return .{
+                .s_cat = try eng.allocF32(@as(usize, T) * d2),
+                .s_base = try eng.allocF32(@as(usize, T) * d2),
+                .s_cond = try eng.allocF32(@as(usize, T) * d2),
+                .s_norm_tmp = try eng.allocF32(@as(usize, T) * d2),
+                .s_h1 = try eng.allocF32(@as(usize, T) * 2 * d2),
+                .s_h2 = try eng.allocF32(@as(usize, T) * 2 * d2),
+                .fourier_in = try eng.allocF32(256),
+                .fourier_norm = try eng.allocF32(256),
+                .fourier_s = try eng.allocF32(d2),
+                .r_in = try eng.allocF32(@as(usize, N_pad) * 3),
+                .q_cur = try eng.allocF32(@as(usize, N_pad) * atom_s),
+                .q_skip = try eng.allocF32(@as(usize, N_pad) * atom_s),
+                .q_to_a = try eng.allocF32(@as(usize, N_pad) * d2),
+                .a_tok = try eng.allocF32(@as(usize, T) * d2),
+                .a_norm_out = try eng.allocF32(@as(usize, T) * d2),
+                .a_to_q = try eng.allocF32(@as(usize, T) * atom_s),
+                .r_upd = try eng.allocF32(@as(usize, N_pad) * 3),
+                .at_sc = try DiffLayerScratch.init(eng, N_pad, atom_s),
+                .tok_sc = try DiffLayerScratch.init(eng, T, d2),
+            };
+        }
+
+        pub fn deinit(self: *DiffusionScratch) void {
+            self.s_cat.deinit();
+            self.s_base.deinit();
+            self.s_cond.deinit();
+            self.s_norm_tmp.deinit();
+            self.s_h1.deinit();
+            self.s_h2.deinit();
+            self.fourier_in.deinit();
+            self.fourier_norm.deinit();
+            self.fourier_s.deinit();
+            self.r_in.deinit();
+            self.q_cur.deinit();
+            self.q_skip.deinit();
+            self.q_to_a.deinit();
+            self.a_tok.deinit();
+            self.a_norm_out.deinit();
+            self.a_to_q.deinit();
+            self.r_upd.deinit();
+            self.at_sc.deinit();
+            self.tok_sc.deinit();
+        }
+    };
+
+    /// Precompute `s_base = single_embed(norm_single([s_trunk, s_inputs]))` once before sampling.
+    pub fn prepareSingleBase(
+        self: *const Boltz2,
+        eng: *gpu.Engine,
+        trunk: *const TrunkOutput,
+        dsc: *const DiffusionScratch,
+        T: u32,
+    ) !void {
+        const d2 = 2 * token_s;
+        const cb = try eng.dev.commandBuffer(&eng.diag);
+        const enc = try cb.encoder(&eng.diag);
+        eng.copyCols(&enc, trunk.s_trunk, dsc.s_cat, T, token_s, token_s, 0, d2, 0);
+        eng.copyCols(&enc, trunk.s_inputs, dsc.s_cat, T, token_s, token_s, 0, d2, token_s);
+        self.sc_norm_single.forward(eng, &enc, dsc.s_cat, dsc.s_norm_tmp, T, d2);
+        eng.linear(&enc, dsc.s_norm_tmp, self.sc_single_embed, dsc.s_base, T);
+        enc.end();
+        cb.commit();
+        try cb.wait(&eng.diag);
+    }
+
+    /// Single preconditioned denoiser evaluation: `r_noisy [N_pad, 3], sigma -> denoised_out [N_pad, 3]`.
+    pub fn denoiseStep(
+        self: *const Boltz2,
+        eng: *gpu.Engine,
+        inp: *const Boltz2Input,
+        dc: *const DiffCond,
+        dsc: *const DiffusionScratch,
+        r_noisy: []const f32,
+        sigma: f32,
+        denoised_out: []f32,
+    ) !void {
+        const pool = metal.AutoreleasePool.push();
+        defer pool.pop();
+
+        const T = inp.n_tokens;
+        const N_pad = inp.n_atoms_pad;
+        const d2 = 2 * token_s;
+
+        const sd2 = sigma_data * sigma_data;
+        const s2 = sigma * sigma;
+        const c_in: f32 = 1.0 / @sqrt(s2 + sd2);
+        const c_skip: f32 = sd2 / (s2 + sd2);
+        const c_out: f32 = sigma * sigma_data / @sqrt(sd2 + s2);
+        const c_noise: f32 = 0.25 * @log(@max(sigma / sigma_data, 1e-20));
+
+        // Write r_in = c_in * r_noisy and Fourier(c_noise)
+        const r_in_s = dsc.r_in.slice(f32);
+        for (0..(@as(usize, N_pad) * 3)) |i| r_in_s[i] = r_noisy[i] * c_in;
+
+        const fin = dsc.fourier_in.slice(f32);
+        for (0..256) |i| {
+            fin[i] = @cos(2.0 * std.math.pi * (self.sc_fourier_w[i] * c_noise + self.sc_fourier_b[i]));
+        }
+
+        const cb = try eng.dev.commandBuffer(&eng.diag);
+        const enc = try cb.encoder(&eng.diag);
+
+        // 1. SingleConditioning
+        self.sc_norm_fourier.forward(eng, &enc, dsc.fourier_in, dsc.fourier_norm, 1, 256);
+        eng.linear(&enc, dsc.fourier_norm, self.sc_fourier_to_single, dsc.fourier_s, 1);
+        eng.copyCols(&enc, dsc.s_base, dsc.s_cond, T, d2, d2, 0, d2, 0);
+        eng.addBroadcastRows(&enc, dsc.s_cond, dsc.fourier_s, T, d2, 1);
+        for (self.sc_transitions) |tr| {
+            tr.forwardAdd(eng, &enc, dsc.s_cond, T, dsc.s_norm_tmp, dsc.s_h1, dsc.s_h2);
+        }
+
+        // 2. AtomAttentionEncoder
+        eng.copyCols(&enc, dc.q, dsc.q_cur, N_pad, atom_s, atom_s, 0, atom_s, 0);
+        eng.gemmNT(&enc, dsc.r_in, self.sm_r_to_q.w, null, dsc.q_cur, N_pad, atom_s, 3, true);
+        for (self.sm_atom_enc_layers, 0..) |layer, li| {
+            layer.forwardWindowedAtom(eng, &enc, dsc.q_cur, dc.c, dc.atom_enc_bias, inp.atom_mask_buf, N_pad, 12, @intCast(li * 4), &dsc.at_sc);
+        }
+        eng.copyCols(&enc, dsc.q_cur, dsc.q_skip, N_pad, atom_s, atom_s, 0, atom_s, 0);
+        eng.linear(&enc, dsc.q_cur, self.sm_atom_to_token, dsc.q_to_a, N_pad);
+        eng.reluInplace(&enc, dsc.q_to_a, N_pad * d2);
+        eng.poolTokens(&enc, dsc.q_to_a, inp.pool_idx_buf, inp.pool_w_buf, dsc.a_tok, T, inp.max_atoms_per_token, d2);
+
+        // 3. TokenTransformer (24 layers)
+        self.sm_s_to_a_norm.forward(eng, &enc, dsc.s_cond, dsc.s_norm_tmp, T, d2);
+        eng.gemmNT(&enc, dsc.s_norm_tmp, self.sm_s_to_a_lin.w, null, dsc.a_tok, T, d2, d2, true);
+        for (self.sm_token_layers, 0..) |layer, li| {
+            layer.forwardGlobalToken(eng, &enc, dsc.a_tok, dsc.s_cond, dc.token_trans_bias, T, 24 * 16, @intCast(li * 16), &dsc.tok_sc);
+        }
+        self.sm_a_norm.forward(eng, &enc, dsc.a_tok, dsc.a_norm_out, T, d2);
+
+        // 4. AtomAttentionDecoder
+        eng.linear(&enc, dsc.a_norm_out, self.sm_a_to_q, dsc.a_to_q, T);
+        eng.copyCols(&enc, dsc.q_skip, dsc.q_cur, N_pad, atom_s, atom_s, 0, atom_s, 0);
+        eng.gatherAddMasked(&enc, dsc.q_cur, dsc.a_to_q, inp.atom_tok_buf, inp.atom_mask_buf, N_pad, atom_s);
+        for (self.sm_atom_dec_layers, 0..) |layer, li| {
+            layer.forwardWindowedAtom(eng, &enc, dsc.q_cur, dc.c, dc.atom_dec_bias, inp.atom_mask_buf, N_pad, 12, @intCast(li * 4), &dsc.at_sc);
+        }
+        self.sm_pos_norm.forward(eng, &enc, dsc.q_cur, dsc.at_sc.tmp1, N_pad, atom_s);
+        eng.linear(&enc, dsc.at_sc.tmp1, self.sm_pos_lin, dsc.r_upd, N_pad);
+
+        enc.end();
+        cb.commit();
+        try cb.wait(&eng.diag);
+
+        const r_upd = dsc.r_upd.slice(f32);
+        for (0..(@as(usize, N_pad) * 3)) |i| {
+            denoised_out[i] = c_skip * r_noisy[i] + c_out * r_upd[i];
+        }
+    }
+
+    /// Full Boltz-2 EDM reverse diffusion sampling (`num_steps` steps, default 200).
+    /// Returns owned `[N_pad * 3]` coordinates in Angstroms (first `N_real` atoms are real).
+    pub fn sample(
+        self: *const Boltz2,
+        eng: *gpu.Engine,
+        inp: *const Boltz2Input,
+        trunk: *const TrunkOutput,
+        dc: *const DiffCond,
+        num_steps: u32,
+        seed: u64,
+        noise_scale: f32,
+        step_scale: f32,
+    ) ![]f32 {
+        const T = inp.n_tokens;
+        const N_pad = inp.n_atoms_pad;
+        const N3: usize = @as(usize, N_pad) * 3;
+
+        var dsc = try DiffusionScratch.init(eng, T, N_pad);
+        defer dsc.deinit();
+        try self.prepareSingleBase(eng, trunk, &dsc, T);
+
+        // EDM sigma schedule
+        const sigmas = try self.allocator.alloc(f32, num_steps + 1);
+        defer self.allocator.free(sigmas);
+        const inv_rho: f32 = 1.0 / rho_sched;
+        const smax_ir = std.math.pow(f32, sigma_max, inv_rho);
+        const smin_ir = std.math.pow(f32, sigma_min, inv_rho);
+        const denom: f32 = @floatFromInt(@max(num_steps - 1, 1));
+        for (0..num_steps) |si| {
+            const frac = @as(f32, @floatFromInt(si)) / denom;
+            sigmas[si] = sigma_data * std.math.pow(f32, smax_ir + frac * (smin_ir - smax_ir), rho_sched);
+        }
+        sigmas[num_steps] = 0.0;
+
+        var prng = std.Random.DefaultPrng.init(seed);
+        const rng = prng.random();
+
+        const coords = try self.allocator.alloc(f32, N3);
+        errdefer self.allocator.free(coords);
+        const noisy = try self.allocator.alloc(f32, N3);
+        defer self.allocator.free(noisy);
+        const denoised = try self.allocator.alloc(f32, N3);
+        defer self.allocator.free(denoised);
+        const aligned = try self.allocator.alloc(f32, N3);
+        defer self.allocator.free(aligned);
+
+        for (coords) |*c| c.* = sigmas[0] * rng.floatNorm(f32);
+        const atom_mask = inp.atom_mask_buf.slice(f32)[0..N_pad];
+
+        for (0..num_steps) |step| {
+            const sigma_tm = sigmas[step];
+            const sigma_t = sigmas[step + 1];
+            const gamma: f32 = if (sigma_t > gamma_min) gamma_0 else 0.0;
+
+            // Center over all N_pad coords (matching diffusionv2.py line 354) + random SO(3) rotation + translation
+            centerAndAugment(coords, N_pad, rng);
+
+            const t_hat = sigma_tm * (1.0 + gamma);
+            const noise_var = noise_scale * noise_scale * @max(t_hat * t_hat - sigma_tm * sigma_tm, 0.0);
+            const noise_std = @sqrt(noise_var);
+            for (0..N3) |i| {
+                noisy[i] = coords[i] + noise_std * rng.floatNorm(f32);
+            }
+
+            try self.denoiseStep(eng, inp, dc, &dsc, noisy, t_hat, denoised);
+
+            // alignment_reverse_diff = true: align `noisy` onto `denoised` over real atoms
+            weightedRigidAlign(noisy, denoised, atom_mask, N_pad, aligned);
+
+            const dt_scale = step_scale * (sigma_t - t_hat) / t_hat;
+            for (0..N3) |i| {
+                coords[i] = aligned[i] + dt_scale * (aligned[i] - denoised[i]);
+            }
+        }
+
+        // Center final output on real atoms
+        var mean: [3]f64 = .{ 0, 0, 0 };
+        for (0..inp.n_atoms_real) |i| {
+            mean[0] += coords[i * 3 + 0];
+            mean[1] += coords[i * 3 + 1];
+            mean[2] += coords[i * 3 + 2];
+        }
+        const inv_nr: f64 = 1.0 / @as(f64, @floatFromInt(inp.n_atoms_real));
+        for (0..inp.n_atoms_real) |i| {
+            coords[i * 3 + 0] -= @floatCast(mean[0] * inv_nr);
+            coords[i * 3 + 1] -= @floatCast(mean[1] * inv_nr);
+            coords[i * 3 + 2] -= @floatCast(mean[2] * inv_nr);
+        }
+
+        return coords;
+    }
+
+    /// Run Boltz-2 ConfidenceModule (8-block Pairformer + separate intra/inter heads) on predicted coordinates.
+    pub fn runConfidence(
+        self: *const Boltz2,
+        eng: *gpu.Engine,
+        inp: *const Boltz2Input,
+        trunk: *const TrunkOutput,
+        coords: []const f32,
+    ) !ConfidenceResult {
+        const pool = metal.AutoreleasePool.push();
+        defer pool.pop();
+
+        const T = inp.n_tokens;
+        const TT = T * T;
+
+        // Compute pairwise distances between token representative atoms (CB / CA)
+        const dist_bins_buf = try eng.allocU32(TT);
+        defer dist_bins_buf.deinit();
+        const rep_dists = try self.allocator.alloc(f32, TT);
+        defer self.allocator.free(rep_dists);
+        const db = dist_bins_buf.slice(u32);
+        for (0..T) |i| {
+            const ai = inp.token_to_rep_atom[i];
+            const xi = coords[ai * 3 + 0];
+            const yi = coords[ai * 3 + 1];
+            const zi = coords[ai * 3 + 2];
+            for (0..T) |j| {
+                const aj = inp.token_to_rep_atom[j];
+                const dx = xi - coords[aj * 3 + 0];
+                const dy = yi - coords[aj * 3 + 1];
+                const dz = zi - coords[aj * 3 + 2];
+                const d = @sqrt(dx * dx + dy * dy + dz * dz);
+                rep_dists[i * T + j] = d;
+                var bin: u32 = 0;
+                for (self.conf_boundaries) |bnd| {
+                    if (d > bnd) bin += 1;
+                }
+                db[i * T + j] = bin;
+            }
+        }
+
+        const s_in_n = try eng.allocF32(@as(usize, T) * token_s);
+        defer s_in_n.deinit();
+        const s_c = try eng.allocF32(@as(usize, T) * token_s);
+        defer s_c.deinit();
+        const z_c = try eng.allocF32(@as(usize, TT) * token_z);
+        defer z_c.deinit();
+        const s2z_1 = try eng.allocF32(@as(usize, T) * token_z);
+        defer s2z_1.deinit();
+        const s2z_2 = try eng.allocF32(@as(usize, T) * token_z);
+        defer s2z_2.deinit();
+        var pf_sc = try pf.Scratch.init(eng, T, token_s, token_z, 16, 4, 32);
+        defer pf_sc.deinit();
+
+        const plddt_logits_buf = try eng.allocF32(@as(usize, T) * 50);
+        defer plddt_logits_buf.deinit();
+        const pae_intra_buf = try eng.allocF32(@as(usize, TT) * 64);
+        defer pae_intra_buf.deinit();
+        const pae_inter_buf = try eng.allocF32(@as(usize, TT) * 64);
+        defer pae_inter_buf.deinit();
+        const pde_intra_buf = try eng.allocF32(@as(usize, TT) * 64);
+        defer pde_intra_buf.deinit();
+        const pde_inter_buf = try eng.allocF32(@as(usize, TT) * 64);
+        defer pde_inter_buf.deinit();
+
+        {
+            const cb = try eng.dev.commandBuffer(&eng.diag);
+            const enc = try cb.encoder(&eng.diag);
+
+            self.conf_s_inputs_norm.forward(eng, &enc, trunk.s_inputs, s_in_n, T, token_s);
+            self.conf_s_norm.forward(eng, &enc, trunk.s_trunk, s_c, T, token_s);
+            eng.gemmNT(&enc, s_in_n, self.conf_s_input_to_s.w, null, s_c, T, token_s, token_s, true);
+
+            self.conf_z_norm.forward(eng, &enc, trunk.z_trunk, z_c, TT, token_z);
+            eng.gemmNT(&enc, inp.rel_pos_feats_buf, self.conf_rel_pos_lin.w, null, z_c, TT, token_z, 139, true);
+            eng.pairAddConst(&enc, z_c, self.conf_z_const_buf, T, token_z);
+
+            eng.linear(&enc, s_in_n, self.conf_s_to_z, s2z_1, T);
+            eng.linear(&enc, s_in_n, self.conf_s_to_z_t, s2z_2, T);
+            eng.pairOuterAddPair(&enc, z_c, s2z_1, s2z_2, T, token_z);
+
+            eng.linear(&enc, s_in_n, self.conf_s_to_z_p1, s2z_1, T);
+            eng.linear(&enc, s_in_n, self.conf_s_to_z_p2, s2z_2, T);
+            eng.pairOuterProd(&enc, pf_sc.z_tmp1, s2z_1, s2z_2, T, token_z);
+            eng.gemmNT(&enc, pf_sc.z_tmp1, self.conf_s_to_z_pout.w, null, z_c, TT, token_z, token_z, true);
+
+            eng.pairAddEmbed(&enc, z_c, self.conf_dist_embed, dist_bins_buf, T, token_z);
+
+            for (self.conf_pf_layers) |layer| {
+                layer.forward(eng, &enc, s_c, z_c, T, &pf_sc);
+            }
+
+            eng.linear(&enc, s_c, self.conf_plddt, plddt_logits_buf, T);
+            eng.linear(&enc, z_c, self.conf_pae_intra, pae_intra_buf, TT);
+            eng.linear(&enc, z_c, self.conf_pae_inter, pae_inter_buf, TT);
+            eng.pairSymAdd(&enc, z_c, pf_sc.z_tmp1, T, token_z);
+            eng.linear(&enc, pf_sc.z_tmp1, self.conf_pde_intra, pde_intra_buf, TT);
+            eng.linear(&enc, pf_sc.z_tmp1, self.conf_pde_inter, pde_inter_buf, TT);
+
+            enc.end();
+            cb.commit();
+            try cb.wait(&eng.diag);
+        }
+
+        // Aggregate pLDDT (50 bins in [0, 1]) -> [0, 100]
+        const plddt_token = try self.allocator.alloc(f32, T);
+        errdefer self.allocator.free(plddt_token);
+        const pl_s = plddt_logits_buf.slice(f32);
+        var plddt_sum: f64 = 0.0;
+        for (0..T) |i| {
+            const v = softmaxExpectation(pl_s[i * 50 .. (i + 1) * 50], 1.0);
+            plddt_token[i] = v * 100.0;
+            plddt_sum += v * 100.0;
+        }
+        const mean_plddt: f32 = @floatCast(plddt_sum / @as(f64, @floatFromInt(T)));
+
+        const plddt_atom = try self.allocator.alloc(f32, inp.n_atoms_real);
+        errdefer self.allocator.free(plddt_atom);
+        for (0..inp.n_atoms_real) |ai| {
+            plddt_atom[ai] = plddt_token[inp.atom_to_token[ai]];
+        }
+
+        // Frame collinearity mask for pTM / ipTM (matching confidence_utils.py)
+        const frame_valid = try self.allocator.alloc(bool, T);
+        defer self.allocator.free(frame_valid);
+        for (0..T) |i| {
+            const fi = inp.frames_idx[i];
+            const v1 = [3]f32{
+                coords[fi[1] * 3 + 0] - coords[fi[0] * 3 + 0],
+                coords[fi[1] * 3 + 1] - coords[fi[0] * 3 + 1],
+                coords[fi[1] * 3 + 2] - coords[fi[0] * 3 + 2],
+            };
+            const v2 = [3]f32{
+                coords[fi[1] * 3 + 0] - coords[fi[2] * 3 + 0],
+                coords[fi[1] * 3 + 1] - coords[fi[2] * 3 + 1],
+                coords[fi[1] * 3 + 2] - coords[fi[2] * 3 + 2],
+            };
+            const n1 = @sqrt(v1[0] * v1[0] + v1[1] * v1[1] + v1[2] * v1[2]);
+            const n2 = @sqrt(v2[0] * v2[0] + v2[1] * v2[1] + v2[2] * v2[2]);
+            const cos_a = @abs((v1[0] * v2[0] + v1[1] * v2[1] + v1[2] * v2[2]) / ((n1 + 1e-6) * (n2 + 1e-6)));
+            frame_valid[i] = (n1 > 1e-2 and n2 > 1e-2 and cos_a < 0.9063);
+        }
+
+        // pTM & ipTM from PAE logits (64 bins in [0, 32])
+        const nres_f: f64 = @floatFromInt(@max(T, 19));
+        const d0: f64 = 1.24 * std.math.cbrt(nres_f - 15.0) - 1.8;
+        var tm_bin_w: [64]f64 = undefined;
+        for (0..64) |b| {
+            const e = (0.5 + @as(f64, @floatFromInt(b))) * 0.5;
+            tm_bin_w[b] = 1.0 / (1.0 + (e / d0) * (e / d0));
+        }
+
+        const pae_in = pae_intra_buf.slice(f32);
+        const pae_ex = pae_inter_buf.slice(f32);
+        var ptm: f64 = 0.0;
+        var iptm: f64 = 0.0;
+        var has_multi_chain = false;
+        for (0..T) |i| {
+            if (!frame_valid[i]) continue;
+            var row_ptm: f64 = 0.0;
+            var cnt_ptm: f64 = 0.0;
+            var row_iptm: f64 = 0.0;
+            var cnt_iptm: f64 = 0.0;
+            for (0..T) |j| {
+                const same = (inp.asym_id[i] == inp.asym_id[j]);
+                if (!same) has_multi_chain = true;
+                const row = if (same) pae_in[(i * T + j) * 64 .. (i * T + j + 1) * 64] else pae_ex[(i * T + j) * 64 .. (i * T + j + 1) * 64];
+                const tm_ij = softmaxWeighted(row, &tm_bin_w);
+                row_ptm += tm_ij;
+                cnt_ptm += 1.0;
+                if (!same) {
+                    row_iptm += tm_ij;
+                    cnt_iptm += 1.0;
+                }
+            }
+            if (cnt_ptm > 0.0) ptm = @max(ptm, row_ptm / cnt_ptm);
+            if (cnt_iptm > 0.0) iptm = @max(iptm, row_iptm / cnt_iptm);
+        }
+
+        // gPDE weighted by predicted distogram contact prob (first 20 bins, matching confidencev2.py lines 442-458)
+        const pde_in = pde_intra_buf.slice(f32);
+        const pde_ex = pde_inter_buf.slice(f32);
+        const pdist = trunk.pdistogram.slice(f32);
+        var pde_num: f64 = 0.0;
+        var pde_den: f64 = 0.0;
+        for (0..T) |i| {
+            for (0..T) |j| {
+                if (i == j) continue;
+                const same = (inp.asym_id[i] == inp.asym_id[j]);
+                const pde_row = if (same) pde_in[(i * T + j) * 64 .. (i * T + j + 1) * 64] else pde_ex[(i * T + j) * 64 .. (i * T + j + 1) * 64];
+                const pde_ij: f64 = softmaxExpectation(pde_row, 32.0);
+                const prob_c = softmaxPrefixSum(pdist[(i * T + j) * 64 .. (i * T + j + 1) * 64], 20);
+                pde_num += pde_ij * prob_c;
+                pde_den += prob_c;
+            }
+        }
+        const gpde: f32 = if (pde_den > 0.0) @floatCast(pde_num / pde_den) else 0.0;
+
+        // Boltz-2 confidence_score = (4 * complex_plddt + (iptm if multi else ptm)) / 5
+        const tm_term = if (has_multi_chain) iptm else ptm;
+        const ranking: f32 = @floatCast((4.0 * (@as(f64, mean_plddt) / 100.0) + tm_term) / 5.0);
+
+        return .{
+            .allocator = self.allocator,
+            .plddt_token = plddt_token,
+            .plddt_atom = plddt_atom,
+            .mean_plddt = mean_plddt,
+            .ptm = @floatCast(ptm),
+            .iptm = @floatCast(iptm),
+            .gpde = gpde,
+            .has_clash = false,
+            .ranking_score = ranking,
+        };
+    }
+};
+
+// ============================================================================
+// Pure-Zig Math Helpers: Random SO(3) Augmentation, 3x3 SVD Kabsch, Softmax
+// ============================================================================
+
+fn centerAndAugment(coords: []f32, n: u32, rng: std.Random) void {
+    var mean: [3]f64 = .{ 0, 0, 0 };
+    for (0..n) |i| {
+        mean[0] += coords[i * 3 + 0];
+        mean[1] += coords[i * 3 + 1];
+        mean[2] += coords[i * 3 + 2];
+    }
+    const inv_n: f64 = 1.0 / @as(f64, @floatFromInt(n));
+    mean[0] *= inv_n;
+    mean[1] *= inv_n;
+    mean[2] *= inv_n;
+
+    // Random unit quaternion -> 3x3 rotation matrix
+    var q: [4]f64 = .{ rng.floatNorm(f64), rng.floatNorm(f64), rng.floatNorm(f64), rng.floatNorm(f64) };
+    const qn = @sqrt(q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]);
+    const sign: f64 = if (q[0] < 0.0) -1.0 else 1.0;
+    for (&q) |*v| v.* /= (qn * sign);
+    const r = q[0];
+    const ii = q[1];
+    const jj = q[2];
+    const kk = q[3];
+    const R: [3][3]f64 = .{
+        .{ 1.0 - 2.0 * (jj * jj + kk * kk), 2.0 * (ii * jj - kk * r), 2.0 * (ii * kk + jj * r) },
+        .{ 2.0 * (ii * jj + kk * r), 1.0 - 2.0 * (ii * ii + kk * kk), 2.0 * (jj * kk - ii * r) },
+        .{ 2.0 * (ii * kk - jj * r), 2.0 * (jj * kk + ii * r), 1.0 - 2.0 * (ii * ii + jj * jj) },
+    };
+    const tr: [3]f64 = .{ rng.floatNorm(f64), rng.floatNorm(f64), rng.floatNorm(f64) };
+
+    for (0..n) |idx| {
+        const x = @as(f64, coords[idx * 3 + 0]) - mean[0];
+        const y = @as(f64, coords[idx * 3 + 1]) - mean[1];
+        const z = @as(f64, coords[idx * 3 + 2]) - mean[2];
+        // Match einsum("bmd,bds->bms", coords, R) + tr
+        coords[idx * 3 + 0] = @floatCast(x * R[0][0] + y * R[1][0] + z * R[2][0] + tr[0]);
+        coords[idx * 3 + 1] = @floatCast(x * R[0][1] + y * R[1][1] + z * R[2][1] + tr[1]);
+        coords[idx * 3 + 2] = @floatCast(x * R[0][2] + y * R[1][2] + z * R[2][2] + tr[2]);
+    }
+}
+
+/// Align `true_coords` onto `pred_coords` using proper rotation (det(R)=+1) weighted by `mask`.
+/// Matches `boltz.model.loss.diffusionv2.weighted_rigid_align`.
+pub fn weightedRigidAlign(
+    true_coords: []const f32,
+    pred_coords: []const f32,
+    mask: []const f32,
+    n: u32,
+    out: []f32,
+) void {
+    var wsum: f64 = 0.0;
+    var tc: [3]f64 = .{ 0, 0, 0 };
+    var pc: [3]f64 = .{ 0, 0, 0 };
+    for (0..n) |i| {
+        const w: f64 = mask[i];
+        wsum += w;
+        tc[0] += w * true_coords[i * 3 + 0];
+        tc[1] += w * true_coords[i * 3 + 1];
+        tc[2] += w * true_coords[i * 3 + 2];
+        pc[0] += w * pred_coords[i * 3 + 0];
+        pc[1] += w * pred_coords[i * 3 + 1];
+        pc[2] += w * pred_coords[i * 3 + 2];
+    }
+    if (wsum < 1e-12) {
+        @memcpy(out[0 .. n * 3], true_coords[0 .. n * 3]);
+        return;
+    }
+    for (0..3) |d| {
+        tc[d] /= wsum;
+        pc[d] /= wsum;
+    }
+
+    // Covariance H[i][j] = sum_n w_n * (pred_n[i] - pc[i]) * (true_n[j] - tc[j])
+    var H: [3][3]f64 = .{ .{ 0, 0, 0 }, .{ 0, 0, 0 }, .{ 0, 0, 0 } };
+    for (0..n) |k| {
+        const w: f64 = mask[k];
+        if (w == 0.0) continue;
+        const p = [3]f64{ pred_coords[k * 3 + 0] - pc[0], pred_coords[k * 3 + 1] - pc[1], pred_coords[k * 3 + 2] - pc[2] };
+        const t = [3]f64{ true_coords[k * 3 + 0] - tc[0], true_coords[k * 3 + 1] - tc[1], true_coords[k * 3 + 2] - tc[2] };
+        for (0..3) |i| {
+            for (0..3) |j| H[i][j] += w * p[i] * t[j];
+        }
+    }
+
+    const R = kabschRotation(H);
+    for (0..n) |k| {
+        const tx = @as(f64, true_coords[k * 3 + 0]) - tc[0];
+        const ty = @as(f64, true_coords[k * 3 + 1]) - tc[1];
+        const tz = @as(f64, true_coords[k * 3 + 2]) - tc[2];
+        // out[n, j] = sum_i true_centered[n, i] * R[j, i] + pc[j]
+        out[k * 3 + 0] = @floatCast(R[0][0] * tx + R[0][1] * ty + R[0][2] * tz + pc[0]);
+        out[k * 3 + 1] = @floatCast(R[1][0] * tx + R[1][1] * ty + R[1][2] * tz + pc[1]);
+        out[k * 3 + 2] = @floatCast(R[2][0] * tx + R[2][1] * ty + R[2][2] * tz + pc[2]);
+    }
+}
+
+/// Optimal proper 3x3 rotation matrix R minimizing ||R * t - p||^2 for H = sum p t^T (via Jacobi SVD).
+fn kabschRotation(H: [3][3]f64) [3][3]f64 {
+    // Compute symmetric M = H^T H
+    var M: [3][3]f64 = .{ .{ 0, 0, 0 }, .{ 0, 0, 0 }, .{ 0, 0, 0 } };
+    for (0..3) |i| {
+        for (0..3) |j| {
+            var s: f64 = 0;
+            for (0..3) |k| s += H[k][i] * H[k][j];
+            M[i][j] = s;
+        }
+    }
+    // Jacobi eigendecomposition of symmetric 3x3 M = V D V^T
+    var V: [3][3]f64 = .{ .{ 1, 0, 0 }, .{ 0, 1, 0 }, .{ 0, 0, 1 } };
+    for (0..50) |_| {
+        var max_off: f64 = 0.0;
+        var p: usize = 0;
+        var q: usize = 1;
+        inline for ([_][2]usize{ .{ 0, 1 }, .{ 0, 2 }, .{ 1, 2 } }) |pair| {
+            const v = @abs(M[pair[0]][pair[1]]);
+            if (v > max_off) {
+                max_off = v;
+                p = pair[0];
+                q = pair[1];
+            }
+        }
+        if (max_off < 1e-15) break;
+        const diff = M[q][q] - M[p][p];
+        const t = if (@abs(M[p][q]) < 1e-30)
+            0.0
+        else blk: {
+            const phi = diff / (2.0 * M[p][q]);
+            const sgn: f64 = if (phi >= 0.0) 1.0 else -1.0;
+            break :blk sgn / (@abs(phi) + @sqrt(phi * phi + 1.0));
+        };
+        const c = 1.0 / @sqrt(1.0 + t * t);
+        const s = t * c;
+        const mpp = M[p][p];
+        const mqq = M[q][q];
+        const mpq = M[p][q];
+        M[p][p] = c * c * mpp - 2.0 * s * c * mpq + s * s * mqq;
+        M[q][q] = s * s * mpp + 2.0 * s * c * mpq + c * c * mqq;
+        M[p][q] = 0.0;
+        M[q][p] = 0.0;
+        for (0..3) |r| {
+            if (r != p and r != q) {
+                const mrp = M[r][p];
+                const mrq = M[r][q];
+                M[r][p] = c * mrp - s * mrq;
+                M[p][r] = M[r][p];
+                M[r][q] = s * mrp + c * mrq;
+                M[q][r] = M[r][q];
+            }
+            const vrp = V[r][p];
+            const vrq = V[r][q];
+            V[r][p] = c * vrp - s * vrq;
+            V[r][q] = s * vrp + c * vrq;
+        }
+    }
+
+    // Sort eigenvalues descending
+    var order: [3]usize = .{ 0, 1, 2 };
+    if (M[order[1]][order[1]] > M[order[0]][order[0]]) std.mem.swap(usize, &order[0], &order[1]);
+    if (M[order[2]][order[2]] > M[order[1]][order[1]]) std.mem.swap(usize, &order[1], &order[2]);
+    if (M[order[1]][order[1]] > M[order[0]][order[0]]) std.mem.swap(usize, &order[0], &order[1]);
+
+    var Vs: [3][3]f64 = undefined;
+    var sig: [3]f64 = undefined;
+    for (0..3) |c_i| {
+        const oi = order[c_i];
+        sig[c_i] = @sqrt(@max(M[oi][oi], 0.0));
+        for (0..3) |r_i| Vs[r_i][c_i] = V[r_i][oi];
+    }
+
+    // U[:, j] = H * Vs[:, j] / sig[j]
+    var U: [3][3]f64 = .{ .{ 0, 0, 0 }, .{ 0, 0, 0 }, .{ 0, 0, 0 } };
+    for (0..2) |j| {
+        if (sig[j] > 1e-12) {
+            for (0..3) |i| {
+                var sum: f64 = 0;
+                for (0..3) |k| sum += H[i][k] * Vs[k][j];
+                U[i][j] = sum / sig[j];
+            }
+        } else {
+            U[j][j] = 1.0;
+        }
+    }
+    // 3rd column via cross product (guarantees orthonormal U; sign fixed by det(Vs) below)
+    if (sig[2] > 1e-12) {
+        for (0..3) |i| {
+            var sum: f64 = 0;
+            for (0..3) |k| sum += H[i][k] * Vs[k][2];
+            U[i][2] = sum / sig[2];
+        }
+    } else {
+        U[0][2] = U[1][0] * U[2][1] - U[2][0] * U[1][1];
+        U[1][2] = U[2][0] * U[0][1] - U[0][0] * U[2][1];
+        U[2][2] = U[0][0] * U[1][1] - U[1][0] * U[0][1];
+    }
+
+    // R0 = U * Vs^T; flip 3rd column of U if det(R0) < 0 so det(R) = +1
+    const det_r = det3(mul3T(U, Vs));
+    const s3: f64 = if (det_r < 0.0) -1.0 else 1.0;
+    for (0..3) |i| U[i][2] *= s3;
+    return mul3T(U, Vs);
+}
+
+fn mul3T(A: [3][3]f64, B: [3][3]f64) [3][3]f64 {
+    var C: [3][3]f64 = undefined;
+    for (0..3) |i| {
+        for (0..3) |j| {
+            C[i][j] = A[i][0] * B[j][0] + A[i][1] * B[j][1] + A[i][2] * B[j][2];
+        }
+    }
+    return C;
+}
+
+fn det3(A: [3][3]f64) f64 {
+    return A[0][0] * (A[1][1] * A[2][2] - A[1][2] * A[2][1]) -
+        A[0][1] * (A[1][0] * A[2][2] - A[1][2] * A[2][0]) +
+        A[0][2] * (A[1][0] * A[2][1] - A[1][1] * A[2][0]);
+}
+
+fn softmaxExpectation(logits: []const f32, end_val: f64) f32 {
+    var mx: f64 = -std.math.inf(f64);
+    for (logits) |v| mx = @max(mx, @as(f64, v));
+    var se: f64 = 0.0;
+    var acc: f64 = 0.0;
+    const bw = end_val / @as(f64, @floatFromInt(logits.len));
+    for (logits, 0..) |v, i| {
+        const e = @exp(@as(f64, v) - mx);
+        se += e;
+        acc += e * ((@as(f64, @floatFromInt(i)) + 0.5) * bw);
+    }
+    return @floatCast(acc / se);
+}
+
+fn softmaxWeighted(logits: []const f32, weights: []const f64) f64 {
+    var mx: f64 = -std.math.inf(f64);
+    for (logits) |v| mx = @max(mx, @as(f64, v));
+    var se: f64 = 0.0;
+    var acc: f64 = 0.0;
+    for (logits, weights) |v, w| {
+        const e = @exp(@as(f64, v) - mx);
+        se += e;
+        acc += e * w;
+    }
+    return acc / se;
+}
+
+fn softmaxPrefixSum(logits: []const f32, k: usize) f64 {
+    var mx: f64 = -std.math.inf(f64);
+    for (logits) |v| mx = @max(mx, @as(f64, v));
+    var se: f64 = 0.0;
+    var acc: f64 = 0.0;
+    for (logits, 0..) |v, i| {
+        const e = @exp(@as(f64, v) - mx);
+        se += e;
+        if (i < k) acc += e;
+    }
+    return acc / se;
+}
+
+test "weightedRigidAlign recovers exact SO(3) rotation and translation" {
+    const n: u32 = 12;
+    var prng = std.Random.DefaultPrng.init(99);
+    const rng = prng.random();
+
+    var src: [n * 3]f32 = undefined;
+    var dst: [n * 3]f32 = undefined;
+    var mask: [n]f32 = undefined;
+    var aligned: [n * 3]f32 = undefined;
+    for (&src) |*v| v.* = (rng.float(f32) - 0.5) * 20.0;
+    @memcpy(&dst, &src);
+    centerAndAugment(&dst, n, rng);
+    for (&mask) |*m| m.* = 1.0;
+
+    weightedRigidAlign(&src, &dst, &mask, n, &aligned);
+    for (0..(n * 3)) |i| {
+        try std.testing.expectApproxEqAbs(dst[i], aligned[i], 1e-4);
+    }
+}
