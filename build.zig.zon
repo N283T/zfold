@@ -3,7 +3,11 @@
     .version = "0.1.0",
     .fingerprint = 0xab11aa5b79c2e503,
     .minimum_zig_version = "0.17.1",
-    .dependencies = .{},
+    .dependencies = .{
+        .zchem = .{
+            .path = "../zchem",
+        },
+    },
     .paths = .{
         "build.zig",
         "build.zig.zon",

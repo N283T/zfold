@@ -7,10 +7,19 @@ pub fn build(b: *std.Build) void {
     const options = b.addOptions();
     options.addOption([]const u8, "version", "0.1.0");
 
+    const zchem_dep = b.dependency("zchem", .{
+        .target = target,
+        .optimize = optimize,
+    });
+    const zchem_mod = zchem_dep.module("zchem");
+
     const lib = b.addModule("zfold", .{
         .root_source_file = b.path("src/root.zig"),
         .target = target,
         .optimize = optimize,
+        .imports = &.{
+            .{ .name = "zchem", .module = zchem_mod },
+        },
     });
 
     const exe = b.addExecutable(.{

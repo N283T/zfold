@@ -4,6 +4,8 @@ pub const metal = @import("metal.zig");
 pub const safetensors = @import("safetensors.zig");
 pub const gpu = @import("gpu.zig");
 pub const aa_templates = @import("aa_templates.zig");
+pub const nucleic_templates = @import("nucleic_templates.zig");
+pub const ligand = @import("ligand.zig");
 pub const featurize = @import("featurize.zig");
 pub const msa = @import("msa.zig");
 pub const e1 = @import("e1.zig");
@@ -20,5 +22,6 @@ test {
     _ = gpu;
     _ = featurize;
     _ = msa;
+    _ = ligand;
     _ = boltz2;
 }

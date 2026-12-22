@@ -18,9 +18,50 @@ const metal = gpu.metal;
 const st = @import("safetensors.zig");
 const pf = @import("pairformer.zig");
 const aa = @import("aa_templates.zig");
+const na = @import("nucleic_templates.zig");
+const lig_mod = @import("ligand.zig");
 const feat = @import("featurize.zig");
 const msa_mod = @import("msa.zig");
 const conf_mod = @import("confidence.zig");
+const zchem = @import("zchem");
+
+pub const ChainKind = enum(u32) {
+    protein = 0,
+    dna = 1,
+    rna = 2,
+    nonpolymer = 3,
+};
+
+pub const ChainInput = union(enum) {
+    protein: []const u8,
+    dna: []const u8,
+    rna: []const u8,
+    ligand: *const lig_mod.Ligand,
+};
+
+pub const AtomRecord = struct {
+    is_het: bool,
+    element: u8,
+    atom_name: [4]u8,
+    atom_name_len: u8,
+    comp_id: [8]u8,
+    comp_id_len: u8,
+    chain_id: u8,
+    entity_id: u32,
+    resseq: u32,
+
+    pub fn atomName(self: *const AtomRecord) []const u8 {
+        return self.atom_name[0..self.atom_name_len];
+    }
+
+    pub fn compId(self: *const AtomRecord) []const u8 {
+        return self.comp_id[0..self.comp_id_len];
+    }
+
+    pub fn elementSymbol(self: *const AtomRecord) []const u8 {
+        return zchem.element.symbol(self.element);
+    }
+};
 
 pub const token_s: u32 = 384;
 pub const token_z: u32 = 128;
@@ -533,6 +574,7 @@ const ProjZLayer = struct {
 
 pub const Boltz2Input = struct {
     allocator: Allocator,
+    n_chains: u32,
     n_tokens: u32,
     n_atoms_real: u32,
     n_atoms_pad: u32,
@@ -544,10 +586,12 @@ pub const Boltz2Input = struct {
     asym_id: []u32,
     entity_id: []u32,
     sym_id: []u32,
-    token_res_type: []u32, // Boltz-2 token IDs (2..21)
-    token_to_rep_atom: []u32, // CB (or CA for GLY)
-    frames_idx: [][3]u32, // (N, CA, C) atom indices per token
+    mol_type: []u32, // 0=PROTEIN, 1=DNA, 2=RNA, 3=NONPOLYMER
+    token_res_type: []u32, // Boltz-2 token IDs (0..32)
+    token_to_rep_atom: []u32, // CB/CA (protein), C4/C2 (DNA/RNA), atom (ligand)
+    frames_idx: [][3]u32, // (N,CA,C) or (C1',C3',C4') or dynamic for ligands
     atom_to_token: []u32, // [n_atoms_pad]
+    atoms: []AtomRecord, // [n_atoms_real]
 
     // GPU input buffers
     atom_feats_buf: metal.Buffer, // [N_pad, 388]
@@ -558,6 +602,10 @@ pub const Boltz2Input = struct {
     pool_idx_buf: metal.Buffer, // [T, max_atoms] u32
     pool_w_buf: metal.Buffer, // [T, max_atoms] f32
     res_type_oh_buf: metal.Buffer, // [T, 33]
+    mol_type_buf: metal.Buffer, // [T] u32
+    token_ones_buf: metal.Buffer, // [T] f32 (all 1.0)
+    token_bonds_buf: metal.Buffer, // [T*T, 1] f32
+    type_bonds_buf: metal.Buffer, // [T*T] u32
     msa_profile_buf: metal.Buffer, // [T, 34] ([profile(33), deletion_mean(1)])
     rel_pos_feats_buf: metal.Buffer, // [T*T, 139]
     msa_feats_buf: metal.Buffer, // [S*T, 36] ([msa_oh(33), has_del(1), del_val(1), paired(1)])
@@ -568,10 +616,12 @@ pub const Boltz2Input = struct {
         self.allocator.free(self.asym_id);
         self.allocator.free(self.entity_id);
         self.allocator.free(self.sym_id);
+        self.allocator.free(self.mol_type);
         self.allocator.free(self.token_res_type);
         self.allocator.free(self.token_to_rep_atom);
         self.allocator.free(self.frames_idx);
         self.allocator.free(self.atom_to_token);
+        self.allocator.free(self.atoms);
         self.atom_feats_buf.deinit();
         self.ref_pos_buf.deinit();
         self.atom_mask_buf.deinit();
@@ -580,6 +630,10 @@ pub const Boltz2Input = struct {
         self.pool_idx_buf.deinit();
         self.pool_w_buf.deinit();
         self.res_type_oh_buf.deinit();
+        self.mol_type_buf.deinit();
+        self.token_ones_buf.deinit();
+        self.token_bonds_buf.deinit();
+        self.type_bonds_buf.deinit();
         self.msa_profile_buf.deinit();
         self.rel_pos_feats_buf.deinit();
         self.msa_feats_buf.deinit();
@@ -595,15 +649,112 @@ pub const Boltz2Input = struct {
         max_msa_seqs: u32,
         ref_pos_override: ?[]const f32,
     ) !Boltz2Input {
+        const inputs = try allocator.alloc(ChainInput, chains.len);
+        defer allocator.free(inputs);
+        for (chains, inputs) |seq, *dst| dst.* = .{ .protein = seq };
+        return buildComplex(allocator, eng, inputs, msa_opt, max_msa_seqs, ref_pos_override);
+    }
+
+    fn chainsSameEntity(a: ChainInput, b: ChainInput) bool {
+        return switch (a) {
+            .protein => |sa| switch (b) {
+                .protein => |sb| std.mem.eql(u8, sa, sb),
+                else => false,
+            },
+            .dna => |sa| switch (b) {
+                .dna => |sb| std.mem.eql(u8, sa, sb),
+                else => false,
+            },
+            .rna => |sa| switch (b) {
+                .rna => |sb| std.mem.eql(u8, sa, sb),
+                else => false,
+            },
+            .ligand => |la| switch (b) {
+                .ligand => |lb| blk: {
+                    if (la == lb) break :blk true;
+                    if (!std.mem.eql(u8, la.comp_id, lb.comp_id)) break :blk false;
+                    if (la.atoms.len != lb.atoms.len or la.bonds.len != lb.bonds.len) break :blk false;
+                    for (la.atoms, lb.atoms) |aa_i, ab_i| {
+                        if (aa_i.element != ab_i.element) break :blk false;
+                    }
+                    break :blk true;
+                },
+                else => false,
+            },
+        };
+    }
+
+    fn makeAtomRecord(
+        is_het: bool,
+        element: u8,
+        name: []const u8,
+        comp: []const u8,
+        chain_id: u8,
+        entity_id: u32,
+        resseq: u32,
+    ) AtomRecord {
+        var an: [4]u8 = .{ ' ', ' ', ' ', ' ' };
+        const an_len: usize = @min(name.len, 4);
+        @memcpy(an[0..an_len], name[0..an_len]);
+        var cid: [8]u8 = .{ ' ', ' ', ' ', ' ', ' ', ' ', ' ', ' ' };
+        const cid_len: usize = @min(comp.len, 8);
+        @memcpy(cid[0..cid_len], comp[0..cid_len]);
+        return .{
+            .is_het = is_het,
+            .element = element,
+            .atom_name = an,
+            .atom_name_len = @intCast(an_len),
+            .comp_id = cid,
+            .comp_id_len = @intCast(cid_len),
+            .chain_id = chain_id,
+            .entity_id = entity_id,
+            .resseq = resseq,
+        };
+    }
+
+    pub fn buildComplex(
+        allocator: Allocator,
+        eng: *gpu.Engine,
+        chains: []const ChainInput,
+        msa_opt: ?*const msa_mod.Msa,
+        max_msa_seqs: u32,
+        ref_pos_override: ?[]const f32,
+    ) !Boltz2Input {
         var total_tokens: usize = 0;
         var total_atoms: usize = 0;
         var max_apt: usize = 0;
-        for (chains) |seq| {
-            total_tokens += seq.len;
-            for (seq) |ch| {
-                const tmpl = aa.lookup(ch) orelse return error.UnknownAminoAcid;
-                total_atoms += tmpl.atoms.len;
-                max_apt = @max(max_apt, tmpl.atoms.len);
+        for (chains) |ch_in| {
+            switch (ch_in) {
+                .protein => |seq| {
+                    total_tokens += seq.len;
+                    for (seq) |ch| {
+                        const tmpl = aa.lookup(ch) orelse return error.UnknownAminoAcid;
+                        total_atoms += tmpl.atoms.len;
+                        max_apt = @max(max_apt, tmpl.atoms.len);
+                    }
+                },
+                .dna => |seq| {
+                    total_tokens += seq.len;
+                    for (seq) |ch| {
+                        const tmpl = na.getDna(ch) orelse return error.UnknownNucleotide;
+                        total_atoms += tmpl.atoms.len;
+                        max_apt = @max(max_apt, tmpl.atoms.len);
+                    }
+                },
+                .rna => |seq| {
+                    total_tokens += seq.len;
+                    for (seq) |ch| {
+                        const tmpl = na.getRna(ch) orelse return error.UnknownNucleotide;
+                        total_atoms += tmpl.atoms.len;
+                        max_apt = @max(max_apt, tmpl.atoms.len);
+                    }
+                },
+                .ligand => |lig| {
+                    if (lig.atoms.len == 0) return error.EmptyLigand;
+                    total_tokens += lig.atoms.len;
+                    total_atoms += lig.atoms.len;
+                    max_apt = @max(max_apt, 1);
+                },
             }
         }
         if (total_tokens == 0) return error.EmptySequence;
@@ -621,6 +772,8 @@ pub const Boltz2Input = struct {
         errdefer allocator.free(entity_id);
         const sym_id = try allocator.alloc(u32, T);
         errdefer allocator.free(sym_id);
+        const mol_type = try allocator.alloc(u32, T);
+        errdefer allocator.free(mol_type);
         const token_res_type = try allocator.alloc(u32, T);
         errdefer allocator.free(token_res_type);
         const token_to_rep_atom = try allocator.alloc(u32, T);
@@ -630,10 +783,12 @@ pub const Boltz2Input = struct {
         const atom_to_token = try allocator.alloc(u32, N_pad);
         errdefer allocator.free(atom_to_token);
         @memset(atom_to_token, 0);
+        const atoms_meta = try allocator.alloc(AtomRecord, N_real);
+        errdefer allocator.free(atoms_meta);
 
-        // Identify unique chain sequences -> entity_id & sym_id
-        var uniq_seqs: std.ArrayList([]const u8) = .empty;
-        defer uniq_seqs.deinit(allocator);
+        // Identify unique entities -> entity_id & sym_id
+        var uniq_ents: std.ArrayList(ChainInput) = .empty;
+        defer uniq_ents.deinit(allocator);
         var uniq_counts: std.ArrayList(u32) = .empty;
         defer uniq_counts.deinit(allocator);
 
@@ -653,6 +808,14 @@ pub const Boltz2Input = struct {
         errdefer pool_w_buf.deinit();
         const res_type_oh_buf = try eng.allocF32(@as(usize, T) * num_tokens);
         errdefer res_type_oh_buf.deinit();
+        const mol_type_buf = try eng.allocU32(T);
+        errdefer mol_type_buf.deinit();
+        const token_ones_buf = try eng.allocF32(T);
+        errdefer token_ones_buf.deinit();
+        const token_bonds_buf = try eng.allocF32(@as(usize, T) * T);
+        errdefer token_bonds_buf.deinit();
+        const type_bonds_buf = try eng.allocU32(@as(usize, T) * T);
+        errdefer type_bonds_buf.deinit();
 
         const af = atom_feats_buf.slice(f32);
         const rp = ref_pos_buf.slice(f32);
@@ -662,6 +825,10 @@ pub const Boltz2Input = struct {
         const pidx = pool_idx_buf.slice(u32);
         const pw = pool_w_buf.slice(f32);
         const rtoh = res_type_oh_buf.slice(f32);
+        const mt_gpu = mol_type_buf.slice(u32);
+        const tones = token_ones_buf.slice(f32);
+        const tbonds = token_bonds_buf.slice(f32);
+        const tybonds = type_bonds_buf.slice(u32);
 
         @memset(af, 0.0);
         @memset(rp, 0.0);
@@ -671,84 +838,222 @@ pub const Boltz2Input = struct {
         @memset(pidx, 0);
         @memset(pw, 0.0);
         @memset(rtoh, 0.0);
+        @memset(mt_gpu, 0);
+        @memset(tones, 1.0);
+        @memset(tbonds, 0.0);
+        @memset(tybonds, 0);
+
+        const chain_letters = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
 
         var t_idx: u32 = 0;
         var a_idx: u32 = 0;
-        for (chains, 0..) |seq, c_idx| {
+        var uid_counter: u32 = 0;
+        var first_protein_len: usize = 0;
+
+        for (chains, 0..) |ch_in, c_idx| {
             var eid: u32 = 0;
             var found = false;
-            for (uniq_seqs.items, 0..) |u, ui| {
-                if (std.mem.eql(u8, u, seq)) {
+            for (uniq_ents.items, 0..) |u, ui| {
+                if (chainsSameEntity(u, ch_in)) {
                     eid = @intCast(ui);
                     found = true;
                     break;
                 }
             }
             if (!found) {
-                eid = @intCast(uniq_seqs.items.len);
-                try uniq_seqs.append(allocator, seq);
+                eid = @intCast(uniq_ents.items.len);
+                try uniq_ents.append(allocator, ch_in);
                 try uniq_counts.append(allocator, 0);
             }
             const sid = uniq_counts.items[eid];
             uniq_counts.items[eid] += 1;
+            const chain_char: u8 = chain_letters[c_idx % chain_letters.len];
 
-            for (seq, 0..) |ch, r_idx| {
-                const tmpl = aa.lookup(ch).?;
-                const boltz_tok: u32 = @as(u32, tmpl.restype_idx) + 2;
-                residue_index[t_idx] = @intCast(r_idx);
-                asym_id[t_idx] = @intCast(c_idx);
-                entity_id[t_idx] = eid;
-                sym_id[t_idx] = sid;
-                token_res_type[t_idx] = boltz_tok;
-                rtoh[@as(usize, t_idx) * num_tokens + boltz_tok] = 1.0;
+            switch (ch_in) {
+                .protein => |seq| {
+                    if (c_idx == 0) first_protein_len = seq.len;
+                    for (seq, 0..) |ch, r_idx| {
+                        const tmpl = aa.lookup(ch).?;
+                        const boltz_tok: u32 = @as(u32, tmpl.restype_idx) + 2;
+                        const cur_uid = uid_counter;
+                        uid_counter += 1;
 
-                // Compute centered conformer coords (unless overridden)
-                var mean: [3]f32 = .{ 0, 0, 0 };
-                for (tmpl.atoms) |at| {
-                    mean[0] += at.ref_pos[0];
-                    mean[1] += at.ref_pos[1];
-                    mean[2] += at.ref_pos[2];
-                }
-                const inv_n: f32 = 1.0 / @as(f32, @floatFromInt(tmpl.atoms.len));
-                mean[0] *= inv_n;
-                mean[1] *= inv_n;
-                mean[2] *= inv_n;
+                        residue_index[t_idx] = @intCast(r_idx);
+                        asym_id[t_idx] = @intCast(c_idx);
+                        entity_id[t_idx] = eid;
+                        sym_id[t_idx] = sid;
+                        mol_type[t_idx] = @backingInt(ChainKind.protein);
+                        mt_gpu[t_idx] = mol_type[t_idx];
+                        token_res_type[t_idx] = boltz_tok;
+                        rtoh[@as(usize, t_idx) * num_tokens + boltz_tok] = 1.0;
 
-                const pool_weight: f32 = 1.0 / (@as(f32, @floatFromInt(tmpl.atoms.len)) + 1e-6);
-                token_to_rep_atom[t_idx] = a_idx + tmpl.rep_atom_local;
-                frames_idx[t_idx] = .{ a_idx + 0, a_idx + 1, a_idx + 2 }; // N, CA, C
+                        var mean: [3]f32 = .{ 0, 0, 0 };
+                        for (tmpl.atoms) |at| {
+                            mean[0] += at.ref_pos[0];
+                            mean[1] += at.ref_pos[1];
+                            mean[2] += at.ref_pos[2];
+                        }
+                        const inv_n: f32 = 1.0 / @as(f32, @floatFromInt(tmpl.atoms.len));
+                        mean[0] *= inv_n;
+                        mean[1] *= inv_n;
+                        mean[2] *= inv_n;
 
-                for (tmpl.atoms, 0..) |at, li| {
-                    const px: f32 = if (ref_pos_override) |ov| ov[@as(usize, a_idx) * 3 + 0] else (at.ref_pos[0] - mean[0]);
-                    const py: f32 = if (ref_pos_override) |ov| ov[@as(usize, a_idx) * 3 + 1] else (at.ref_pos[1] - mean[1]);
-                    const pz: f32 = if (ref_pos_override) |ov| ov[@as(usize, a_idx) * 3 + 2] else (at.ref_pos[2] - mean[2]);
-                    rp[@as(usize, a_idx) * 3 + 0] = px;
-                    rp[@as(usize, a_idx) * 3 + 1] = py;
-                    rp[@as(usize, a_idx) * 3 + 2] = pz;
+                        const pool_weight: f32 = 1.0 / (@as(f32, @floatFromInt(tmpl.atoms.len)) + 1e-6);
+                        token_to_rep_atom[t_idx] = a_idx + tmpl.rep_atom_local;
+                        frames_idx[t_idx] = .{ a_idx + 0, a_idx + 1, a_idx + 2 }; // N, CA, C
 
-                    const base = @as(usize, a_idx) * atom_feature_dim;
-                    af[base + 0] = px;
-                    af[base + 1] = py;
-                    af[base + 2] = pz;
-                    af[base + 3] = at.charge;
-                    af[base + 4 + at.element] = 1.0;
+                        for (tmpl.atoms, 0..) |at, li| {
+                            const px: f32 = if (ref_pos_override) |ov| ov[@as(usize, a_idx) * 3 + 0] else (at.ref_pos[0] - mean[0]);
+                            const py: f32 = if (ref_pos_override) |ov| ov[@as(usize, a_idx) * 3 + 1] else (at.ref_pos[1] - mean[1]);
+                            const pz: f32 = if (ref_pos_override) |ov| ov[@as(usize, a_idx) * 3 + 2] else (at.ref_pos[2] - mean[2]);
+                            rp[@as(usize, a_idx) * 3 + 0] = px;
+                            rp[@as(usize, a_idx) * 3 + 1] = py;
+                            rp[@as(usize, a_idx) * 3 + 2] = pz;
 
-                    // 4-char atom name one-hot (64 classes each: ord(c) - 32, padded with 0)
-                    for (0..4) |ci| {
-                        const code: usize = if (ci < at.name.len) @as(usize, at.name[ci] - 32) else 0;
-                        af[base + 4 + num_elements + ci * 64 + code] = 1.0;
+                            const base = @as(usize, a_idx) * atom_feature_dim;
+                            af[base + 0] = px;
+                            af[base + 1] = py;
+                            af[base + 2] = pz;
+                            af[base + 3] = at.charge;
+                            af[base + 4 + at.element] = 1.0;
+
+                            for (0..4) |ci| {
+                                const code: usize = if (ci < at.name.len) @as(usize, at.name[ci] - 32) else 0;
+                                af[base + 4 + num_elements + ci * 64 + code] = 1.0;
+                            }
+
+                            am[a_idx] = 1.0;
+                            auid[a_idx] = cur_uid;
+                            atok[a_idx] = t_idx;
+                            atom_to_token[a_idx] = t_idx;
+                            atoms_meta[a_idx] = makeAtomRecord(false, at.element, at.name, &tmpl.code3, chain_char, eid + 1, @intCast(r_idx + 1));
+
+                            pidx[@as(usize, t_idx) * max_apt_u32 + li] = a_idx;
+                            pw[@as(usize, t_idx) * max_apt_u32 + li] = pool_weight;
+                            a_idx += 1;
+                        }
+                        t_idx += 1;
+                    }
+                },
+                .dna, .rna => |seq| {
+                    const is_dna = (ch_in == .dna);
+                    for (seq, 0..) |ch, r_idx| {
+                        const tmpl = (if (is_dna) na.getDna(ch) else na.getRna(ch)).?;
+                        const cur_uid = uid_counter;
+                        uid_counter += 1;
+
+                        residue_index[t_idx] = @intCast(r_idx);
+                        asym_id[t_idx] = @intCast(c_idx);
+                        entity_id[t_idx] = eid;
+                        sym_id[t_idx] = sid;
+                        mol_type[t_idx] = tmpl.mol_type;
+                        mt_gpu[t_idx] = tmpl.mol_type;
+                        token_res_type[t_idx] = tmpl.token_id;
+                        rtoh[@as(usize, t_idx) * num_tokens + tmpl.token_id] = 1.0;
+
+                        const pool_weight: f32 = 1.0 / (@as(f32, @floatFromInt(tmpl.atoms.len)) + 1e-6);
+                        token_to_rep_atom[t_idx] = a_idx + tmpl.disto_idx;
+                        frames_idx[t_idx] = .{
+                            a_idx + tmpl.frame_idx[0],
+                            a_idx + tmpl.frame_idx[1],
+                            a_idx + tmpl.frame_idx[2],
+                        };
+
+                        for (tmpl.atoms, 0..) |at, li| {
+                            const px: f32 = if (ref_pos_override) |ov| ov[@as(usize, a_idx) * 3 + 0] else at.pos[0];
+                            const py: f32 = if (ref_pos_override) |ov| ov[@as(usize, a_idx) * 3 + 1] else at.pos[1];
+                            const pz: f32 = if (ref_pos_override) |ov| ov[@as(usize, a_idx) * 3 + 2] else at.pos[2];
+                            rp[@as(usize, a_idx) * 3 + 0] = px;
+                            rp[@as(usize, a_idx) * 3 + 1] = py;
+                            rp[@as(usize, a_idx) * 3 + 2] = pz;
+
+                            const base = @as(usize, a_idx) * atom_feature_dim;
+                            af[base + 0] = px;
+                            af[base + 1] = py;
+                            af[base + 2] = pz;
+                            af[base + 3] = at.charge;
+                            af[base + 4 + at.element] = 1.0;
+
+                            for (0..4) |ci| {
+                                const code: usize = if (ci < at.name.len) @as(usize, at.name[ci] - 32) else 0;
+                                af[base + 4 + num_elements + ci * 64 + code] = 1.0;
+                            }
+
+                            am[a_idx] = 1.0;
+                            auid[a_idx] = cur_uid;
+                            atok[a_idx] = t_idx;
+                            atom_to_token[a_idx] = t_idx;
+                            atoms_meta[a_idx] = makeAtomRecord(false, at.element, at.name, tmpl.comp_id, chain_char, eid + 1, @intCast(r_idx + 1));
+
+                            pidx[@as(usize, t_idx) * max_apt_u32 + li] = a_idx;
+                            pw[@as(usize, t_idx) * max_apt_u32 + li] = pool_weight;
+                            a_idx += 1;
+                        }
+                        t_idx += 1;
+                    }
+                },
+                .ligand => |lig| {
+                    // All heavy atoms of a nonpolymer ligand share the same ref_space_uid and res_idx=0
+                    const lig_uid = uid_counter;
+                    uid_counter += 1;
+                    const t_start_lig = t_idx;
+                    const pool_weight: f32 = 1.0 / (1.0 + 1e-6);
+
+                    for (lig.atoms) |at| {
+                        residue_index[t_idx] = 0;
+                        asym_id[t_idx] = @intCast(c_idx);
+                        entity_id[t_idx] = eid;
+                        sym_id[t_idx] = sid;
+                        mol_type[t_idx] = @backingInt(ChainKind.nonpolymer);
+                        mt_gpu[t_idx] = @backingInt(ChainKind.nonpolymer);
+                        token_res_type[t_idx] = 22; // UNK
+                        rtoh[@as(usize, t_idx) * num_tokens + 22] = 1.0;
+
+                        token_to_rep_atom[t_idx] = a_idx;
+                        frames_idx[t_idx] = .{ 0, 0, 0 }; // Computed dynamically in ConfidenceModule
+
+                        const px: f32 = if (ref_pos_override) |ov| ov[@as(usize, a_idx) * 3 + 0] else at.pos[0];
+                        const py: f32 = if (ref_pos_override) |ov| ov[@as(usize, a_idx) * 3 + 1] else at.pos[1];
+                        const pz: f32 = if (ref_pos_override) |ov| ov[@as(usize, a_idx) * 3 + 2] else at.pos[2];
+                        rp[@as(usize, a_idx) * 3 + 0] = px;
+                        rp[@as(usize, a_idx) * 3 + 1] = py;
+                        rp[@as(usize, a_idx) * 3 + 2] = pz;
+
+                        const base = @as(usize, a_idx) * atom_feature_dim;
+                        af[base + 0] = px;
+                        af[base + 1] = py;
+                        af[base + 2] = pz;
+                        af[base + 3] = at.charge;
+                        af[base + 4 + at.element] = 1.0;
+
+                        const aname = at.nameSlice();
+                        for (0..4) |ci| {
+                            const code: usize = if (ci < aname.len and aname[ci] >= 32 and aname[ci] < 96) @as(usize, aname[ci] - 32) else 0;
+                            af[base + 4 + num_elements + ci * 64 + code] = 1.0;
+                        }
+
+                        am[a_idx] = 1.0;
+                        auid[a_idx] = lig_uid;
+                        atok[a_idx] = t_idx;
+                        atom_to_token[a_idx] = t_idx;
+                        atoms_meta[a_idx] = makeAtomRecord(true, at.element, aname, lig.comp_id, chain_char, eid + 1, 1);
+
+                        pidx[@as(usize, t_idx) * max_apt_u32 + 0] = a_idx;
+                        pw[@as(usize, t_idx) * max_apt_u32 + 0] = pool_weight;
+                        a_idx += 1;
+                        t_idx += 1;
                     }
 
-                    am[a_idx] = 1.0;
-                    auid[a_idx] = t_idx;
-                    atok[a_idx] = t_idx;
-                    atom_to_token[a_idx] = t_idx;
-
-                    pidx[@as(usize, t_idx) * max_apt_u32 + li] = a_idx;
-                    pw[@as(usize, t_idx) * max_apt_u32 + li] = pool_weight;
-                    a_idx += 1;
-                }
-                t_idx += 1;
+                    // Populate symmetric token_bonds & type_bonds (+1 offset already in lig_mod.LigandBond.boltz_type)
+                    for (lig.bonds) |bond| {
+                        const ti = t_start_lig + bond.a1;
+                        const tj = t_start_lig + bond.a2;
+                        tbonds[@as(usize, ti) * T + tj] = 1.0;
+                        tbonds[@as(usize, tj) * T + ti] = 1.0;
+                        tybonds[@as(usize, ti) * T + tj] = bond.boltz_type;
+                        tybonds[@as(usize, tj) * T + ti] = bond.boltz_type;
+                    }
+                },
             }
         }
 
@@ -788,7 +1093,9 @@ pub const Boltz2Input = struct {
         }
 
         // MSA features ([S, T, 36]) & profile ([T, 34])
-        const use_msa = (msa_opt != null and msa_opt.?.rows.len > 0 and msa_opt.?.rows[0].len == T);
+        // Supports either full-width MSA (cols == T) or first-protein-chain MSA (cols == first_protein_len)
+        const msa_cols: usize = if (msa_opt != null and msa_opt.?.rows.len > 0) msa_opt.?.rows[0].len else 0;
+        const use_msa = (msa_cols > 0 and (msa_cols == T or (first_protein_len > 0 and msa_cols == first_protein_len)));
         const S: u32 = if (use_msa) @intCast(@min(msa_opt.?.rows.len, max_msa_seqs)) else 1;
 
         const msa_profile_buf = try eng.allocF32(@as(usize, T) * (num_tokens + 1));
@@ -813,13 +1120,15 @@ pub const Boltz2Input = struct {
                 const dels = if (s_i < msa_data.deletions.len) msa_data.deletions[s_i] else null;
                 const paired_val: f32 = if (s_i == 0) 1.0 else 0.0;
                 for (0..T) |ti| {
+                    const in_msa_span = (ti < msa_cols);
                     const tok: u32 = if (s_i == 0)
                         token_res_type[ti]
+                    else if (in_msa_span)
+                        aaCharToBoltzToken(row[ti])
                     else
-                        aaCharToBoltzToken(row[ti]);
-                    const d_cnt: f32 = if (dels) |ds| @floatFromInt(ds[ti]) else 0.0;
+                        1; // gap '-' for non-MSA chains on homologous rows
+                    const d_cnt: f32 = if (in_msa_span) (if (dels) |ds| @floatFromInt(ds[ti]) else 0.0) else 0.0;
                     const has_del: f32 = if (d_cnt > 0.0) 1.0 else 0.0;
-                    // Exact Boltz-2 formula in featurizerv2.py line 1623: (pi / 2) * arctan(d / 3)
                     const del_val: f32 = (std.math.pi / 2.0) * std.math.atan(d_cnt / 3.0);
 
                     const base = (s_i * T + ti) * (num_tokens + 3);
@@ -845,6 +1154,7 @@ pub const Boltz2Input = struct {
 
         return .{
             .allocator = allocator,
+            .n_chains = @intCast(chains.len),
             .n_tokens = T,
             .n_atoms_real = N_real,
             .n_atoms_pad = N_pad,
@@ -854,10 +1164,12 @@ pub const Boltz2Input = struct {
             .asym_id = asym_id,
             .entity_id = entity_id,
             .sym_id = sym_id,
+            .mol_type = mol_type,
             .token_res_type = token_res_type,
             .token_to_rep_atom = token_to_rep_atom,
             .frames_idx = frames_idx,
             .atom_to_token = atom_to_token,
+            .atoms = atoms_meta,
             .atom_feats_buf = atom_feats_buf,
             .ref_pos_buf = ref_pos_buf,
             .atom_mask_buf = atom_mask_buf,
@@ -866,6 +1178,10 @@ pub const Boltz2Input = struct {
             .pool_idx_buf = pool_idx_buf,
             .pool_w_buf = pool_w_buf,
             .res_type_oh_buf = res_type_oh_buf,
+            .mol_type_buf = mol_type_buf,
+            .token_ones_buf = token_ones_buf,
+            .token_bonds_buf = token_bonds_buf,
+            .type_bonds_buf = type_bonds_buf,
             .msa_profile_buf = msa_profile_buf,
             .rel_pos_feats_buf = rel_pos_feats_buf,
             .msa_feats_buf = msa_feats_buf,
@@ -891,6 +1207,7 @@ pub const ConfidenceResult = struct {
     mean_plddt: f32, // [0, 100]
     ptm: f32,
     iptm: f32,
+    ligand_iptm: f32,
     gpde: f32,
     has_clash: bool,
     ranking_score: f32,
@@ -912,14 +1229,16 @@ pub const Boltz2 = struct {
     in_atom_to_token: gpu.Linear, // [384, 128]
     res_type_encoding: gpu.Linear, // [384, 33]
     msa_profile_encoding: gpu.Linear, // [384, 34]
-    in_const_s_buf: metal.Buffer, // [384] = method[1] + modified[0] + mol_type[0]
+    in_const_s_table: metal.Buffer, // [4, 384] = method[1] + modified[0] + mol_type[0..3]
 
     // 2. Trunk init & recycle
     s_init_lin: gpu.Linear,
     z_init_1: gpu.Linear,
     z_init_2: gpu.Linear,
     rel_pos_lin: gpu.Linear, // [128, 139]
-    z_const_init_buf: metal.Buffer, // [128] = token_bonds_type[0] + contact.encoding_unspecified
+    token_bonds_lin: gpu.Linear, // [128, 1]
+    token_bonds_type: metal.Buffer, // [7, 128]
+    contact_unspecified: metal.Buffer, // [128]
     s_norm: pf.LayerNorm,
     z_norm: pf.LayerNorm,
     s_recycle: gpu.Linear,
@@ -969,7 +1288,9 @@ pub const Boltz2 = struct {
     conf_s_input_to_s: gpu.Linear,
     conf_z_norm: pf.LayerNorm,
     conf_rel_pos_lin: gpu.Linear,
-    conf_z_const_buf: metal.Buffer, // [128] = conf.token_bonds_type[0] + conf.contact.encoding_unspecified
+    conf_token_bonds_lin: gpu.Linear, // [128, 1]
+    conf_token_bonds_type: metal.Buffer, // [7, 128]
+    conf_contact_unspecified: metal.Buffer, // [128]
     conf_s_to_z: gpu.Linear,
     conf_s_to_z_t: gpu.Linear,
     conf_s_to_z_p1: gpu.Linear,
@@ -1003,8 +1324,8 @@ pub const Boltz2 = struct {
         const res_type_encoding = try eng.loadLinear(store, "input_embedder.res_type_encoding", false, prefer_bf16);
         const msa_profile_encoding = try eng.loadLinear(store, "input_embedder.msa_profile_encoding", false, prefer_bf16);
 
-        // Pre-sum constant conditioning vectors for standard protein tokens
-        const in_const_s_buf = try eng.allocF32(token_s);
+        // Pre-sum constant conditioning vectors per mol_type (0=PROTEIN, 1=DNA, 2=RNA, 3=NONPOLYMER)
+        const in_const_s_table = try eng.allocF32(4 * token_s);
         {
             const m_emb = try eng.loadF32(store, "input_embedder.method_conditioning_init.weight");
             defer m_emb.deinit();
@@ -1012,12 +1333,14 @@ pub const Boltz2 = struct {
             defer mod_emb.deinit();
             const mol_emb = try eng.loadF32(store, "input_embedder.mol_type_conditioning_init.weight");
             defer mol_emb.deinit();
-            const dst = in_const_s_buf.slice(f32);
+            const dst = in_const_s_table.slice(f32);
             const ms = m_emb.slice(f32);
             const mods = mod_emb.slice(f32);
             const mols = mol_emb.slice(f32);
-            for (0..token_s) |c| {
-                dst[c] = ms[method_xray * token_s + c] + mods[0 * token_s + c] + mols[0 * token_s + c];
+            for (0..4) |mt| {
+                for (0..token_s) |c| {
+                    dst[mt * token_s + c] = ms[method_xray * token_s + c] + mods[0 * token_s + c] + mols[mt * token_s + c];
+                }
             }
         }
 
@@ -1025,18 +1348,9 @@ pub const Boltz2 = struct {
         const z_init_1 = try eng.loadLinear(store, "z_init_1", false, prefer_bf16);
         const z_init_2 = try eng.loadLinear(store, "z_init_2", false, prefer_bf16);
         const rel_pos_lin = try eng.loadLinear(store, "rel_pos.linear_layer", false, prefer_bf16);
-
-        const z_const_init_buf = try eng.allocF32(token_z);
-        {
-            const tbt = try eng.loadF32(store, "token_bonds_type.weight");
-            defer tbt.deinit();
-            const cu = try eng.loadF32(store, "contact_conditioning.encoding_unspecified");
-            defer cu.deinit();
-            const dst = z_const_init_buf.slice(f32);
-            const tbts = tbt.slice(f32);
-            const cus = cu.slice(f32);
-            for (0..token_z) |c| dst[c] = tbts[c] + cus[c];
-        }
+        const token_bonds_lin = try eng.loadLinear(store, "token_bonds", false, false);
+        const token_bonds_type = try eng.loadF32(store, "token_bonds_type.weight");
+        const contact_unspecified = try eng.loadF32(store, "contact_conditioning.encoding_unspecified");
 
         const s_norm = try pf.LayerNorm.load(eng, store, "s_norm", true, true);
         const z_norm = try pf.LayerNorm.load(eng, store, "z_norm", true, true);
@@ -1133,17 +1447,9 @@ pub const Boltz2 = struct {
         const conf_s_input_to_s = try eng.loadLinear(store, "confidence_module.s_input_to_s", false, prefer_bf16);
         const conf_z_norm = try pf.LayerNorm.load(eng, store, "confidence_module.z_norm", true, true);
         const conf_rel_pos_lin = try eng.loadLinear(store, "confidence_module.rel_pos.linear_layer", false, prefer_bf16);
-        const conf_z_const_buf = try eng.allocF32(token_z);
-        {
-            const tbt = try eng.loadF32(store, "confidence_module.token_bonds_type.weight");
-            defer tbt.deinit();
-            const cu = try eng.loadF32(store, "confidence_module.contact_conditioning.encoding_unspecified");
-            defer cu.deinit();
-            const dst = conf_z_const_buf.slice(f32);
-            const tbts = tbt.slice(f32);
-            const cus = cu.slice(f32);
-            for (0..token_z) |c| dst[c] = tbts[c] + cus[c];
-        }
+        const conf_token_bonds_lin = try eng.loadLinear(store, "confidence_module.token_bonds", false, false);
+        const conf_token_bonds_type = try eng.loadF32(store, "confidence_module.token_bonds_type.weight");
+        const conf_contact_unspecified = try eng.loadF32(store, "confidence_module.contact_conditioning.encoding_unspecified");
         const conf_s_to_z = try eng.loadLinear(store, "confidence_module.s_to_z", false, prefer_bf16);
         const conf_s_to_z_t = try eng.loadLinear(store, "confidence_module.s_to_z_transpose", false, prefer_bf16);
         const conf_s_to_z_p1 = try eng.loadLinear(store, "confidence_module.s_to_z_prod_in1", false, prefer_bf16);
@@ -1170,12 +1476,14 @@ pub const Boltz2 = struct {
             .in_atom_to_token = in_atom_to_token,
             .res_type_encoding = res_type_encoding,
             .msa_profile_encoding = msa_profile_encoding,
-            .in_const_s_buf = in_const_s_buf,
+            .in_const_s_table = in_const_s_table,
             .s_init_lin = s_init_lin,
             .z_init_1 = z_init_1,
             .z_init_2 = z_init_2,
             .rel_pos_lin = rel_pos_lin,
-            .z_const_init_buf = z_const_init_buf,
+            .token_bonds_lin = token_bonds_lin,
+            .token_bonds_type = token_bonds_type,
+            .contact_unspecified = contact_unspecified,
             .s_norm = s_norm,
             .z_norm = z_norm,
             .s_recycle = s_recycle,
@@ -1215,7 +1523,9 @@ pub const Boltz2 = struct {
             .conf_s_input_to_s = conf_s_input_to_s,
             .conf_z_norm = conf_z_norm,
             .conf_rel_pos_lin = conf_rel_pos_lin,
-            .conf_z_const_buf = conf_z_const_buf,
+            .conf_token_bonds_lin = conf_token_bonds_lin,
+            .conf_token_bonds_type = conf_token_bonds_type,
+            .conf_contact_unspecified = conf_contact_unspecified,
             .conf_s_to_z = conf_s_to_z,
             .conf_s_to_z_t = conf_s_to_z_t,
             .conf_s_to_z_p1 = conf_s_to_z_p1,
@@ -1240,12 +1550,14 @@ pub const Boltz2 = struct {
         self.in_atom_to_token.deinit();
         self.res_type_encoding.deinit();
         self.msa_profile_encoding.deinit();
-        self.in_const_s_buf.deinit();
+        self.in_const_s_table.deinit();
         self.s_init_lin.deinit();
         self.z_init_1.deinit();
         self.z_init_2.deinit();
         self.rel_pos_lin.deinit();
-        self.z_const_init_buf.deinit();
+        self.token_bonds_lin.deinit();
+        self.token_bonds_type.deinit();
+        self.contact_unspecified.deinit();
         self.s_norm.deinit();
         self.z_norm.deinit();
         self.s_recycle.deinit();
@@ -1291,7 +1603,9 @@ pub const Boltz2 = struct {
         self.conf_s_input_to_s.deinit();
         self.conf_z_norm.deinit();
         self.conf_rel_pos_lin.deinit();
-        self.conf_z_const_buf.deinit();
+        self.conf_token_bonds_lin.deinit();
+        self.conf_token_bonds_type.deinit();
+        self.conf_contact_unspecified.deinit();
         self.conf_s_to_z.deinit();
         self.conf_s_to_z_t.deinit();
         self.conf_s_to_z_p1.deinit();
@@ -1429,7 +1743,7 @@ pub const Boltz2 = struct {
 
             eng.gemmNT(&enc, inp.res_type_oh_buf, self.res_type_encoding.w, null, s_inputs, T, token_s, num_tokens, true);
             eng.gemmNT(&enc, inp.msa_profile_buf, self.msa_profile_encoding.w, null, s_inputs, T, token_s, num_tokens + 1, true);
-            eng.addBroadcastRows(&enc, s_inputs, self.in_const_s_buf, T, token_s, 1);
+            eng.gatherAddMasked(&enc, s_inputs, self.in_const_s_table, inp.mol_type_buf, inp.token_ones_buf, T, token_s);
 
             eng.linear(&enc, s_inputs, self.s_init_lin, s_init, T);
             eng.linear(&enc, inp.rel_pos_feats_buf, self.rel_pos_lin, rel_pos_enc, TT);
@@ -1437,7 +1751,9 @@ pub const Boltz2 = struct {
             eng.linear(&enc, s_inputs, self.z_init_1, z1, T);
             eng.linear(&enc, s_inputs, self.z_init_2, z2, T);
             eng.pairOuterAddPair(&enc, z_init, z1, z2, T, token_z);
-            eng.pairAddConst(&enc, z_init, self.z_const_init_buf, T, token_z);
+            eng.gemmNT(&enc, inp.token_bonds_buf, self.token_bonds_lin.w, null, z_init, TT, token_z, 1, true);
+            eng.pairAddEmbed(&enc, z_init, self.token_bonds_type, inp.type_bonds_buf, T, token_z);
+            eng.pairAddConst(&enc, z_init, self.contact_unspecified, T, token_z);
 
             enc.end();
             cb.commit();
@@ -2036,7 +2352,9 @@ pub const Boltz2 = struct {
 
             self.conf_z_norm.forward(eng, &enc, trunk.z_trunk, z_c, TT, token_z);
             eng.gemmNT(&enc, inp.rel_pos_feats_buf, self.conf_rel_pos_lin.w, null, z_c, TT, token_z, 139, true);
-            eng.pairAddConst(&enc, z_c, self.conf_z_const_buf, T, token_z);
+            eng.gemmNT(&enc, inp.token_bonds_buf, self.conf_token_bonds_lin.w, null, z_c, TT, token_z, 1, true);
+            eng.pairAddEmbed(&enc, z_c, self.conf_token_bonds_type, inp.type_bonds_buf, T, token_z);
+            eng.pairAddConst(&enc, z_c, self.conf_contact_unspecified, T, token_z);
 
             eng.linear(&enc, s_in_n, self.conf_s_to_z, s2z_1, T);
             eng.linear(&enc, s_in_n, self.conf_s_to_z_t, s2z_2, T);
@@ -2083,11 +2401,64 @@ pub const Boltz2 = struct {
             plddt_atom[ai] = plddt_token[inp.atom_to_token[ai]];
         }
 
-        // Frame collinearity mask for pTM / ipTM (matching confidence_utils.py)
+        // Frame collinearity mask for pTM / ipTM (matching confidence_utils.py & compute_frame_pred)
+        // Polymer tokens use fixed frames (N/CA/C or C1'/C3'/C4'); nonpolymer ligands with >=3 atoms
+        // dynamically form (nearest_1, self, nearest_2) within their chain on predicted coords.
+        const dyn_frames = try self.allocator.dupe([3]u32, inp.frames_idx);
+        defer self.allocator.free(dyn_frames);
         const frame_valid = try self.allocator.alloc(bool, T);
         defer self.allocator.free(frame_valid);
+
+        // Compute dynamic frames for NONPOLYMER chains
+        {
+            var t_pos: usize = 0;
+            while (t_pos < T) {
+                const cid = inp.asym_id[t_pos];
+                var t_end = t_pos + 1;
+                while (t_end < T and inp.asym_id[t_end] == cid) t_end += 1;
+                const chain_len = t_end - t_pos;
+                if (inp.mol_type[t_pos] == @backingInt(ChainKind.nonpolymer)) {
+                    if (chain_len >= 3) {
+                        for (t_pos..t_end) |ti| {
+                            const ai = inp.token_to_rep_atom[ti];
+                            const xi = coords[ai * 3 + 0];
+                            const yi = coords[ai * 3 + 1];
+                            const zi = coords[ai * 3 + 2];
+                            var best1_d: f32 = std.math.inf(f32);
+                            var best2_d: f32 = std.math.inf(f32);
+                            var best1_a: u32 = ai;
+                            var best2_a: u32 = ai;
+                            for (t_pos..t_end) |tj| {
+                                if (tj == ti) continue;
+                                const aj = inp.token_to_rep_atom[tj];
+                                const dx = xi - coords[aj * 3 + 0];
+                                const dy = yi - coords[aj * 3 + 1];
+                                const dz = zi - coords[aj * 3 + 2];
+                                const d2 = dx * dx + dy * dy + dz * dz;
+                                if (d2 < best1_d) {
+                                    best2_d = best1_d;
+                                    best2_a = best1_a;
+                                    best1_d = d2;
+                                    best1_a = aj;
+                                } else if (d2 < best2_d) {
+                                    best2_d = d2;
+                                    best2_a = aj;
+                                }
+                            }
+                            dyn_frames[ti] = .{ best1_a, ai, best2_a };
+                        }
+                    }
+                }
+                t_pos = t_end;
+            }
+        }
+
         for (0..T) |i| {
-            const fi = inp.frames_idx[i];
+            const fi = dyn_frames[i];
+            if (fi[0] == fi[1] or fi[1] == fi[2]) {
+                frame_valid[i] = false;
+                continue;
+            }
             const v1 = [3]f32{
                 coords[fi[1] * 3 + 0] - coords[fi[0] * 3 + 0],
                 coords[fi[1] * 3 + 1] - coords[fi[0] * 3 + 1],
@@ -2104,7 +2475,7 @@ pub const Boltz2 = struct {
             frame_valid[i] = (n1 > 1e-2 and n2 > 1e-2 and cos_a < 0.9063);
         }
 
-        // pTM & ipTM from PAE logits (64 bins in [0, 32])
+        // pTM, ipTM, and ligand_ipTM from PAE logits (64 bins in [0, 32])
         const nres_f: f64 = @floatFromInt(@max(T, 19));
         const d0: f64 = 1.24 * std.math.cbrt(nres_f - 15.0) - 1.8;
         var tm_bin_w: [64]f64 = undefined;
@@ -2117,6 +2488,7 @@ pub const Boltz2 = struct {
         const pae_ex = pae_inter_buf.slice(f32);
         var ptm: f64 = 0.0;
         var iptm: f64 = 0.0;
+        var ligand_iptm: f64 = 0.0;
         var has_multi_chain = false;
         for (0..T) |i| {
             if (!frame_valid[i]) continue;
@@ -2124,6 +2496,10 @@ pub const Boltz2 = struct {
             var cnt_ptm: f64 = 0.0;
             var row_iptm: f64 = 0.0;
             var cnt_iptm: f64 = 0.0;
+            var row_liptm: f64 = 0.0;
+            var cnt_liptm: f64 = 0.0;
+            const i_prot = (inp.mol_type[i] == @backingInt(ChainKind.protein));
+            const i_lig = (inp.mol_type[i] == @backingInt(ChainKind.nonpolymer));
             for (0..T) |j| {
                 const same = (inp.asym_id[i] == inp.asym_id[j]);
                 if (!same) has_multi_chain = true;
@@ -2134,10 +2510,17 @@ pub const Boltz2 = struct {
                 if (!same) {
                     row_iptm += tm_ij;
                     cnt_iptm += 1.0;
+                    const j_prot = (inp.mol_type[j] == @backingInt(ChainKind.protein));
+                    const j_lig = (inp.mol_type[j] == @backingInt(ChainKind.nonpolymer));
+                    if ((i_prot and j_lig) or (i_lig and j_prot)) {
+                        row_liptm += tm_ij;
+                        cnt_liptm += 1.0;
+                    }
                 }
             }
             if (cnt_ptm > 0.0) ptm = @max(ptm, row_ptm / cnt_ptm);
             if (cnt_iptm > 0.0) iptm = @max(iptm, row_iptm / cnt_iptm);
+            if (cnt_liptm > 0.0) ligand_iptm = @max(ligand_iptm, row_liptm / cnt_liptm);
         }
 
         // gPDE weighted by predicted distogram contact prob (first 20 bins, matching confidencev2.py lines 442-458)
@@ -2170,6 +2553,7 @@ pub const Boltz2 = struct {
             .mean_plddt = mean_plddt,
             .ptm = @floatCast(ptm),
             .iptm = @floatCast(iptm),
+            .ligand_iptm = @floatCast(ligand_iptm),
             .gpde = gpde,
             .has_clash = false,
             .ranking_score = ranking,

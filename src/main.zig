@@ -7,15 +7,21 @@ const usage_text =
     \\
     \\Supported models (zero Python/PyTorch/MLX runtime):
     \\  - SimpleFold2 (`155m`, `410m`, `850m`, `3b` + E1-600M + ESMC-6B + Confidence)
-    \\  - Boltz-2 (`boltz2` — full Pairformer trunk + EDM AtomDiffusion + Confidence)
+    \\  - Boltz-2 (`boltz2` — Protein, DNA, RNA, SMILES/CCD Ligands via zchem)
     \\
     \\USAGE:
     \\  zfold --sequence <SEQ[:SEQ2...]> -o <output.cif|output.pdb> [OPTIONS]
     \\  zfold --fasta <input.fa> -o <output.cif|output.pdb> [OPTIONS]
+    \\  zfold --model boltz2 --sequence <PROT> --smiles <SMI> -o complex.cif
     \\
     \\OPTIONS:
-    \\      --sequence SEQ       Amino-acid sequence (use ':' to separate chains)
-    \\      --fasta PATH         Input FASTA file (multiple records become chains)
+    \\      --sequence SEQ       Protein amino-acid sequence (use ':' to separate chains)
+    \\      --fasta PATH         Input protein FASTA file (multiple records become chains)
+    \\      --dna SEQ[:SEQ2]     DNA sequence chain(s) for Boltz-2 (A/C/G/T, ':' separated)
+    \\      --rna SEQ[:SEQ2]     RNA sequence chain(s) for Boltz-2 (A/C/G/U, ':' separated)
+    \\      --smiles SMILES      Small-molecule ligand SMILES for Boltz-2 (repeatable, via zchem)
+    \\      --ccd CODE|PATH      Small-molecule ligand CCD code or .cif file for Boltz-2 (repeatable)
+    \\      --ccd-dir DIR        Directory containing <CODE>.cif or components.cif.gz
     \\      --msa PATH[:PATH2]   Per-chain A3M MSA file(s)
     \\      --n-msa N            Homologous MSA rows (E1 default: 8; Boltz-2 max: 1024)
     \\  -o, --out PATH           Output structure file (.cif or .pdb, default: fold.cif)
@@ -47,6 +53,11 @@ const usage_text =
 const Config = struct {
     sequence: ?[]const u8 = null,
     fasta: ?[]const u8 = null,
+    dna: ?[]const u8 = null,
+    rna: ?[]const u8 = null,
+    smiles_list: []const []const u8 = &.{},
+    ccd_list: []const []const u8 = &.{},
+    ccd_dir: ?[]const u8 = null,
     msa_spec: ?[]const u8 = null,
     n_msa: u32 = 8,
     n_msa_set: bool = false,
@@ -78,8 +89,10 @@ fn fail(comptime fmt: []const u8, args: anytype) noreturn {
     std.process.exit(2);
 }
 
-fn parseArgs(args: []const []const u8) Config {
+fn parseArgs(arena: std.mem.Allocator, args: []const []const u8) !Config {
     var c: Config = .{};
+    var smiles_arr: std.ArrayList([]const u8) = .empty;
+    var ccd_arr: std.ArrayList([]const u8) = .empty;
     var i: usize = 1;
     while (i < args.len) : (i += 1) {
         const a = args[i];
@@ -101,6 +114,16 @@ fn parseArgs(args: []const []const u8) Config {
             c.sequence = nextVal(args, &i, a);
         } else if (std.mem.eql(u8, a, "--fasta")) {
             c.fasta = nextVal(args, &i, a);
+        } else if (std.mem.eql(u8, a, "--dna")) {
+            c.dna = nextVal(args, &i, a);
+        } else if (std.mem.eql(u8, a, "--rna")) {
+            c.rna = nextVal(args, &i, a);
+        } else if (std.mem.eql(u8, a, "--smiles")) {
+            try smiles_arr.append(arena, nextVal(args, &i, a));
+        } else if (std.mem.eql(u8, a, "--ccd")) {
+            try ccd_arr.append(arena, nextVal(args, &i, a));
+        } else if (std.mem.eql(u8, a, "--ccd-dir")) {
+            c.ccd_dir = nextVal(args, &i, a);
         } else if (std.mem.eql(u8, a, "--msa")) {
             c.msa_spec = nextVal(args, &i, a);
         } else if (std.mem.eql(u8, a, "--n-msa")) {
@@ -160,7 +183,10 @@ fn parseArgs(args: []const []const u8) Config {
             fail("unknown argument '{s}' (see --help)", .{a});
         }
     }
-    if (c.sequence == null and c.fasta == null) fail("provide --sequence or --fasta (see --help)", .{});
+    c.smiles_list = try smiles_arr.toOwnedSlice(arena);
+    c.ccd_list = try ccd_arr.toOwnedSlice(arena);
+    const has_any = (c.sequence != null or c.fasta != null or c.dna != null or c.rna != null or c.smiles_list.len > 0 or c.ccd_list.len > 0);
+    if (!has_any) fail("provide --sequence, --fasta, --dna, --rna, --smiles, or --ccd (see --help)", .{});
     return c;
 }
 
@@ -222,23 +248,9 @@ pub fn main(init: std.process.Init) !void {
         std.debug.print(usage_text, .{build_options.version});
         return;
     }
-    const cfg = parseArgs(args);
-
-    const seq_spec: []const u8 = if (cfg.sequence) |s|
-        s
-    else
-        try readFasta(arena, io, cfg.fasta.?);
+    const cfg = try parseArgs(arena, args);
 
     const home = init.environ_map.get("HOME") orelse ".";
-    const cache_root = cfg.cache_dir orelse (init.environ_map.get("SIMPLEFOLD2_CACHE") orelse try std.fs.path.join(arena, &.{ home, ".cache", "simplefold2" }));
-    const e1_dir = cfg.e1_dir orelse try std.fs.path.join(arena, &.{ cache_root, "e1-600m" });
-    const esmc_dir = cfg.esmc_dir orelse try std.fs.path.join(arena, &.{ cache_root, "esmc-6b" });
-    const sf2_subdir = try std.fmt.allocPrint(arena, "simplefold2_{s}", .{cfg.model});
-    const sf2_dir = cfg.sf2_dir orelse try std.fs.path.join(arena, &.{ cache_root, sf2_subdir });
-    const conf_dir = cfg.confidence_dir orelse try std.fs.path.join(arena, &.{ cache_root, "simplefold2_confidence" });
-
-    var pf = zfold.featurize.buildProtein(gpa, seq_spec) catch |err| fail("featurize: {s}", .{@errorName(err)});
-    defer pf.deinit();
 
     var eng = zfold.gpu.Engine.init() catch |err| fail("Metal GPU init: {s}", .{@errorName(err)});
     defer eng.deinit();
@@ -249,13 +261,37 @@ pub fn main(init: std.process.Init) !void {
             eng.dev.name(),
             @as(f64, @floatFromInt(eng.dev.working_set)) / (1024.0 * 1024.0 * 1024.0),
         });
-        std.debug.print("Target: {d} chain(s), {d} residues, {d} heavy atoms\n", .{ pf.chains.len, pf.n_tokens, pf.n_atoms });
     }
 
     const t_start = std.Io.Clock.awake.now(io);
     if (std.mem.eql(u8, cfg.model, "boltz2")) {
-        try runBoltz2(arena, gpa, io, &eng, &pf, &cfg, home, t_start);
+        try runBoltz2(arena, gpa, io, &eng, &cfg, home, t_start);
         return;
+    }
+
+    if (cfg.dna != null or cfg.rna != null or cfg.smiles_list.len > 0 or cfg.ccd_list.len > 0) {
+        fail("--dna, --rna, --smiles, and --ccd are currently supported with --model boltz2", .{});
+    }
+
+    const seq_spec: []const u8 = if (cfg.sequence) |s|
+        s
+    else if (cfg.fasta) |fp|
+        try readFasta(arena, io, fp)
+    else
+        fail("SimpleFold2 requires --sequence or --fasta", .{});
+
+    const cache_root = cfg.cache_dir orelse (init.environ_map.get("SIMPLEFOLD2_CACHE") orelse try std.fs.path.join(arena, &.{ home, ".cache", "simplefold2" }));
+    const e1_dir = cfg.e1_dir orelse try std.fs.path.join(arena, &.{ cache_root, "e1-600m" });
+    const esmc_dir = cfg.esmc_dir orelse try std.fs.path.join(arena, &.{ cache_root, "esmc-6b" });
+    const sf2_subdir = try std.fmt.allocPrint(arena, "simplefold2_{s}", .{cfg.model});
+    const sf2_dir = cfg.sf2_dir orelse try std.fs.path.join(arena, &.{ cache_root, sf2_subdir });
+    const conf_dir = cfg.confidence_dir orelse try std.fs.path.join(arena, &.{ cache_root, "simplefold2_confidence" });
+
+    var pf = zfold.featurize.buildProtein(gpa, seq_spec) catch |err| fail("featurize: {s}", .{@errorName(err)});
+    defer pf.deinit();
+
+    if (!cfg.quiet) {
+        std.debug.print("Target: {d} chain(s), {d} residues, {d} heavy atoms\n", .{ pf.chains.len, pf.n_tokens, pf.n_atoms });
     }
 
     // Parse optional per-chain MSA files for SimpleFold2 E1-600M
@@ -516,7 +552,6 @@ fn runBoltz2(
     gpa: std.mem.Allocator,
     io: std.Io,
     eng: *zfold.gpu.Engine,
-    pf: *const zfold.featurize.ProteinFeatures,
     cfg: *const Config,
     home: []const u8,
     t_start: std.Io.Timestamp,
@@ -524,11 +559,62 @@ fn runBoltz2(
     const b2_dir = cfg.boltz2_dir orelse try std.fs.path.join(arena, &.{ home, ".cache", "zfold", "boltz2" });
     const st_path = try std.fs.path.join(arena, &.{ b2_dir, "model.safetensors" });
 
-    // Extract chain sequences
-    const chain_seqs = try arena.alloc([]const u8, pf.chains.len);
-    for (pf.chains, 0..) |ch, i| chain_seqs[i] = ch.sequence;
+    // Build heterogeneous biomolecular chain list: protein, DNA, RNA, SMILES/CCD ligands
+    var chain_inputs: std.ArrayList(zfold.boltz2.ChainInput) = .empty;
+    defer chain_inputs.deinit(gpa);
+    var ligands: std.ArrayList(zfold.ligand.Ligand) = .empty;
+    defer {
+        for (ligands.items) |*l| l.deinit();
+        ligands.deinit(gpa);
+    }
 
-    // Optional A3M MSA (for single-chain or paired multi-chain A3M)
+    const prot_spec_opt: ?[]const u8 = if (cfg.sequence) |s|
+        s
+    else if (cfg.fasta) |fp|
+        try readFasta(arena, io, fp)
+    else
+        null;
+
+    if (prot_spec_opt) |pspec| {
+        var it = std.mem.splitScalar(u8, pspec, ':');
+        while (it.next()) |raw| {
+            const s = std.mem.trim(u8, raw, " \t\r\n");
+            if (s.len > 0) try chain_inputs.append(gpa, .{ .protein = s });
+        }
+    }
+    if (cfg.dna) |dspec| {
+        var it = std.mem.splitScalar(u8, dspec, ':');
+        while (it.next()) |raw| {
+            const s = std.mem.trim(u8, raw, " \t\r\n");
+            if (s.len > 0) try chain_inputs.append(gpa, .{ .dna = s });
+        }
+    }
+    if (cfg.rna) |rspec| {
+        var it = std.mem.splitScalar(u8, rspec, ':');
+        while (it.next()) |raw| {
+            const s = std.mem.trim(u8, raw, " \t\r\n");
+            if (s.len > 0) try chain_inputs.append(gpa, .{ .rna = s });
+        }
+    }
+
+    // Reserve ligand slots upfront so pointers stay stable
+    try ligands.ensureTotalCapacity(gpa, cfg.smiles_list.len + cfg.ccd_list.len);
+    for (cfg.smiles_list, 0..) |smi, idx| {
+        var cid_buf: [16]u8 = undefined;
+        const cid = try std.fmt.bufPrint(&cid_buf, "LIG{d}", .{idx + 1});
+        const lig = zfold.ligand.fromSmiles(gpa, smi, cid, cfg.seed +% idx) catch |err|
+            fail("SMILES parse/embed ({s}): {s}", .{ smi, @errorName(err) });
+        ligands.appendAssumeCapacity(lig);
+        try chain_inputs.append(gpa, .{ .ligand = &ligands.items[ligands.items.len - 1] });
+    }
+    for (cfg.ccd_list, 0..) |code_or_path, idx| {
+        const lig = zfold.ligand.loadCcd(gpa, io, code_or_path, cfg.ccd_dir, home, cfg.seed +% 1000 +% idx) catch |err|
+            fail("CCD load ({s}): {s}", .{ code_or_path, @errorName(err) });
+        ligands.appendAssumeCapacity(lig);
+        try chain_inputs.append(gpa, .{ .ligand = &ligands.items[ligands.items.len - 1] });
+    }
+
+    // Optional A3M MSA
     var msa_parsed: ?zfold.msa.Msa = null;
     defer if (msa_parsed) |*m| m.deinit();
     const max_msa: u32 = if (cfg.n_msa_set) cfg.n_msa else 1024;
@@ -537,13 +623,6 @@ fn runBoltz2(
         if (path.len > 0) {
             msa_parsed = zfold.msa.Msa.readA3mFile(gpa, io, path, max_msa) catch |err|
                 fail("MSA load ({s}): {s}", .{ path, @errorName(err) });
-            if (msa_parsed.?.rows.len > 0 and msa_parsed.?.rows[0].len != pf.n_tokens) {
-                std.debug.print("Warning: MSA width ({d}) != sequence length ({d}); falling back to single-sequence mode\n", .{
-                    msa_parsed.?.rows[0].len, pf.n_tokens,
-                });
-            } else if (!cfg.quiet) {
-                std.debug.print("Loaded Boltz-2 MSA: {d} rows (cap {d})\n", .{ msa_parsed.?.rows.len, max_msa });
-            }
         }
     }
 
@@ -555,15 +634,28 @@ fn runBoltz2(
         ref_pos_ov = readF32File(gpa, io, rp_path) catch null;
     }
 
-    var inp = try zfold.boltz2.Boltz2Input.build(
+    var inp = zfold.boltz2.Boltz2Input.buildComplex(
         gpa,
         eng,
-        chain_seqs,
+        chain_inputs.items,
         if (msa_parsed) |*m| m else null,
         max_msa,
         ref_pos_ov,
-    );
+    ) catch |err| fail("Boltz-2 featurize: {s}", .{@errorName(err)});
     defer inp.deinit();
+
+    if (!cfg.quiet) {
+        std.debug.print("Target: {d} chain(s), {d} tokens, {d} heavy atoms ({d} ligand(s))\n", .{
+            inp.n_chains, inp.n_tokens, inp.n_atoms_real, ligands.items.len,
+        });
+        if (msa_parsed) |m| {
+            if (inp.n_msa > 1) {
+                std.debug.print("Loaded Boltz-2 MSA: {d} rows (cap {d})\n", .{ inp.n_msa, max_msa });
+            } else if (m.rows.len > 1) {
+                std.debug.print("Warning: MSA width ({d}) did not match target/first-chain length; using single-sequence mode\n", .{m.rows[0].len});
+            }
+        }
+    }
 
     const t0 = std.Io.Clock.awake.now(io);
     if (!cfg.quiet) std.debug.print("[1/4] Loading Boltz-2 ({s}, bf16={any})...\n", .{ st_path, cfg.bf16 });
@@ -675,10 +767,16 @@ fn runBoltz2(
         std.debug.print("      Confidence done in {d:.0} ms:\n", .{elapsedMs(t3, t4)});
         for (order, 0..) |si, rank| {
             const m = scores[si];
-            if (pf.chains.len > 1) {
-                std.debug.print("        rank {d} (seed={d}): score={d:.4} pLDDT={d:.2} pTM={d:.4} ipTM={d:.4} gPDE={d:.3}\n", .{
-                    rank + 1, cfg.seed +% si, m.ranking_score, m.mean_plddt, m.ptm, m.iptm, m.gpde,
-                });
+            if (inp.n_chains > 1) {
+                if (ligands.items.len > 0) {
+                    std.debug.print("        rank {d} (seed={d}): score={d:.4} pLDDT={d:.2} pTM={d:.4} ipTM={d:.4} lig_ipTM={d:.4} gPDE={d:.3}\n", .{
+                        rank + 1, cfg.seed +% si, m.ranking_score, m.mean_plddt, m.ptm, m.iptm, m.ligand_iptm, m.gpde,
+                    });
+                } else {
+                    std.debug.print("        rank {d} (seed={d}): score={d:.4} pLDDT={d:.2} pTM={d:.4} ipTM={d:.4} gPDE={d:.3}\n", .{
+                        rank + 1, cfg.seed +% si, m.ranking_score, m.mean_plddt, m.ptm, m.iptm, m.gpde,
+                    });
+                }
             } else {
                 std.debug.print("        rank {d} (seed={d}): score={d:.4} pLDDT={d:.2} pTM={d:.4} gPDE={d:.3}\n", .{
                     rank + 1, cfg.seed +% si, m.ranking_score, m.mean_plddt, m.ptm, m.gpde,
@@ -689,11 +787,11 @@ fn runBoltz2(
 
     const best = order[0];
     const nr3: usize = @as(usize, inp.n_atoms_real) * 3;
-    try zfold.cif_writer.writeStructure(io, cfg.out_path, pf, samples[best][0..nr3], scores[best].plddt_atom);
+    try zfold.cif_writer.writeBoltz2Structure(io, cfg.out_path, &inp, samples[best][0..nr3], scores[best].plddt_atom);
     if (K > 1) {
         for (order, 0..) |si, rank| {
             const p = try sampleOutPath(arena, cfg.out_path, rank + 1);
-            try zfold.cif_writer.writeStructure(io, p, pf, samples[si][0..nr3], scores[si].plddt_atom);
+            try zfold.cif_writer.writeBoltz2Structure(io, p, &inp, samples[si][0..nr3], scores[si].plddt_atom);
         }
     }
 
@@ -706,15 +804,15 @@ fn runBoltz2(
         const total_s = elapsedMs(t_start, std.Io.Clock.awake.now(io)) / 1000.0;
         try jw.print(
             "{{\n  \"version\": \"{s}\",\n  \"model\": \"boltz2\",\n  \"bf16\": {any},\n  \"recycles\": {d},\n  \"steps\": {d},\n  \"n_chains\": {d},\n  \"n_tokens\": {d},\n  \"n_atoms\": {d},\n  \"elapsed_s\": {d:.3},\n  \"samples\": [\n",
-            .{ build_options.version, cfg.bf16, cfg.recycles, cfg.steps, pf.chains.len, pf.n_tokens, pf.n_atoms, total_s },
+            .{ build_options.version, cfg.bf16, cfg.recycles, cfg.steps, inp.n_chains, inp.n_tokens, inp.n_atoms_real, total_s },
         );
         for (order, 0..) |si, rank| {
             const spath = if (K == 1) cfg.out_path else try sampleOutPath(arena, cfg.out_path, rank + 1);
             const comma: []const u8 = if (rank + 1 < K) "," else "";
             const m = scores[si];
             try jw.print(
-                "    {{\"rank\": {d}, \"seed\": {d}, \"path\": \"{s}\", \"ranking_score\": {d:.5}, \"mean_plddt\": {d:.2}, \"ptm\": {d:.5}, \"iptm\": {d:.5}, \"gpde\": {d:.3}}}{s}\n",
-                .{ rank + 1, cfg.seed +% si, spath, m.ranking_score, m.mean_plddt, m.ptm, m.iptm, m.gpde, comma },
+                "    {{\"rank\": {d}, \"seed\": {d}, \"path\": \"{s}\", \"ranking_score\": {d:.5}, \"mean_plddt\": {d:.2}, \"ptm\": {d:.5}, \"iptm\": {d:.5}, \"ligand_iptm\": {d:.5}, \"gpde\": {d:.3}}}{s}\n",
+                .{ rank + 1, cfg.seed +% si, spath, m.ranking_score, m.mean_plddt, m.ptm, m.iptm, m.ligand_iptm, m.gpde, comma },
             );
         }
         try jw.writeAll("  ]\n}\n");
@@ -723,6 +821,6 @@ fn runBoltz2(
 
     const t_end = std.Io.Clock.awake.now(io);
     if (!cfg.quiet) {
-        std.debug.print("Wrote {s} ({d} atoms) in {d:.2} s total.\n", .{ cfg.out_path, pf.n_atoms, elapsedMs(t_start, t_end) / 1000.0 });
+        std.debug.print("Wrote {s} ({d} atoms) in {d:.2} s total.\n", .{ cfg.out_path, inp.n_atoms_real, elapsedMs(t_start, t_end) / 1000.0 });
     }
 }
