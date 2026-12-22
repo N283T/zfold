@@ -3116,6 +3116,9 @@ pub const Model = struct {
             if (guidance.rgi) |re| {
                 try re.minimize(x_den[0..N_real3], sh);
             }
+            if (guidance.sym_glue) |sg| {
+                try sg.project(x_den[0..N_real3], sh);
+            }
             if (inp_state) |*st_i| {
                 st_i.syncRigidAlign(x_hat[0..N_real3], x_den[0..N_real3]);
             }

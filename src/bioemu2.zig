@@ -1694,6 +1694,9 @@ pub const BioEmu2 = struct {
             if (guidance.rgi) |re| {
                 try re.minimize(denoised[0..N_real3], t_hat);
             }
+            if (guidance.sym_glue) |sg| {
+                try sg.project(denoised[0..N_real3], t_hat);
+            }
 
             if (inp_state) |*st_i| {
                 st_i.syncRigidAlign(noisy[0..N_real3], denoised[0..N_real3]);

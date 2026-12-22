@@ -2522,6 +2522,9 @@ pub const Model = struct {
             if (guidance.rgi) |re| {
                 try re.minimize(x_den, t_hat);
             }
+            if (guidance.sym_glue) |sg| {
+                try sg.project(x_den, t_hat);
+            }
             if (inp_state) |*st_i| {
                 st_i.syncRigidAlign(x_noisy, x_den);
             }

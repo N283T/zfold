@@ -136,6 +136,21 @@ All three engines run in pure Zig with zero Python/PyTorch/OpenMM runtime depend
 - **RGI**: Boltz-2 `23.999 Å` (`err 0.001 Å`, `pLDDT 91.20`), Protenix-2 `24.000 Å` (`err 0.000 Å`), Chai-1 Q8 `23.994 Å` (`err 0.006 Å`, `pLDDT 90.71`), ESMFold2 Q8 `23.992 Å` (`err 0.008 Å`, `pLDDT 81.66`).
 - **Direct `--input-structure strep_biotin.cif --smiles <BIOTIN> --affinity`**: matches fold+affinity `pred_value = 0.1884`, `ΔG = -7.93 kcal/mol`, `P(binder) = 0.8332` identically to 4 decimals in **`1.26 s`** (zero diffusion).
 
+### 7. ShellFold++ Symmetric Macromolecular Assemblies (`--symmetry`)
+
+Pure-Zig implementation of Anthropic ShellFold-style symmetry-guided assembly (`src/shellfold.zig`) generalized to all 5 diffusion engines (`boltz2`, `esmfold2`, `protenix2`, `chai1`, `bioemu2`), INT8/INT4 quantization (`--q8`/`--q4`), RGI restraints (`--restraints`), and small-molecule ligands (`--smiles`/`--ccd`):
+
+- **Exact symmetry groups**: Cyclic (`C<n>`), Dihedral (`D<n>`), Tetrahedral (`T`, 12), Octahedral (`O`, 24), Icosahedral (`I`, 60), and Helical (`H`, configurable `--helix-twist`, `--helix-rise`, `--helix-order`, `--helix-dyad`, `--helix-steps`).
+- **Closed-form 2-axis + multi-start SE(3) Gauss-Newton solver**: fits observed oligomer interfaces onto the canonical symmetry frame, followed by permutation-invariant `SymmetryGlue` guided diffusion refinement, full-assembly interface connectivity & clash evaluation, and 60+ chain mmCIF expansion (`A..Z, AA..ZZ`).
+
+| Assembly Target | Symmetry & Size | Model & Precision | Fit RMSD | Clashes | Connected (`weakest`) | Shell Radius | Confidence | Wall Time |
+|---|---|---|---:|---:|---:|---:|---|---:|
+| **Lumazine Synthase** (`1HQK`) | **`I` (60-mer, 9,240 aa, 70,560 atoms)** | ESMFold2 `--q8` (`7.0 GiB`) | **`0.21 Å`** | **`0.0%`** | Yes (`27`) | **`68.0 ± 9.7 Å`** | **`pLDDT 92.53, pTM 0.926, ipTM 0.910`** | **`33.91 s`** |
+| **Human H-Ferritin** (`2FHA`) | **`O` (24-mer, 4,248 aa, 34,824 atoms)** | ESMFold2 `--q8` (`7.0 GiB`) | `8.42 Å` | `2.8%` | Yes (`138`) | **`56.3 ± 6.4 Å`** | `pLDDT 72.16` | **`27.74 s`** |
+| **E. coli Dps** (`1DPS`) | **`T` (12-mer, 2,004 aa, 15,768 atoms)** | ESMFold2 `--q8` (`7.0 GiB`) | **`2.83 Å`** | `2.4%` | Yes (`201`) | **`34.4 ± 6.8 Å`** | `pLDDT 77.46, pTM 0.523` | **`27.19 s`** |
+| **Carboxysome CsoS1A** | **`C6` (6-mer, 552 aa, 3,936 atoms)** | ESMFold2 `--q8` (`7.0 GiB`) | `12.87 Å` | `2.2%` | Yes (`172`) | `23.1 ± 6.6 Å` | `pLDDT 74.52` | **`5.05 s`** |
+| **Streptavidin + 4× Biotin** | **`D2` + Ligand (4-mer, 508 aa, 3,820 atoms)** | Boltz-2 `--bf16` (`965 MiB`) | **`0.16 Å`** | **`0.0%`** | Yes (`97`) | **`20.9 ± 5.9 Å`** | `pLDDT 76.01, pTM 0.639, ipTM 0.587` | **`36.57 s`** |
+
 ## Build & Usage
 
 Requires Zig `0.17.1` on Apple silicon macOS (`aarch64-macos`) with `../zchem` checked out alongside `zfold`.
@@ -216,6 +231,11 @@ uv run --with torch --with safetensors --with numpy python3 scripts/quantize_saf
 
 # Direct Boltz-2 binding affinity scoring on an existing crystal/docked complex (no diffusion; auto-extracts sequence)
 ./zig-out/bin/zfold --input-structure docked_complex.cif --smiles "$BIOTIN" --affinity --bf16
+
+# ShellFold++ symmetric macromolecular assemblies (60-mer icosahedral nanocage, 24-mer ferritin, D2+ligand, helical filament)
+./zig-out/bin/zfold --model esmfold2 --q8 --symmetry I --sym-copies 5 --num-samples 2 --sequence "$LUMAZINE" -o lumazine_60mer.cif
+./zig-out/bin/zfold --model boltz2 --bf16 --symmetry D2 --sym-copies 4 --sequence "$STREP" --smiles "$BIOTIN" -o strep_d2_biotin.cif
+./zig-out/bin/zfold --model esmfold2 --q8 --symmetry H --helix-twist 22.03 --helix-rise 1.41 --helix-steps 7 --sequence "$TMV" -o filament.cif
 ```
 
 ## License

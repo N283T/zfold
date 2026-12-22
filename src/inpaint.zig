@@ -24,10 +24,12 @@ const Allocator = std.mem.Allocator;
 const boltz2 = @import("boltz2.zig");
 const sio = @import("structure_io.zig");
 const rgi = @import("rgi.zig");
+const shellfold_mod = @import("shellfold.zig");
 
 pub const DiffusionGuidance = struct {
     rgi: ?*const rgi.RestraintEngine = null,
     inpaint: ?*const InpaintPlan = null,
+    sym_glue: ?*const shellfold_mod.SymmetryGlue = null,
 };
 
 pub const InpaintOptions = struct {
