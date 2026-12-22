@@ -16,6 +16,8 @@ pub const pairformer = @import("pairformer.zig");
 pub const boltz2 = @import("boltz2.zig");
 pub const affinity = @import("affinity.zig");
 pub const structure_io = @import("structure_io.zig");
+pub const input_spec = @import("input_spec.zig");
+pub const ensemble = @import("ensemble.zig");
 pub const rgi = @import("rgi.zig");
 pub const inpaint = @import("inpaint.zig");
 pub const shellfold = @import("shellfold.zig");
@@ -43,6 +45,8 @@ test {
     _ = boltz2;
     _ = affinity;
     _ = structure_io;
+    _ = input_spec;
+    _ = ensemble;
     _ = rgi;
     _ = inpaint;
     _ = shellfold;

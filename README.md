@@ -183,8 +183,15 @@ Screen a fixed receptor target (`--sequence`/`--fasta` + optional `--msa`, `--dn
 
 ### 9. Built-In Interface & Pose Quality Metrics: ipSAE (`src/ipsae.zig`) & PoseBusters (`src/posebusters.zig`)
 
-- **ipSAE + pDockQ / pDockQ2 / LIS (`src/ipsae.zig`)**: Pure-Zig implementation of [DunbrackLab/IPSAE v4](https://github.com/DunbrackLab/IPSAE) computed automatically from the PAE matrix + Cβ coordinates + pLDDT across **all 6 PAE-capable models** (`af2-multimer`, `simplefold2 --confidence`, `boltz2`, `esmfold2`, `protenix2`, `chai1`) and `--screen` (`MDM2 + PMI`: `ipSAE = 0.9006, pDockQ2 = 0.7017, LIS = 0.7872` vs `polyG`: `0.0000`; `AF2-Multimer Q8 GCN4`: `ipSAE = 0.4308, pDockQ2 = 0.7681, LIS = 0.7694` in `0.62 s`; `SimpleFold2-155M Q8 GCN4`: `ipSAE = 0.3282, pDockQ2 = 0.7953, LIS = 0.6731`).
+- **ipSAE + pDockQ / pDockQ2 / LIS (`src/ipsae.zig`)**: Pure-Zig implementation of [DunbrackLab/IPSAE v4](https://github.com/DunbrackLab/IPSAE) computed automatically from the PAE matrix + Cβ coordinates + pLDDT across **all 7 PAE-capable models** (`af2-multimer`, `af3`, `simplefold2 --confidence`, `boltz2`, `esmfold2`, `protenix2`, `chai1`) and `--screen` (`MDM2 + PMI`: `ipSAE = 0.9006, pDockQ2 = 0.7017, LIS = 0.7872` vs `polyG`: `0.0000`; `AF2-Multimer Q8 GCN4`: `ipSAE = 0.4308, pDockQ2 = 0.7681, LIS = 0.7694` in `0.62 s`; `SimpleFold2-155M Q8 GCN4`: `ipSAE = 0.3282, pDockQ2 = 0.7953, LIS = 0.6731`).
 - **PoseBusters (`src/posebusters.zig`)**: Zero-RDKit, `zchem`-powered 10-check physical/chemical pose validator (connectivity, covalent bond lengths ±20%, 1,3-bond angles ±20%, internal vdW clash, 5/6-membered aromatic ring flatness ≤ 0.10 Å, sp² C=C double-bond flatness ≤ 0.10 Å, tetrahedral chirality preservation, ligand–protein distance ≤ 5.0 Å, protein steric clash `d/(r_i+r_j) ≥ 0.75`, and 3D voxel `ShapeTversky(α=1,β=0,vdw=0.8) ≤ 0.05` volume overlap). Auto-runs on every predicted protein–ligand complex (`Boltz-2 Strep+Biotin`: **`PB-valid=true (10/10)`**, `min_prot_d = 2.57 Å`, `vol_ov = 0.00%`, `< 1 ms`).
+
+### 10. Unified YAML & Official AF3 JSON Input (`--input`), Real Templates (`--template`), Cyclic/Covalent Bonds, & Multi-Model Consensus (`src/input_spec.zig`, `src/ensemble.zig`)
+
+- **Unified Pure-Zig Input Parser (`-i` / `--input job.yaml|af3_job.json`)**: Automatically parses **unified zfold YAML**, **Boltz-2 YAML** (`sequences`, `constraints: [bond, contact, pocket]`, `templates`, `properties: [affinity]`), and **official AlphaFold 3 JSON** (`dialect: "alphafold3"`, directly consuming `zafdb` output with inline `unpairedMsa`/`pairedMsa`, inline `mmcif` templates + `queryIndices`/`templateIndices`, and `bondedAtomPairs`) — executable on any of the 9 models via `--model` override.
+- **Real AF3 `TemplateEmbedding` (`--template` / YAML `templates:` / AF3 JSON `templates`)**: Computes exact AF3 squared Cβ distograms (`39` bins), `pseudo_beta_mask`, `aatype_i/j`, `Rot3Array.from_two_vectors(C-CA, N-CA)` backbone unit vectors, and 2-block `c_t=64` Pairformer across arbitrary multi-template sets (`Streptavidin + Biotin` zero-MSA AF3: `pLDDT 37.30 -> 96.40`, `pTM 0.278 -> 0.939`, `ipTM 0.284 -> 0.965`, `PB-valid 10/10`, `dG -7.94 kcal/mol` in `3.21 s` total, `+2 ms` trunk overhead).
+- **Cyclic Peptides (`--cyclic` / `cyclic: true`) & Covalent Bonds (`bondedAtomPairs` / `constraints.bond`)**: Injects covalent token-bond features into AF3/Boltz-2 trunks and activates analytical RGI bond/contact/pocket restraints across all generative models (`cyclo-(CWKDGVPLNYCR)` + Cys1–Cys11 disulfide: head-to-tail `C(12)–N(1) = 1.330 Å`, disulfide `SG(1)–SG(11) = 2.050 Å` on both AF3 & Boltz-2, `1.01 Å` inter-model Cα RMSD).
+- **Multi-Model Consensus Ensemble (`--model af3,boltz2,protenix2,esmfold2,openfold` or YAML `models:`)**: Sequentially executes all requested models on the same input spec, computes the full all-vs-all pairwise Kabsch Cα RMSD & Zhang–Skolnick TM-score matrix, ranks by composite self-confidence + structural consensus (`ensemble_ranking.csv`, `ensemble_summary.json`, `best.cif`), and isolates outliers (`MDM2+PMI` 4-model Q8 ensemble in **`11.20 s`**: `boltz2` vs `esmfold2` **`TM = 0.9805, 0.66 Å`**, `af3` **`TM = 0.885, 1.62 Å`**; `1UBQ` 5-model Q8 ensemble in **`17.02 s`**).
 
 ## Build & Usage
 
@@ -280,6 +287,14 @@ uv run --with torch --with safetensors --with numpy python3 scripts/quantize_saf
 ./zig-out/bin/zfold --sequence "$LONG_REC" --crop-ref crystal_complex.cif --screen ligands.smi --genfree --recycles 3 --bf16 --screen-out pocket_screen
 ./zig-out/bin/zfold --model esmfold2 --q8 --sequence "$MDM2" --screen peptides.fasta --screen-out ppi_screen
 ./zig-out/bin/zfold --model boltz2 --bf16 --affinity --sequence "$STREP" --screen mixed.tsv --screen-out mixed_screen
+
+# Unified YAML (zfold / Boltz-2) & Official AF3 / zafdb JSON + Multi-Model Consensus Ensemble
+./zig-out/bin/zfold --input boltz_job.yaml -o out.cif
+./zig-out/bin/zfold --input boltz_job.yaml --model af3 --bf16 -o af3_out.cif
+./zig-out/bin/zfold --input zafdb_af3_job.json --bf16 --affinity -o af3_with_msa_and_templates.cif
+./zig-out/bin/zfold --model af3 --bf16 --sequence "$SEQ" --template ref.cif -o templated.cif
+./zig-out/bin/zfold --model af3 --bf16 --sequence CWKDGVPLNYCR --cyclic -o cyclic.cif
+./zig-out/bin/zfold --input complex.yaml --model af3,boltz2,protenix2,esmfold2,openfold --q8 --ensemble-out ens_out
 ```
 
 ## License

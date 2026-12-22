@@ -156,6 +156,36 @@ pub const RestraintEngine = struct {
             self.conformers.items.len == 0;
     }
 
+    /// Programmatically append a distance restraint (used by unified YAML/AF3 JSON covalent bonds,
+    /// cyclic head-to-tail bonds, and Boltz contact/pocket constraints).
+    pub fn addDistanceRestraint(
+        self: *RestraintEngine,
+        group1: []const u32,
+        group2: []const u32,
+        kind: PenaltyKind,
+        target: f64,
+        slack: f64,
+        weight: f64,
+        start_sigma: f64,
+        stop_sigma: f64,
+    ) !void {
+        if (group1.len == 0 or group2.len == 0) return;
+        const g1 = try self.allocator.dupe(u32, group1);
+        errdefer self.allocator.free(g1);
+        const g2 = try self.allocator.dupe(u32, group2);
+        errdefer self.allocator.free(g2);
+        try self.distances.append(self.allocator, .{
+            .group1 = g1,
+            .group2 = g2,
+            .kind = kind,
+            .target = target,
+            .slack = slack,
+            .weight = weight,
+            .start_sigma = start_sigma,
+            .stop_sigma = stop_sigma,
+        });
+    }
+
     /// Build sparse active-atom index map after all restraints have been added.
     pub fn finalizeSetup(self: *RestraintEngine, n_total_atoms: usize) !void {
         if (self.active_atoms.len > 0) self.allocator.free(self.active_atoms);

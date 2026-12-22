@@ -30,6 +30,7 @@ const boltz2 = @import("boltz2.zig");
 const inpaint_mod = @import("inpaint.zig");
 const ipsae_mod = @import("ipsae.zig");
 const msa_mod = @import("msa.zig");
+const sio = @import("structure_io.zig");
 const cif_writer = @import("cif_writer.zig");
 
 pub const c_s: u32 = 384;
@@ -1409,6 +1410,21 @@ pub const Af3Input = struct {
         };
     }
 
+    /// Inject symmetric covalent bond features (e.g. AF3 `bondedAtomPairs`, Boltz `bond`,
+    /// or `cyclic: true` head-to-tail peptide bonds) directly into `bond [T*T, 1]`.
+    pub fn addTokenBonds(self: *Af3Input, pairs: []const [2]u32) void {
+        const T: usize = self.n_tokens;
+        const bd_s = self.bond.slice(f32);
+        for (pairs) |pr| {
+            const a = pr[0];
+            const b = pr[1];
+            if (a < T and b < T and a != b) {
+                bd_s[@as(usize, a) * T + b] = 1.0;
+                bd_s[@as(usize, b) * T + a] = 1.0;
+            }
+        }
+    }
+
     pub fn writePdb(self: *const Af3Input, allocator: Allocator, coords: []const f32, plddt_atom: ?[]const f32) ![]u8 {
         var out: std.ArrayList(u8) = .empty;
         errdefer out.deinit(allocator);
@@ -1518,6 +1534,237 @@ pub const ConfidenceResult = struct {
     }
 };
 
+/// Extracted per-token structural template features for AF3 `TemplateEmbedding`.
+pub const TemplateHit = struct {
+    allocator: Allocator,
+    n_tokens: u32,
+    aatype: []u32, // [T] AF3 polymer index (0..30, gap=21 for unmapped tokens)
+    pb_pos: [][3]f32, // [T] pseudo-beta (CB, or CA for Gly) coordinates
+    pb_mask: []f32, // [T] 1.0 if pseudo-beta atom resolved
+    bb_n: [][3]f32, // [T] backbone N
+    bb_ca: [][3]f32, // [T] backbone CA
+    bb_c: [][3]f32, // [T] backbone C
+    bb_mask: []f32, // [T] 1.0 if N, CA, C all resolved
+    n_mapped_residues: usize,
+
+    pub fn deinit(self: *TemplateHit) void {
+        self.allocator.free(self.aatype);
+        self.allocator.free(self.pb_pos);
+        self.allocator.free(self.pb_mask);
+        self.allocator.free(self.bb_n);
+        self.allocator.free(self.bb_ca);
+        self.allocator.free(self.bb_c);
+        self.allocator.free(self.bb_mask);
+        self.* = undefined;
+    }
+};
+
+/// Build an AF3 `TemplateHit` from a parsed `.cif`/`.pdb` structure.
+/// Maps template residues onto `inp` either via explicit AF3 JSON `(query_indices, template_indices)`
+/// for `target_chain_idx` OR automatically via `structure_io.alignTemplateToTarget`.
+pub fn buildTemplateHitFromParsed(
+    allocator: Allocator,
+    inp: *const Af3Input,
+    parsed: *const sio.ParsedStructure,
+    target_chain_idx: ?usize,
+    template_chain_id: ?[]const u8,
+    query_indices: []const u32,
+    template_indices: []const u32,
+) !TemplateHit {
+    const T: usize = inp.n_tokens;
+    const aatype = try allocator.alloc(u32, T);
+    errdefer allocator.free(aatype);
+    const pb_pos = try allocator.alloc([3]f32, T);
+    errdefer allocator.free(pb_pos);
+    const pb_mask = try allocator.alloc(f32, T);
+    errdefer allocator.free(pb_mask);
+    const bb_n = try allocator.alloc([3]f32, T);
+    errdefer allocator.free(bb_n);
+    const bb_ca = try allocator.alloc([3]f32, T);
+    errdefer allocator.free(bb_ca);
+    const bb_c = try allocator.alloc([3]f32, T);
+    errdefer allocator.free(bb_c);
+    const bb_mask = try allocator.alloc(f32, T);
+    errdefer allocator.free(bb_mask);
+
+    @memset(aatype, 21); // AF3 gap token = 21 for unmapped positions
+    @memset(pb_pos, .{ 0, 0, 0 });
+    @memset(pb_mask, 0.0);
+    @memset(bb_n, .{ 0, 0, 0 });
+    @memset(bb_ca, .{ 0, 0, 0 });
+    @memset(bb_c, .{ 0, 0, 0 });
+    @memset(bb_mask, 0.0);
+
+    var n_mapped: usize = 0;
+
+    // Case 1: Explicit AF3 JSON index mapping (`queryIndices` & `templateIndices`)
+    if (target_chain_idx != null and query_indices.len > 0 and query_indices.len == template_indices.len) {
+        const target_asym: u32 = @intCast(target_chain_idx.? + 1);
+        // Find token indices belonging to `target_asym`
+        var chain_toks: std.ArrayList(usize) = .empty;
+        defer chain_toks.deinit(allocator);
+        for (0..T) |t| {
+            if (inp.token_asym_id[t] == target_asym) try chain_toks.append(allocator, t);
+        }
+
+        // Group parsed template polymer residues (optionally filtered by template_chain_id)
+        const TplRes = struct { start: usize, end: usize, aa_id: u32 };
+        var tpl_res: std.ArrayList(TplRes) = .empty;
+        defer tpl_res.deinit(allocator);
+        const filter_cid: ?u8 = if (template_chain_id) |tc| (if (tc.len > 0) tc[0] else null) else null;
+
+        var ai: usize = 0;
+        while (ai < parsed.atoms.len) {
+            const a = parsed.atoms[ai];
+            if (a.is_het or (filter_cid != null and a.chain_id != filter_cid.?)) {
+                ai += 1;
+                continue;
+            }
+            const rstart = ai;
+            const rseq = a.resseq;
+            const cid = a.chain_id;
+            const comp = a.compId();
+            while (ai < parsed.atoms.len and !parsed.atoms[ai].is_het and parsed.atoms[ai].chain_id == cid and parsed.atoms[ai].resseq == rseq) : (ai += 1) {}
+            const aa1 = sio.res3ToAa1(comp) orelse continue;
+            const aa_id: u32 = if (aa.lookup(aa1)) |tmpl| tmpl.restype_idx else 20;
+            try tpl_res.append(allocator, .{ .start = rstart, .end = ai, .aa_id = aa_id });
+        }
+
+        for (query_indices, template_indices) |qi, ti_idx| {
+            if (qi >= chain_toks.items.len or ti_idx >= tpl_res.items.len) continue;
+            const tok = chain_toks.items[qi];
+            const tr = tpl_res.items[ti_idx];
+            var has_n = false;
+            var has_ca = false;
+            var has_c = false;
+            var has_cb = false;
+            var p_n: [3]f32 = .{ 0, 0, 0 };
+            var p_ca: [3]f32 = .{ 0, 0, 0 };
+            var p_c: [3]f32 = .{ 0, 0, 0 };
+            var p_cb: [3]f32 = .{ 0, 0, 0 };
+            for (parsed.atoms[tr.start..tr.end]) |pa| {
+                const nm = pa.atomName();
+                if (std.mem.eql(u8, nm, "N")) {
+                    p_n = pa.pos;
+                    has_n = true;
+                } else if (std.mem.eql(u8, nm, "CA")) {
+                    p_ca = pa.pos;
+                    has_ca = true;
+                } else if (std.mem.eql(u8, nm, "C")) {
+                    p_c = pa.pos;
+                    has_c = true;
+                } else if (std.mem.eql(u8, nm, "CB")) {
+                    p_cb = pa.pos;
+                    has_cb = true;
+                }
+            }
+            aatype[tok] = tr.aa_id;
+            if (tr.aa_id == 7) { // GLY -> pseudo-beta is CA
+                if (has_ca) {
+                    pb_pos[tok] = p_ca;
+                    pb_mask[tok] = 1.0;
+                }
+            } else if (has_cb) {
+                pb_pos[tok] = p_cb;
+                pb_mask[tok] = 1.0;
+            }
+            if (has_n and has_ca and has_c) {
+                bb_n[tok] = p_n;
+                bb_ca[tok] = p_ca;
+                bb_c[tok] = p_c;
+                bb_mask[tok] = 1.0;
+            }
+            if (pb_mask[tok] > 0.0 or bb_mask[tok] > 0.0) n_mapped += 1;
+        }
+    } else {
+        // Case 2: Gotoh affine-gap alignment of template structure onto `inp.atom_records`
+        // Optional filtering to a specific target chain and/or template chain
+        var filtered_atoms: std.ArrayList(sio.ParsedAtom) = .empty;
+        defer filtered_atoms.deinit(allocator);
+        const filter_cid: ?u8 = if (template_chain_id) |tc| (if (tc.len > 0) tc[0] else null) else null;
+        if (filter_cid) |fc| {
+            for (parsed.atoms) |pa| {
+                if (pa.chain_id == fc) try filtered_atoms.append(allocator, pa);
+            }
+        }
+        const effective_parsed: sio.ParsedStructure = if (filter_cid != null and filtered_atoms.items.len > 0)
+            .{ .allocator = allocator, .atoms = filtered_atoms.items }
+        else
+            parsed.*;
+
+        const mapped = try sio.alignTemplateToTarget(allocator, &effective_parsed, inp.atom_records);
+        defer allocator.free(mapped.coords);
+        defer allocator.free(mapped.mask);
+
+        const a2t_s = inp.atom_to_token.slice(u32);
+        const has_n = try allocator.alloc(bool, T);
+        defer allocator.free(has_n);
+        const has_ca = try allocator.alloc(bool, T);
+        defer allocator.free(has_ca);
+        const has_c = try allocator.alloc(bool, T);
+        defer allocator.free(has_c);
+        const has_cb = try allocator.alloc(bool, T);
+        defer allocator.free(has_cb);
+        @memset(has_n, false);
+        @memset(has_ca, false);
+        @memset(has_c, false);
+        @memset(has_cb, false);
+
+        for (inp.atom_records, 0..) |rec, ai| {
+            if (!mapped.mask[ai] or rec.is_het) continue;
+            const tok = a2t_s[ai];
+            if (tok >= T) continue;
+            if (target_chain_idx) |tci| {
+                if (inp.token_asym_id[tok] != @as(u32, @intCast(tci + 1))) continue;
+            }
+            const aa1 = sio.res3ToAa1(rec.compId()) orelse continue;
+            if (aa.lookup(aa1)) |tmpl| aatype[tok] = tmpl.restype_idx;
+            const nm = rec.atomName();
+            const pos = [3]f32{ mapped.coords[ai * 3 + 0], mapped.coords[ai * 3 + 1], mapped.coords[ai * 3 + 2] };
+            if (std.mem.eql(u8, nm, "N")) {
+                bb_n[tok] = pos;
+                has_n[tok] = true;
+            } else if (std.mem.eql(u8, nm, "CA")) {
+                bb_ca[tok] = pos;
+                has_ca[tok] = true;
+            } else if (std.mem.eql(u8, nm, "C")) {
+                bb_c[tok] = pos;
+                has_c[tok] = true;
+            } else if (std.mem.eql(u8, nm, "CB")) {
+                pb_pos[tok] = pos;
+                has_cb[tok] = true;
+            }
+        }
+        for (0..T) |tok| {
+            if (aatype[tok] == 7) { // GLY
+                if (has_ca[tok]) {
+                    pb_pos[tok] = bb_ca[tok];
+                    pb_mask[tok] = 1.0;
+                }
+            } else if (has_cb[tok]) {
+                pb_mask[tok] = 1.0;
+            }
+            if (has_n[tok] and has_ca[tok] and has_c[tok]) {
+                bb_mask[tok] = 1.0;
+            }
+            if (pb_mask[tok] > 0.0 or bb_mask[tok] > 0.0) n_mapped += 1;
+        }
+    }
+
+    return .{
+        .allocator = allocator,
+        .n_tokens = @intCast(T),
+        .aatype = aatype,
+        .pb_pos = pb_pos,
+        .pb_mask = pb_mask,
+        .bb_n = bb_n,
+        .bb_ca = bb_ca,
+        .bb_c = bb_c,
+        .bb_mask = bb_mask,
+        .n_mapped_residues = n_mapped,
+    };
+}
+
 // ============================================================================
 // AlphaFold 3 Model
 // ============================================================================
@@ -1545,6 +1792,17 @@ pub const Model = struct {
     templ_query_ln: LayerNormW,
     templ_emb_8: gpu.Linear, // [64, 128]
     templ_empty_bias: metal.Buffer, // [64] = emb_2[:, 0] + emb_3[:, 0] (for empty template aatype=0)
+    // CPU copies of template pair embedding weights 0..7 for real structural templates:
+    // 0: dgram [64, 39], 1: pb_mask [64], 2: aa_j [64, 31], 3: aa_i [64, 31],
+    // 4..6: unit_vec x/y/z [64], 7: bb_mask [64]
+    templ_emb_0: []f32,
+    templ_emb_1: []f32,
+    templ_emb_2: []f32,
+    templ_emb_3: []f32,
+    templ_emb_4: []f32,
+    templ_emb_5: []f32,
+    templ_emb_6: []f32,
+    templ_emb_7: []f32,
     templ_blocks: [n_templ_blocks]PairformerBlockW,
     templ_out_ln: LayerNormW,
     templ_out_lin: gpu.Linear, // [128, 64]
@@ -1621,16 +1879,29 @@ pub const Model = struct {
         errdefer templ_query_ln.deinit();
         var templ_emb_8 = try eng.loadLinear(&store, "templ.emb_8", false, false);
         errdefer templ_emb_8.deinit();
+        // Load template_pair_embedding_{0..7} CPU weights (tiny, < 250 KB total) for real templates
+        const templ_emb_0 = try readF32Alloc(allocator, &store, "templ.emb_0.weight"); // [64, 39]
+        errdefer allocator.free(templ_emb_0);
+        const templ_emb_1 = try readF32Alloc(allocator, &store, "templ.emb_1.weight"); // [64, 1]
+        errdefer allocator.free(templ_emb_1);
+        const templ_emb_2 = try readF32Alloc(allocator, &store, "templ.emb_2.weight"); // [64, 31]
+        errdefer allocator.free(templ_emb_2);
+        const templ_emb_3 = try readF32Alloc(allocator, &store, "templ.emb_3.weight"); // [64, 31]
+        errdefer allocator.free(templ_emb_3);
+        const templ_emb_4 = try readF32Alloc(allocator, &store, "templ.emb_4.weight"); // [64, 1]
+        errdefer allocator.free(templ_emb_4);
+        const templ_emb_5 = try readF32Alloc(allocator, &store, "templ.emb_5.weight"); // [64, 1]
+        errdefer allocator.free(templ_emb_5);
+        const templ_emb_6 = try readF32Alloc(allocator, &store, "templ.emb_6.weight"); // [64, 1]
+        errdefer allocator.free(templ_emb_6);
+        const templ_emb_7 = try readF32Alloc(allocator, &store, "templ.emb_7.weight"); // [64, 1]
+        errdefer allocator.free(templ_emb_7);
         // Precompute empty-template constant vector: emb_2[:, 0] + emb_3[:, 0] (aatype=0 one-hot)
-        const e2_raw = try readF32Alloc(allocator, &store, "templ.emb_2.weight"); // [64, 31]
-        defer allocator.free(e2_raw);
-        const e3_raw = try readF32Alloc(allocator, &store, "templ.emb_3.weight"); // [64, 31]
-        defer allocator.free(e3_raw);
         const templ_empty_bias = try eng.allocF32(c_t);
         errdefer templ_empty_bias.deinit();
         const teb_s = templ_empty_bias.slice(f32);
         for (0..c_t) |c| {
-            teb_s[c] = e2_raw[c * num_restypes + 0] + e3_raw[c * num_restypes + 0];
+            teb_s[c] = templ_emb_2[c * num_restypes + 0] + templ_emb_3[c * num_restypes + 0];
         }
         var templ_blocks: [n_templ_blocks]PairformerBlockW = undefined;
         var tb_loaded: usize = 0;
@@ -1772,6 +2043,14 @@ pub const Model = struct {
             .templ_query_ln = templ_query_ln,
             .templ_emb_8 = templ_emb_8,
             .templ_empty_bias = templ_empty_bias,
+            .templ_emb_0 = templ_emb_0,
+            .templ_emb_1 = templ_emb_1,
+            .templ_emb_2 = templ_emb_2,
+            .templ_emb_3 = templ_emb_3,
+            .templ_emb_4 = templ_emb_4,
+            .templ_emb_5 = templ_emb_5,
+            .templ_emb_6 = templ_emb_6,
+            .templ_emb_7 = templ_emb_7,
             .templ_blocks = templ_blocks,
             .templ_out_ln = templ_out_ln,
             .templ_out_lin = templ_out_lin,
@@ -1822,6 +2101,14 @@ pub const Model = struct {
         self.templ_query_ln.deinit();
         self.templ_emb_8.deinit();
         self.templ_empty_bias.deinit();
+        self.allocator.free(self.templ_emb_0);
+        self.allocator.free(self.templ_emb_1);
+        self.allocator.free(self.templ_emb_2);
+        self.allocator.free(self.templ_emb_3);
+        self.allocator.free(self.templ_emb_4);
+        self.allocator.free(self.templ_emb_5);
+        self.allocator.free(self.templ_emb_6);
+        self.allocator.free(self.templ_emb_7);
         for (&self.templ_blocks) |*tb| tb.deinit();
         self.templ_out_ln.deinit();
         self.templ_out_lin.deinit();
@@ -2204,7 +2491,134 @@ pub const Model = struct {
     // Stage 1: Evoformer Conditioning + Recycling Trunk
     // ========================================================================
 
+    /// Precompute cycle-invariant template pair embedding sum `emb_0..7` `[T*T, 64]` on CPU
+    /// matching `SingleTemplateEmbedding.construct_input` in `alphafold3/model/network/template_modules.py`.
+    fn precomputeTemplateConst(
+        self: *const Model,
+        eng: *gpu.Engine,
+        inp: *const Af3Input,
+        hit: *const TemplateHit,
+    ) !metal.Buffer {
+        const T: usize = inp.n_tokens;
+        const buf = try eng.allocF32(T * T * c_t);
+        errdefer buf.deinit();
+        const out = buf.slice(f32);
+
+        // Precompute squared distogram bin edges (min_bin=3.25, max_bin=50.75, 39 bins)
+        var lower_sq: [dist_bins]f32 = undefined;
+        var upper_sq: [dist_bins]f32 = undefined;
+        for (0..dist_bins) |b| {
+            const edge = 3.25 + (50.75 - 3.25) * (@as(f32, @floatFromInt(b)) / @as(f32, @floatFromInt(dist_bins - 1)));
+            lower_sq[b] = edge * edge;
+        }
+        for (0..dist_bins - 1) |b| upper_sq[b] = lower_sq[b + 1];
+        upper_sq[dist_bins - 1] = 1e8;
+
+        // Precompute per-residue backbone rotation R_i from (C - CA, N - CA) matching
+        // `Rot3Array.from_two_vectors(e0 = C - CA, e1 = N - CA)`:
+        // x_axis = normalize(e0), e2 = normalize(x_axis x e1), y_axis = e2 x x_axis, z_axis = e2
+        const rot_rows = try self.allocator.alloc([3][3]f32, T);
+        defer self.allocator.free(rot_rows);
+        for (0..T) |i| {
+            if (hit.bb_mask[i] > 0.5) {
+                const e0 = [3]f32{ hit.bb_c[i][0] - hit.bb_ca[i][0], hit.bb_c[i][1] - hit.bb_ca[i][1], hit.bb_c[i][2] - hit.bb_ca[i][2] };
+                const e1 = [3]f32{ hit.bb_n[i][0] - hit.bb_ca[i][0], hit.bb_n[i][1] - hit.bb_ca[i][1], hit.bb_n[i][2] - hit.bb_ca[i][2] };
+                const n0 = @sqrt(e0[0] * e0[0] + e0[1] * e0[1] + e0[2] * e0[2] + 1e-8);
+                const rx = [3]f32{ e0[0] / n0, e0[1] / n0, e0[2] / n0 };
+                // z = normalize(rx x e1)
+                const cx = [3]f32{
+                    rx[1] * e1[2] - rx[2] * e1[1],
+                    rx[2] * e1[0] - rx[0] * e1[2],
+                    rx[0] * e1[1] - rx[1] * e1[0],
+                };
+                const nz = @sqrt(cx[0] * cx[0] + cx[1] * cx[1] + cx[2] * cx[2] + 1e-8);
+                const rz = [3]f32{ cx[0] / nz, cx[1] / nz, cx[2] / nz };
+                // y = rz x rx
+                const ry = [3]f32{
+                    rz[1] * rx[2] - rz[2] * rx[1],
+                    rz[2] * rx[0] - rz[0] * rx[2],
+                    rz[0] * rx[1] - rz[1] * rx[0],
+                };
+                // Store rows of R^T = [rx; ry; rz] so R^T * v = [dot(rx, v), dot(ry, v), dot(rz, v)]
+                rot_rows[i] = .{ rx, ry, rz };
+            } else {
+                rot_rows[i] = .{ .{ 1, 0, 0 }, .{ 0, 1, 0 }, .{ 0, 0, 1 } };
+            }
+        }
+
+        for (0..T) |i| {
+            const aai = @min(hit.aatype[i], num_restypes - 1);
+            const pbi = hit.pb_pos[i];
+            const pbmi = hit.pb_mask[i];
+            const bbmi = hit.bb_mask[i];
+            const cai = hit.bb_ca[i];
+            const rti = rot_rows[i];
+
+            for (0..T) |j| {
+                const aaj = @min(hit.aatype[j], num_restypes - 1);
+                const same_chain: f32 = if (inp.token_asym_id[i] == inp.token_asym_id[j]) 1.0 else 0.0;
+                const pbm = pbmi * hit.pb_mask[j] * same_chain;
+                const bbm = bbmi * hit.bb_mask[j] * same_chain;
+
+                var dbin: ?usize = null;
+                if (pbm > 0.5) {
+                    const dx = pbi[0] - hit.pb_pos[j][0];
+                    const dy = pbi[1] - hit.pb_pos[j][1];
+                    const dz = pbi[2] - hit.pb_pos[j][2];
+                    const d2 = dx * dx + dy * dy + dz * dz;
+                    for (0..dist_bins) |b| {
+                        if (d2 > lower_sq[b] and d2 < upper_sq[b]) {
+                            dbin = b;
+                            break;
+                        }
+                    }
+                }
+
+                var ux: f32 = 0.0;
+                var uy: f32 = 0.0;
+                var uz: f32 = 0.0;
+                if (bbm > 0.5) {
+                    const vx = hit.bb_ca[j][0] - cai[0];
+                    const vy = hit.bb_ca[j][1] - cai[1];
+                    const vz = hit.bb_ca[j][2] - cai[2];
+                    const lx = rti[0][0] * vx + rti[0][1] * vy + rti[0][2] * vz;
+                    const ly = rti[1][0] * vx + rti[1][1] * vy + rti[1][2] * vz;
+                    const lz = rti[2][0] * vx + rti[2][1] * vy + rti[2][2] * vz;
+                    const inv_n = 1.0 / @sqrt(lx * lx + ly * ly + lz * lz + 1e-8);
+                    ux = lx * inv_n;
+                    uy = ly * inv_n;
+                    uz = lz * inv_n;
+                }
+
+                const dst = out[(i * T + j) * c_t ..][0..c_t];
+                for (0..c_t) |c| {
+                    var acc: f32 = self.templ_emb_2[c * num_restypes + aaj] + self.templ_emb_3[c * num_restypes + aai];
+                    if (dbin) |b| acc += self.templ_emb_0[c * dist_bins + b];
+                    if (pbm > 0.0) acc += self.templ_emb_1[c] * pbm;
+                    if (bbm > 0.0) {
+                        acc += self.templ_emb_4[c] * ux +
+                            self.templ_emb_5[c] * uy +
+                            self.templ_emb_6[c] * uz +
+                            self.templ_emb_7[c] * bbm;
+                    }
+                    dst[c] = acc;
+                }
+            }
+        }
+        return buf;
+    }
+
     pub fn runTrunk(self: *const Model, eng: *gpu.Engine, inp: *const Af3Input, recycles: u32) !TrunkOut {
+        return self.runTrunkWithTemplates(eng, inp, recycles, &.{});
+    }
+
+    pub fn runTrunkWithTemplates(
+        self: *const Model,
+        eng: *gpu.Engine,
+        inp: *const Af3Input,
+        recycles: u32,
+        templates: []const TemplateHit,
+    ) !TrunkOut {
         const T = inp.n_tokens;
         const tt = T * T;
         const N_pad = inp.n_atoms_pad;
@@ -2326,6 +2740,27 @@ pub const Model = struct {
         const m_tr_h = try eng.allocF32(@as(usize, S) * T * c_m * 4);
         defer m_tr_h.deinit();
 
+        // Precompute cycle-invariant template pair embeddings for any real templates
+        var templ_const_bufs: []metal.Buffer = &.{};
+        var n_templ_const: usize = 0;
+        defer {
+            for (templ_const_bufs[0..n_templ_const]) |tb| tb.deinit();
+            if (templ_const_bufs.len > 0) self.allocator.free(templ_const_bufs);
+        }
+        var t_q_proj: ?metal.Buffer = null;
+        defer if (t_q_proj) |b| b.deinit();
+        var t_sum: ?metal.Buffer = null;
+        defer if (t_sum) |b| b.deinit();
+        if (templates.len > 0) {
+            templ_const_bufs = try self.allocator.alloc(metal.Buffer, templates.len);
+            for (templates, 0..) |*hit, ti| {
+                templ_const_bufs[ti] = try self.precomputeTemplateConst(eng, inp, hit);
+                n_templ_const += 1;
+            }
+            t_q_proj = try eng.allocF32(@as(usize, tt) * c_t);
+            t_sum = try eng.allocF32(@as(usize, tt) * c_t);
+        }
+
         // 3. Recycling loop (recycles + 1 trunk passes)
         for (0..recycles + 1) |_| {
             {
@@ -2337,17 +2772,41 @@ pub const Model = struct {
                 eng.linear(&enc, sc.zn, self.prev_z, z, tt);
                 eng.addScaled(&enc, z, z_init, tt * c_z, 1.0);
 
-                // Empty TemplateEmbedding (1 dummy empty template: aatype=0, atom_mask=0)
+                // TemplateEmbedding (real templates if provided, else 1 dummy empty template)
                 eng.layerNorm(&enc, z, self.templ_query_ln.w, self.templ_query_ln.b, sc.zn, tt, c_z, eps);
-                eng.linear(&enc, sc.zn, self.templ_emb_8, t_act, tt);
-                eng.pairAddConst(&enc, t_act, self.templ_empty_bias, T, c_t);
-                for (0..n_templ_blocks) |ti| {
-                    runPairformerBlock(eng, &enc, null, t_act, &self.templ_blocks[ti], T, c_t, h_tri_t, d_tri_t, &sc);
+                if (templates.len == 0) {
+                    eng.linear(&enc, sc.zn, self.templ_emb_8, t_act, tt);
+                    eng.pairAddConst(&enc, t_act, self.templ_empty_bias, T, c_t);
+                    for (0..n_templ_blocks) |ti| {
+                        runPairformerBlock(eng, &enc, null, t_act, &self.templ_blocks[ti], T, c_t, h_tri_t, d_tri_t, &sc);
+                    }
+                    eng.layerNorm(&enc, t_act, self.templ_out_ln.w, self.templ_out_ln.b, t_out, tt, c_t, eps);
+                    eng.reluInplace(&enc, t_out, tt * c_t);
+                    eng.linear(&enc, t_out, self.templ_out_lin, sc.c_buf, tt);
+                    eng.addScaled(&enc, z, sc.c_buf, tt * c_z, 1.0);
+                } else {
+                    const tq = t_q_proj.?;
+                    const ts = t_sum.?;
+                    eng.linear(&enc, sc.zn, self.templ_emb_8, tq, tt);
+                    const inv_nt: f32 = 1.0 / (1e-7 + @as(f32, @floatFromInt(templates.len)));
+                    for (0..templates.len) |tk| {
+                        eng.copyCols(&enc, tq, t_act, tt, c_t, c_t, 0, c_t, 0);
+                        eng.addScaled(&enc, t_act, templ_const_bufs[tk], tt * c_t, 1.0);
+                        for (0..n_templ_blocks) |ti| {
+                            runPairformerBlock(eng, &enc, null, t_act, &self.templ_blocks[ti], T, c_t, h_tri_t, d_tri_t, &sc);
+                        }
+                        eng.layerNorm(&enc, t_act, self.templ_out_ln.w, self.templ_out_ln.b, t_out, tt, c_t, eps);
+                        if (tk == 0) {
+                            eng.copyCols(&enc, t_out, ts, tt, c_t, c_t, 0, c_t, 0);
+                            if (templates.len > 1) eng.addScaled(&enc, ts, ts, tt * c_t, inv_nt - 1.0);
+                        } else {
+                            eng.addScaled(&enc, ts, t_out, tt * c_t, inv_nt);
+                        }
+                    }
+                    eng.reluInplace(&enc, ts, tt * c_t);
+                    eng.linear(&enc, ts, self.templ_out_lin, sc.c_buf, tt);
+                    eng.addScaled(&enc, z, sc.c_buf, tt * c_z, 1.0);
                 }
-                eng.layerNorm(&enc, t_act, self.templ_out_ln.w, self.templ_out_ln.b, t_out, tt, c_t, eps);
-                eng.reluInplace(&enc, t_out, tt * c_t);
-                eng.linear(&enc, t_out, self.templ_out_lin, sc.c_buf, tt);
-                eng.addScaled(&enc, z, sc.c_buf, tt * c_z, 1.0);
 
                 // MSA stack (4 blocks)
                 eng.linear(&enc, inp.msa_feat, self.msa_act, m_buf, S * T);

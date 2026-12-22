@@ -17,8 +17,10 @@ const usage_text =
     \\  - Chai-1 (`chai1` — Chai Discovery ESM2-3B + Protein/DNA/RNA/Ligand + MSA + Heun Diffusion + Confidence)
     \\
     \\USAGE:
+    \\  zfold --input <job.yaml|af3_job.json> [OPTIONS]
     \\  zfold --sequence <SEQ[:SEQ2...]> -o <output.cif|output.pdb> [OPTIONS]
     \\  zfold --fasta <input.fa> -o <output.cif|output.pdb> [OPTIONS]
+    \\  zfold --model af3,boltz2,protenix2,esmfold2 --input job.yaml --ensemble-out ens_out
     \\  zfold --model boltz2 --sequence <PROT> --smiles <SMI> -o complex.cif
     \\  zfold --model bioemu2 --sequence <PROT> --num-samples 5 -o ensemble.cif
     \\  zfold --model af2 --sequence <PROT> -o af2.cif
@@ -29,6 +31,10 @@ const usage_text =
     \\  zfold --model chai1 --sequence <PROT> --smiles <SMI> -o chai1.cif
     \\
     \\OPTIONS:
+    \\  -i, --input PATH         Unified input spec (.yaml/.yml: zfold or Boltz-2 YAML; .json: official AF3 / zafdb JSON)
+    \\      --template PATH      Structural template (.cif/.pdb) for AF3 TemplateEmbedding (repeatable)
+    \\      --cyclic             Cyclize protein chain(s) head-to-tail (N-to-C covalent peptide bond + RGI geometry)
+    \\      --ensemble-out DIR   Output directory for multi-model consensus (--model m1,m2,...; default: ensemble_out)
     \\      --sequence SEQ       Protein amino-acid sequence (use ':' to separate chains)
     \\      --fasta PATH         Input protein FASTA file (multiple records become chains)
     \\      --dna SEQ[:SEQ2]     DNA sequence chain(s) for Boltz-2 / BioEmu2 (A/C/G/T, ':' separated)
@@ -116,6 +122,12 @@ const AffinityPoseMode = enum {
 };
 
 const Config = struct {
+    input_spec_path: ?[]const u8 = null,
+    job_spec: ?zfold.input_spec.JobSpec = null,
+    template_paths: []const []const u8 = &.{},
+    cyclic: bool = false,
+    ensemble_out: []const u8 = "ensemble_out",
+    ensemble_out_set: bool = false,
     sequence: ?[]const u8 = null,
     fasta: ?[]const u8 = null,
     dna: ?[]const u8 = null,
@@ -127,6 +139,7 @@ const Config = struct {
     n_msa: u32 = 8,
     n_msa_set: bool = false,
     out_path: []const u8 = "fold.cif",
+    out_set: bool = false,
     model: []const u8 = "155m",
     model_set: bool = false,
     recycles: u32 = 3,
@@ -134,12 +147,16 @@ const Config = struct {
     steps: u32 = 200,
     steps_set: bool = false,
     seed: u64 = 42,
+    seed_set: bool = false,
     num_samples: u32 = 1,
+    num_samples_set: bool = false,
     confidence: bool = false,
     confidence_dir: ?[]const u8 = null,
     json_summary: ?[]const u8 = null,
     bf16: bool = false,
+    bf16_set: bool = false,
     quant_mode: zfold.gpu.QuantMode = .none,
+    quant_set: bool = false,
     cache_dir: ?[]const u8 = null,
     boltz2_dir: ?[]const u8 = null,
     boltz2_aff: ?[]const u8 = null,
@@ -204,6 +221,7 @@ fn parseArgs(arena: std.mem.Allocator, args: []const []const u8) !Config {
     var c: Config = .{};
     var smiles_arr: std.ArrayList([]const u8) = .empty;
     var ccd_arr: std.ArrayList([]const u8) = .empty;
+    var tmpl_arr: std.ArrayList([]const u8) = .empty;
     var i: usize = 1;
     while (i < args.len) : (i += 1) {
         const a = args[i];
@@ -221,6 +239,15 @@ fn parseArgs(arena: std.mem.Allocator, args: []const []const u8) !Config {
         } else if (std.mem.eql(u8, a, "-V") or std.mem.eql(u8, a, "--version")) {
             std.debug.print("zfold {s}\n", .{build_options.version});
             std.process.exit(0);
+        } else if (std.mem.eql(u8, a, "-i") or std.mem.eql(u8, a, "--input")) {
+            c.input_spec_path = nextVal(args, &i, a);
+        } else if (std.mem.eql(u8, a, "--template")) {
+            try tmpl_arr.append(arena, nextVal(args, &i, a));
+        } else if (std.mem.eql(u8, a, "--cyclic")) {
+            c.cyclic = true;
+        } else if (std.mem.eql(u8, a, "--ensemble-out")) {
+            c.ensemble_out = nextVal(args, &i, a);
+            c.ensemble_out_set = true;
         } else if (std.mem.eql(u8, a, "--sequence")) {
             c.sequence = nextVal(args, &i, a);
         } else if (std.mem.eql(u8, a, "--fasta")) {
@@ -243,6 +270,7 @@ fn parseArgs(arena: std.mem.Allocator, args: []const []const u8) !Config {
             c.n_msa_set = true;
         } else if (std.mem.eql(u8, a, "-o") or std.mem.eql(u8, a, "--out")) {
             c.out_path = nextVal(args, &i, a);
+            c.out_set = true;
         } else if (std.mem.eql(u8, a, "--model")) {
             c.model = nextVal(args, &i, a);
             c.model_set = true;
@@ -375,10 +403,12 @@ fn parseArgs(arena: std.mem.Allocator, args: []const []const u8) !Config {
         } else if (std.mem.eql(u8, a, "--seed")) {
             const v = nextVal(args, &i, a);
             c.seed = std.fmt.parseInt(u64, v, 10) catch fail("invalid --seed '{s}'", .{v});
+            c.seed_set = true;
         } else if (std.mem.eql(u8, a, "--num-samples")) {
             const v = nextVal(args, &i, a);
             c.num_samples = std.fmt.parseInt(u32, v, 10) catch fail("invalid --num-samples '{s}'", .{v});
             if (c.num_samples == 0) fail("--num-samples must be >= 1", .{});
+            c.num_samples_set = true;
         } else if (std.mem.eql(u8, a, "--confidence")) {
             c.confidence = true;
         } else if (std.mem.eql(u8, a, "--confidence-dir")) {
@@ -388,14 +418,21 @@ fn parseArgs(arena: std.mem.Allocator, args: []const []const u8) !Config {
             c.json_summary = nextVal(args, &i, a);
         } else if (std.mem.eql(u8, a, "--bf16")) {
             c.bf16 = true;
+            c.bf16_set = true;
         } else if (std.mem.eql(u8, a, "--q8")) {
             c.bf16 = true;
+            c.bf16_set = true;
             c.quant_mode = .q8;
+            c.quant_set = true;
         } else if (std.mem.eql(u8, a, "--q4")) {
             c.bf16 = true;
+            c.bf16_set = true;
             c.quant_mode = .q4;
+            c.quant_set = true;
         } else if (std.mem.eql(u8, a, "--quant")) {
             const v = nextVal(args, &i, a);
+            c.bf16_set = true;
+            c.quant_set = true;
             if (std.mem.eql(u8, v, "none") or std.mem.eql(u8, v, "f32") or std.mem.eql(u8, v, "fp32")) {
                 c.bf16 = false;
                 c.quant_mode = .none;
@@ -433,9 +470,398 @@ fn parseArgs(arena: std.mem.Allocator, args: []const []const u8) !Config {
     }
     c.smiles_list = try smiles_arr.toOwnedSlice(arena);
     c.ccd_list = try ccd_arr.toOwnedSlice(arena);
-    const has_any = (c.sequence != null or c.fasta != null or c.dna != null or c.rna != null or c.smiles_list.len > 0 or c.ccd_list.len > 0 or c.input_structure != null);
-    if (!has_any) fail("provide --sequence, --fasta, --dna, --rna, --smiles, --ccd, or --input-structure (see --help)", .{});
+    c.template_paths = try tmpl_arr.toOwnedSlice(arena);
+    const has_any = (c.input_spec_path != null or c.sequence != null or c.fasta != null or c.dna != null or c.rna != null or c.smiles_list.len > 0 or c.ccd_list.len > 0 or c.input_structure != null);
+    if (!has_any) fail("provide --input, --sequence, --fasta, --dna, --rna, --smiles, --ccd, or --input-structure (see --help)", .{});
     return c;
+}
+
+/// Apply a unified `.yaml`/`.yml`/`.json` `JobSpec` onto `Config`, preserving explicit CLI overrides.
+fn applyJobSpec(arena: std.mem.Allocator, io: std.Io, cfg: *Config) !void {
+    const path = cfg.input_spec_path orelse return;
+    const spec = zfold.input_spec.loadSpecFile(arena, io, path) catch |err|
+        fail("parse --input ({s}): {s}", .{ path, @errorName(err) });
+    cfg.job_spec = spec;
+
+    // Populate polymer/ligand fields from spec.entities when not explicitly passed on CLI
+    var prot_buf: std.ArrayList(u8) = .empty;
+    var dna_buf: std.ArrayList(u8) = .empty;
+    var rna_buf: std.ArrayList(u8) = .empty;
+    var smiles_arr: std.ArrayList([]const u8) = .empty;
+    var ccd_arr: std.ArrayList([]const u8) = .empty;
+    var msa_buf: std.ArrayList(u8) = .empty;
+    var any_msa_path = false;
+
+    for (spec.entities, 0..) |ent, ei| {
+        if (ei > 0) try msa_buf.append(arena, ':');
+        if (ent.msa_path) |mp| {
+            try msa_buf.appendSlice(arena, mp);
+            any_msa_path = true;
+        }
+        switch (ent.kind) {
+            .protein => {
+                if (prot_buf.items.len > 0) try prot_buf.append(arena, ':');
+                try prot_buf.appendSlice(arena, ent.value);
+            },
+            .dna => {
+                if (dna_buf.items.len > 0) try dna_buf.append(arena, ':');
+                try dna_buf.appendSlice(arena, ent.value);
+            },
+            .rna => {
+                if (rna_buf.items.len > 0) try rna_buf.append(arena, ':');
+                try rna_buf.appendSlice(arena, ent.value);
+            },
+            .ligand_smiles => try smiles_arr.append(arena, ent.value),
+            .ligand_ccd => try ccd_arr.append(arena, ent.value),
+        }
+    }
+
+    if (cfg.sequence == null and cfg.fasta == null and prot_buf.items.len > 0) {
+        cfg.sequence = try prot_buf.toOwnedSlice(arena);
+    }
+    if (cfg.dna == null and dna_buf.items.len > 0) {
+        cfg.dna = try dna_buf.toOwnedSlice(arena);
+    }
+    if (cfg.rna == null and rna_buf.items.len > 0) {
+        cfg.rna = try rna_buf.toOwnedSlice(arena);
+    }
+    if (cfg.smiles_list.len == 0 and smiles_arr.items.len > 0) {
+        cfg.smiles_list = try smiles_arr.toOwnedSlice(arena);
+    }
+    if (cfg.ccd_list.len == 0 and ccd_arr.items.len > 0) {
+        cfg.ccd_list = try ccd_arr.toOwnedSlice(arena);
+    }
+    if (cfg.msa_spec == null and any_msa_path) {
+        cfg.msa_spec = try msa_buf.toOwnedSlice(arena);
+    }
+
+    // Apply model(s) from spec if --model not specified on CLI
+    if (!cfg.model_set) {
+        if (spec.models.len == 1) {
+            cfg.model = spec.models[0];
+            cfg.model_set = true;
+        } else if (spec.models.len > 1) {
+            var mbuf: std.ArrayList(u8) = .empty;
+            for (spec.models, 0..) |m, mi| {
+                if (mi > 0) try mbuf.append(arena, ',');
+                try mbuf.appendSlice(arena, m);
+            }
+            cfg.model = try mbuf.toOwnedSlice(arena);
+            cfg.model_set = true;
+        } else if (spec.dialect == .af3_json) {
+            cfg.model = "af3";
+            cfg.model_set = true;
+        } else if (spec.dialect == .boltz_yaml) {
+            cfg.model = "boltz2";
+            cfg.model_set = true;
+        }
+    }
+
+    if (!cfg.bf16_set and !cfg.quant_set) {
+        if (spec.precision) |p| {
+            if (std.mem.eql(u8, p, "bf16")) {
+                cfg.bf16 = true;
+            } else if (std.mem.eql(u8, p, "q8") or std.mem.eql(u8, p, "int8")) {
+                cfg.bf16 = true;
+                cfg.quant_mode = .q8;
+            } else if (std.mem.eql(u8, p, "q4") or std.mem.eql(u8, p, "int4")) {
+                cfg.bf16 = true;
+                cfg.quant_mode = .q4;
+            }
+        }
+    }
+    if (!cfg.steps_set) if (spec.steps) |s| {
+        cfg.steps = s;
+        cfg.steps_set = true;
+    };
+    if (!cfg.recycles_set) if (spec.recycles) |r| {
+        cfg.recycles = r;
+        cfg.recycles_set = true;
+    };
+    if (!cfg.num_samples_set) if (spec.num_samples) |ns| {
+        cfg.num_samples = ns;
+    };
+    if (!cfg.seed_set) if (spec.seed) |sd| {
+        cfg.seed = sd;
+    };
+    if (!cfg.out_set) if (spec.out_path) |op| {
+        cfg.out_path = op;
+    };
+    if (cfg.json_summary == null) cfg.json_summary = spec.json_summary;
+    if (cfg.ccd_dir == null) cfg.ccd_dir = spec.ccd_dir;
+    if (!cfg.affinity and spec.affinity) cfg.affinity = true;
+    if (cfg.inpaint == null) cfg.inpaint = spec.inpaint_path;
+    if (cfg.restraints == null) cfg.restraints = spec.restraints_path;
+    if (cfg.symmetry == null) cfg.symmetry = spec.symmetry;
+    if (cfg.sym_lattice == null) cfg.sym_lattice = spec.sym_lattice;
+    if (cfg.sym_copies == null) cfg.sym_copies = spec.sym_copies;
+    if (spec.sym_rounds) |sr| cfg.sym_rounds = sr;
+    if (cfg.screen == null) cfg.screen = spec.screen_path;
+    if (!cfg.genfree and spec.screen_genfree) cfg.genfree = true;
+
+    if (!cfg.quiet) {
+        std.debug.print("[input] Loaded {s} (dialect={s}, {d} chain(s), {d} template(s), {d} bond(s), {d} contact(s), {d} pocket(s))\n", .{
+            path,
+            @tagName(spec.dialect),
+            spec.entities.len,
+            spec.templates.len,
+            spec.bonds.len,
+            spec.contacts.len,
+            spec.pockets.len,
+        });
+    }
+}
+
+/// Load per-chain MSAs from both CLI `--msa` / spec `msa_path` AND inline AF3 JSON / YAML A3M strings.
+const LoadedMsas = struct {
+    allocator: std.mem.Allocator,
+    parsed: []?zfold.msa.Msa,
+    ptrs: []?*const zfold.msa.Msa,
+    any_loaded: bool,
+
+    fn load(
+        gpa: std.mem.Allocator,
+        io: std.Io,
+        cfg: *const Config,
+        n_chains: usize,
+        max_msa: u32,
+    ) !LoadedMsas {
+        const parsed = try gpa.alloc(?zfold.msa.Msa, n_chains);
+        errdefer gpa.free(parsed);
+        @memset(parsed, null);
+        errdefer for (parsed) |*om| if (om.*) |*m| m.deinit();
+
+        const ptrs = try gpa.alloc(?*const zfold.msa.Msa, n_chains);
+        errdefer gpa.free(ptrs);
+        @memset(ptrs, null);
+
+        var any_loaded = false;
+
+        // 1. Inline MSAs from unified JobSpec (e.g. official AF3 JSON / zafdb `unpairedMsa` + `pairedMsa`)
+        if (cfg.job_spec) |spec| {
+            // Map spec entities in the same order chains are constructed (protein, dna, rna, ligand)
+            var ord_ents: std.ArrayList(zfold.input_spec.EntitySpec) = .empty;
+            defer ord_ents.deinit(gpa);
+            for ([_]zfold.input_spec.EntityKind{ .protein, .dna, .rna, .ligand_smiles, .ligand_ccd }) |k| {
+                for (spec.entities) |e| {
+                    if (e.kind == k) try ord_ents.append(gpa, e);
+                }
+            }
+            for (ord_ents.items, 0..) |ent, ci| {
+                if (ci >= n_chains) break;
+                if (ent.msa_inline) |inline_txt| {
+                    if (inline_txt.len > 0) {
+                        parsed[ci] = try zfold.msa.Msa.parseA3m(gpa, inline_txt, max_msa);
+                        ptrs[ci] = &parsed[ci].?;
+                        any_loaded = true;
+                    }
+                } else if (ent.msa_path) |mp| {
+                    if (mp.len > 0) {
+                        const data = try std.Io.Dir.cwd().readFileAlloc(io, mp, gpa, .unlimited);
+                        defer gpa.free(data);
+                        parsed[ci] = try zfold.msa.Msa.parseA3m(gpa, data, max_msa);
+                        ptrs[ci] = &parsed[ci].?;
+                        any_loaded = true;
+                    }
+                }
+            }
+        }
+
+        // 2. CLI `--msa path[:path2...]` (fills any chain without an inline MSA, or overrides when no spec)
+        if (cfg.msa_spec) |spec_str| {
+            var it = std.mem.splitScalar(u8, spec_str, ':');
+            var ci: usize = 0;
+            while (it.next()) |raw_p| : (ci += 1) {
+                if (ci >= n_chains) break;
+                if (parsed[ci] != null) continue;
+                const p = std.mem.trim(u8, raw_p, " \t\r\n");
+                if (p.len == 0) continue;
+                const data = try std.Io.Dir.cwd().readFileAlloc(io, p, gpa, .unlimited);
+                defer gpa.free(data);
+                parsed[ci] = try zfold.msa.Msa.parseA3m(gpa, data, max_msa);
+                ptrs[ci] = &parsed[ci].?;
+                any_loaded = true;
+            }
+        }
+
+        return .{ .allocator = gpa, .parsed = parsed, .ptrs = ptrs, .any_loaded = any_loaded };
+    }
+
+    fn firstOrNull(self: *const LoadedMsas) ?*const zfold.msa.Msa {
+        for (self.ptrs) |p| if (p != null) return p;
+        return null;
+    }
+
+    fn deinit(self: *LoadedMsas) void {
+        for (self.parsed) |*om| if (om.*) |*m| m.deinit();
+        self.allocator.free(self.parsed);
+        self.allocator.free(self.ptrs);
+        self.* = undefined;
+    }
+};
+
+/// Resolve a chain ID label from `JobSpec` (e.g. `"A"`, `"L"`) or letter (`"A".."Z"`) to the
+/// canonical chain character used in `AtomRecord.chain_id`.
+fn resolveSpecChainChar(cfg: *const Config, chain_label: []const u8) ?u8 {
+    if (cfg.job_spec) |spec| {
+        var idx: usize = 0;
+        for ([_]zfold.input_spec.EntityKind{ .protein, .dna, .rna, .ligand_smiles, .ligand_ccd }) |k| {
+            for (spec.entities) |e| {
+                if (e.kind == k) {
+                    if (std.mem.eql(u8, e.chain_id, chain_label)) {
+                        return if (idx < 26) @as(u8, 'A') + @as(u8, @intCast(idx)) else 'Z';
+                    }
+                    idx += 1;
+                }
+            }
+        }
+    }
+    if (chain_label.len > 0) return std.ascii.toUpper(chain_label[0]);
+    return null;
+}
+
+/// Find an atom index matching `(chain_char, 1-based resseq, atom_name)` in `atoms`.
+fn findAtomIndex(atoms: []const zfold.boltz2.AtomRecord, chain_char: u8, resseq: u32, atom_name: []const u8) ?u32 {
+    for (atoms, 0..) |a, i| {
+        if (a.chain_id == chain_char and a.resseq == resseq and std.ascii.eqlIgnoreCase(a.atomName(), atom_name)) {
+            return @intCast(i);
+        }
+    }
+    return null;
+}
+
+/// Find representative atom index (`CB` or `CA` or first heavy atom) for `(chain_char, 1-based resseq)`.
+fn findResidueRepAtom(atoms: []const zfold.boltz2.AtomRecord, chain_char: u8, resseq: u32) ?u32 {
+    var fallback_ca: ?u32 = null;
+    var fallback_any: ?u32 = null;
+    for (atoms, 0..) |a, i| {
+        if (a.chain_id == chain_char and a.resseq == resseq) {
+            if (std.mem.eql(u8, a.atomName(), "CB")) return @intCast(i);
+            if (std.mem.eql(u8, a.atomName(), "CA")) fallback_ca = @intCast(i);
+            if (fallback_any == null) fallback_any = @intCast(i);
+        }
+    }
+    return fallback_ca orelse fallback_any;
+}
+
+/// Collect token-pair indices for all covalent bonds (`JobSpec.bonds`) and `cyclic` protein chains.
+fn collectExtraTokenBonds(
+    gpa: std.mem.Allocator,
+    cfg: *const Config,
+    atoms: []const zfold.boltz2.AtomRecord,
+    atom_to_token: []const u32,
+    chains: []const zfold.boltz2.ChainInput,
+) ![][2]u32 {
+    var pairs: std.ArrayList([2]u32) = .empty;
+    errdefer pairs.deinit(gpa);
+
+    // 1. Cyclic protein chains (either `--cyclic` or `cyclic: true` in YAML)
+    for (chains, 0..) |ch, ci| {
+        if (ch != .protein) continue;
+        var is_cyc = cfg.cyclic;
+        if (!is_cyc) {
+            if (cfg.job_spec) |spec| {
+                var pi: usize = 0;
+                for (spec.entities) |e| {
+                    if (e.kind == .protein) {
+                        if (pi == ci) is_cyc = e.cyclic;
+                        pi += 1;
+                    }
+                }
+            }
+        }
+        if (!is_cyc or ch.protein.len < 4) continue;
+        const cc: u8 = if (ci < 26) @as(u8, 'A') + @as(u8, @intCast(ci)) else 'Z';
+        const first_n = findAtomIndex(atoms, cc, 1, "N") orelse continue;
+        const last_c = findAtomIndex(atoms, cc, @intCast(ch.protein.len), "C") orelse continue;
+        try pairs.append(gpa, .{ atom_to_token[last_c], atom_to_token[first_n] });
+    }
+
+    // 2. Explicit covalent bonds (`bondedAtomPairs` / `constraints.bond`)
+    if (cfg.job_spec) |spec| {
+        for (spec.bonds) |bd| {
+            const c1 = resolveSpecChainChar(cfg, bd.atom1.chain_id) orelse continue;
+            const c2 = resolveSpecChainChar(cfg, bd.atom2.chain_id) orelse continue;
+            const a1 = findAtomIndex(atoms, c1, bd.atom1.res_idx, bd.atom1.atom_name) orelse continue;
+            const a2 = findAtomIndex(atoms, c2, bd.atom2.res_idx, bd.atom2.atom_name) orelse continue;
+            try pairs.append(gpa, .{ atom_to_token[a1], atom_to_token[a2] });
+        }
+    }
+
+    return pairs.toOwnedSlice(gpa);
+}
+
+/// Load structural templates from `--template` and `JobSpec.templates` for AF3 `TemplateEmbedding`.
+fn loadAf3Templates(
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    cfg: *const Config,
+    inp: *const zfold.af3.Af3Input,
+) ![]zfold.af3.TemplateHit {
+    var hits: std.ArrayList(zfold.af3.TemplateHit) = .empty;
+    errdefer {
+        for (hits.items) |*h| h.deinit();
+        hits.deinit(gpa);
+    }
+
+    // 1. CLI `--template` files
+    for (cfg.template_paths) |tpath| {
+        var parsed = zfold.structure_io.readStructureFile(gpa, io, tpath) catch |err|
+            fail("template load ({s}): {s}", .{ tpath, @errorName(err) });
+        defer parsed.deinit();
+        const hit = try zfold.af3.buildTemplateHitFromParsed(gpa, inp, &parsed, null, null, &.{}, &.{});
+        if (!cfg.quiet) {
+            std.debug.print("[template] Loaded {s}: mapped {d}/{d} tokens to AF3 TemplateEmbedding\n", .{
+                tpath, hit.n_mapped_residues, inp.n_tokens,
+            });
+        }
+        try hits.append(gpa, hit);
+    }
+
+    // 2. Unified YAML / AF3 JSON `templates:` (file path OR inline `mmcif` from `zafdb`)
+    if (cfg.job_spec) |spec| {
+        for (spec.templates, 0..) |ts, ti| {
+            var parsed = if (ts.mmcif_inline) |mc|
+                zfold.structure_io.parseCif(gpa, mc) catch |err|
+                    fail("inline template[{d}] mmCIF parse: {s}", .{ ti, @errorName(err) })
+            else if (ts.path) |tp|
+                zfold.structure_io.readStructureFile(gpa, io, tp) catch |err|
+                    fail("template load ({s}): {s}", .{ tp, @errorName(err) })
+            else
+                continue;
+            defer parsed.deinit();
+
+            // Re-index target_chain_idx from spec entity order into (protein, dna, rna, ligand) chain order
+            var remapped_ci: ?usize = null;
+            if (ts.target_chain_idx) |raw_ei| {
+                if (raw_ei < spec.entities.len) {
+                    const target_cid = spec.entities[raw_ei].chain_id;
+                    if (resolveSpecChainChar(cfg, target_cid)) |cc| {
+                        remapped_ci = @intCast(cc - 'A');
+                    }
+                }
+            }
+
+            const hit = try zfold.af3.buildTemplateHitFromParsed(
+                gpa,
+                inp,
+                &parsed,
+                remapped_ci,
+                ts.template_chain_id,
+                ts.query_indices,
+                ts.template_indices,
+            );
+            if (!cfg.quiet) {
+                const label = ts.path orelse "<inline-mmcif>";
+                std.debug.print("[template] Loaded {s}: mapped {d}/{d} tokens to AF3 TemplateEmbedding\n", .{
+                    label, hit.n_mapped_residues, inp.n_tokens,
+                });
+            }
+            try hits.append(gpa, hit);
+        }
+    }
+
+    return hits.toOwnedSlice(gpa);
 }
 
 fn readFasta(allocator: std.mem.Allocator, io: std.Io, path: []const u8) ![]u8 {
@@ -539,9 +965,11 @@ pub fn main(init: std.process.Init) !void {
         std.debug.print(usage_text, .{build_options.version});
         return;
     }
-    const cfg = try parseArgs(arena, args);
+    var cfg = try parseArgs(arena, args);
+    try applyJobSpec(arena, io, &cfg);
 
     const home = init.environ_map.get("HOME") orelse ".";
+    const sf2_cache_env = init.environ_map.get("SIMPLEFOLD2_CACHE");
 
     var eng = zfold.gpu.Engine.init() catch |err| fail("Metal GPU init: {s}", .{@errorName(err)});
     defer eng.deinit();
@@ -582,35 +1010,64 @@ pub fn main(init: std.process.Init) !void {
         try runShellFold(arena, gpa, io, &eng, &cfg, home, t_start);
         return;
     }
+    if (std.mem.indexOfScalar(u8, cfg.model, ',') != null) {
+        try runMultiModelEnsemble(arena, gpa, io, &eng, &cfg, home, sf2_cache_env, t_start);
+        return;
+    }
+    try dispatchSingleModel(arena, gpa, io, &eng, &cfg, home, sf2_cache_env, t_start);
+}
+
+fn dispatchSingleModel(
+    arena: std.mem.Allocator,
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    eng: *zfold.gpu.Engine,
+    cfg: *const Config,
+    home: []const u8,
+    sf2_cache_env: ?[]const u8,
+    t_start: std.Io.Timestamp,
+) !void {
     if (std.mem.eql(u8, cfg.model, "boltz2")) {
-        try runBoltz2(arena, gpa, io, &eng, &cfg, home, t_start);
+        try runBoltz2(arena, gpa, io, eng, cfg, home, t_start);
         return;
     }
     if (std.mem.eql(u8, cfg.model, "bioemu2")) {
-        try runBioEmu2(arena, gpa, io, &eng, &cfg, home, t_start);
+        try runBioEmu2(arena, gpa, io, eng, cfg, home, t_start);
         return;
     }
     if (std.mem.eql(u8, cfg.model, "af2") or std.mem.eql(u8, cfg.model, "af2-multimer") or std.mem.eql(u8, cfg.model, "openfold") or std.mem.eql(u8, cfg.model, "of")) {
-        try runAf2(arena, gpa, io, &eng, &cfg, home, t_start);
+        try runAf2(arena, gpa, io, eng, cfg, home, t_start);
         return;
     }
     if (std.mem.eql(u8, cfg.model, "af3")) {
-        try runAf3(arena, gpa, io, &eng, &cfg, home, t_start);
+        try runAf3(arena, gpa, io, eng, cfg, home, t_start);
         return;
     }
     if (std.mem.eql(u8, cfg.model, "esmfold2") or std.mem.eql(u8, cfg.model, "ef2")) {
-        try runEsmfold2(arena, gpa, io, &eng, &cfg, home, t_start);
+        try runEsmfold2(arena, gpa, io, eng, cfg, home, t_start);
         return;
     }
     if (std.mem.eql(u8, cfg.model, "protenix2") or std.mem.eql(u8, cfg.model, "px2")) {
-        try runProtenix2(arena, gpa, io, &eng, &cfg, home, t_start);
+        try runProtenix2(arena, gpa, io, eng, cfg, home, t_start);
         return;
     }
     if (std.mem.eql(u8, cfg.model, "chai1")) {
-        try runChai1(arena, gpa, io, &eng, &cfg, home, t_start);
+        try runChai1(arena, gpa, io, eng, cfg, home, t_start);
         return;
     }
+    try runSimpleFold2(arena, gpa, io, eng, cfg, home, sf2_cache_env, t_start);
+}
 
+fn runSimpleFold2(
+    arena: std.mem.Allocator,
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    eng: *zfold.gpu.Engine,
+    cfg: *const Config,
+    home: []const u8,
+    sf2_cache_env: ?[]const u8,
+    t_start: std.Io.Timestamp,
+) !void {
     if (cfg.dna != null or cfg.rna != null or cfg.smiles_list.len > 0 or cfg.ccd_list.len > 0 or cfg.affinity) {
         fail("--dna, --rna, --smiles, --ccd, and --affinity are supported with --model af3, boltz2, protenix2, chai1, esmfold2, or bioemu2", .{});
     }
@@ -622,7 +1079,7 @@ pub fn main(init: std.process.Init) !void {
     else
         fail("SimpleFold2 requires --sequence or --fasta", .{});
 
-    const cache_root = cfg.cache_dir orelse (init.environ_map.get("SIMPLEFOLD2_CACHE") orelse try std.fs.path.join(arena, &.{ home, ".cache", "simplefold2" }));
+    const cache_root = cfg.cache_dir orelse (sf2_cache_env orelse try std.fs.path.join(arena, &.{ home, ".cache", "simplefold2" }));
     const e1_dir = cfg.e1_dir orelse try std.fs.path.join(arena, &.{ cache_root, "e1-600m" });
     const esmc_dir = cfg.esmc_dir orelse try std.fs.path.join(arena, &.{ cache_root, "esmc-6b" });
     const sf2_subdir = try std.fmt.allocPrint(arena, "simplefold2_{s}", .{cfg.model});
@@ -697,10 +1154,10 @@ pub fn main(init: std.process.Init) !void {
         {
             const t0 = std.Io.Clock.awake.now(io);
             if (!cfg.quiet) std.debug.print("[1/{d}] Loading & running E1-600M ({s})...\n", .{ total_phases, e1_dir });
-            var m_e1 = zfold.e1.Model.load(gpa, &eng, e1_dir) catch |err| fail("E1 load ({s}): {s}", .{ e1_dir, @errorName(err) });
+            var m_e1 = zfold.e1.Model.load(gpa, eng, e1_dir) catch |err| fail("E1 load ({s}): {s}", .{ e1_dir, @errorName(err) });
             defer m_e1.deinit();
             const t1 = std.Io.Clock.awake.now(io);
-            e1_raw = try m_e1.embedProtein(gpa, &eng, &pf, msa_const_views);
+            e1_raw = try m_e1.embedProtein(gpa, eng, &pf, msa_const_views);
             const t2 = std.Io.Clock.awake.now(io);
             if (!cfg.quiet) std.debug.print("      E1-600M done (load {d:.0} ms, infer {d:.0} ms)\n", .{ elapsedMs(t0, t1), elapsedMs(t1, t2) });
         }
@@ -708,10 +1165,10 @@ pub fn main(init: std.process.Init) !void {
         {
             const t0 = std.Io.Clock.awake.now(io);
             if (!cfg.quiet) std.debug.print("[2/{d}] Loading & running ESMC-6B ({s}, bf16={any})...\n", .{ total_phases, esmc_dir, cfg.bf16 });
-            var m_esmc = zfold.esmc.Model.load(gpa, &eng, esmc_dir, cfg.bf16) catch |err| fail("ESMC load ({s}): {s}", .{ esmc_dir, @errorName(err) });
+            var m_esmc = zfold.esmc.Model.load(gpa, eng, esmc_dir, cfg.bf16) catch |err| fail("ESMC load ({s}): {s}", .{ esmc_dir, @errorName(err) });
             defer m_esmc.deinit();
             const t1 = std.Io.Clock.awake.now(io);
-            esmc_raw = try m_esmc.embedProtein(gpa, &eng, &pf);
+            esmc_raw = try m_esmc.embedProtein(gpa, eng, &pf);
             const t2 = std.Io.Clock.awake.now(io);
             if (!cfg.quiet) std.debug.print("      ESMC-6B done (load {d:.0} ms, infer {d:.0} ms)\n", .{ elapsedMs(t0, t1), elapsedMs(t1, t2) });
         }
@@ -748,13 +1205,13 @@ pub fn main(init: std.process.Init) !void {
     var sf2_guidance: LoadedGuidance = .{};
     defer sf2_guidance.deinit();
 
-    if (cfg.inpaint != null or cfg.restraints != null) {
+    if (cfg.inpaint != null or cfg.restraints != null or cfg.cyclic or (cfg.job_spec != null and (cfg.job_spec.?.bonds.len > 0 or cfg.job_spec.?.contacts.len > 0 or cfg.job_spec.?.pockets.len > 0))) {
         sf2_atoms = try pfToAtomRecords(gpa, &pf);
         sf2_chains = try gpa.alloc(zfold.boltz2.ChainInput, pf.chains.len);
         for (pf.chains, sf2_chains) |ch, *dst| {
             dst.* = .{ .protein = ch.sequence };
         }
-        sf2_guidance = try LoadedGuidance.load(gpa, io, &cfg, sf2_atoms, sf2_chains);
+        sf2_guidance = try LoadedGuidance.load(gpa, io, cfg, sf2_atoms, sf2_chains);
     }
 
     // Phase 3: SimpleFold2 flow-matching denoiser & sampler (K samples, reusing encoding_latent!)
@@ -764,10 +1221,10 @@ pub fn main(init: std.process.Init) !void {
         if (!cfg.quiet) std.debug.print("[3/{d}] Loading & sampling SimpleFold2-{s} ({s}, {d} sample(s) x {d} steps, seed={d})...\n", .{
             total_phases, cfg.model, sf2_dir, K, cfg.steps, cfg.seed,
         });
-        var m_sf2 = zfold.sf2.Model.load(gpa, &eng, sf2_dir, cfg.bf16) catch |err| fail("SimpleFold2 load ({s}): {s}", .{ sf2_dir, @errorName(err) });
+        var m_sf2 = zfold.sf2.Model.load(gpa, eng, sf2_dir, cfg.bf16) catch |err| fail("SimpleFold2 load ({s}): {s}", .{ sf2_dir, @errorName(err) });
         defer m_sf2.deinit();
         const t1 = std.Io.Clock.awake.now(io);
-        const list = try m_sf2.sampleMany(gpa, &eng, &pf, e1_raw, esmc_raw, K, .{
+        const list = try m_sf2.sampleMany(gpa, eng, &pf, e1_raw, esmc_raw, K, .{
             .num_steps = cfg.steps,
             .seed = cfg.seed,
             .external_noise = ext_noise,
@@ -786,7 +1243,7 @@ pub fn main(init: std.process.Init) !void {
 
     if (sf2_guidance.inpaint_plan != null) {
         for (samples) |s| {
-            try sf2_guidance.relaxIfNeeded(gpa, &cfg, sf2_atoms, s);
+            try sf2_guidance.relaxIfNeeded(gpa, cfg, sf2_atoms, s);
         }
     }
 
@@ -814,26 +1271,26 @@ pub fn main(init: std.process.Init) !void {
 
         // 4a. Run confidence trunk (SimpleFold2-3B training weights) at t = 1.0, then immediately free trunk VRAM!
         var latents = blk: {
-            var conf_trunk = zfold.sf2.Model.load(gpa, &eng, conf_dir, cfg.bf16) catch |err|
+            var conf_trunk = zfold.sf2.Model.load(gpa, eng, conf_dir, cfg.bf16) catch |err|
                 fail("Confidence trunk load ({s}): {s}", .{ conf_dir, @errorName(err) });
             defer conf_trunk.deinit();
             const const_coords = try gpa.alloc([]const f32, K);
             defer gpa.free(const_coords);
             for (samples, const_coords) |s, *d| d.* = s;
-            break :blk try conf_trunk.forwardConfidenceLatents(gpa, &eng, &pf, e1_raw, esmc_raw, const_coords);
+            break :blk try conf_trunk.forwardConfidenceLatents(gpa, eng, &pf, e1_raw, esmc_raw, const_coords);
         };
         defer latents.deinit();
 
         // 4b. Load ConfidenceHead (confidence.safetensors) and score every sample
         const head_path = try std.fs.path.join(arena, &.{ conf_dir, "confidence.safetensors" });
-        var head = zfold.confidence.ConfidenceHead.load(gpa, &eng, head_path) catch |err|
+        var head = zfold.confidence.ConfidenceHead.load(gpa, eng, head_path) catch |err|
             fail("Confidence head load ({s}): {s}", .{ head_path, @errorName(err) });
         defer head.deinit();
 
         const sc = try gpa.alloc(zfold.confidence.ConfidenceMetrics, K);
         scores = sc;
         for (0..K) |si| {
-            sc[si] = try head.score(gpa, &eng, &pf, latents.s_trunk, latents.flow_latents[si], samples[si]);
+            sc[si] = try head.score(gpa, eng, &pf, latents.s_trunk, latents.flow_latents[si], samples[si]);
             scores_done += 1;
         }
 
@@ -1219,6 +1676,111 @@ const LoadedGuidance = struct {
             out.rgi_eng = r_eng;
         }
 
+        // Inject programmatic RGI restraints from `--cyclic` and unified YAML/AF3 JSON (`cyclic`, `bonds`, `contacts`, `pockets`)
+        var added_prog: usize = 0;
+        const ensureRgi = struct {
+            fn get(opt: *?zfold.rgi.RestraintEngine, alloc: std.mem.Allocator) *zfold.rgi.RestraintEngine {
+                if (opt.* == null) opt.* = zfold.rgi.RestraintEngine.init(alloc);
+                return &(opt.*.?);
+            }
+        }.get;
+
+        // 1. Cyclic head-to-tail peptide bonds
+        for (chains, 0..) |ch, ci| {
+            if (ch != .protein or ch.protein.len < 4) continue;
+            var is_cyc = cfg.cyclic;
+            if (!is_cyc) {
+                if (cfg.job_spec) |spec| {
+                    var pi: usize = 0;
+                    for (spec.entities) |e| {
+                        if (e.kind == .protein) {
+                            if (pi == ci) is_cyc = e.cyclic;
+                            pi += 1;
+                        }
+                    }
+                }
+            }
+            if (!is_cyc) continue;
+            const cc: u8 = if (ci < 26) @as(u8, 'A') + @as(u8, @intCast(ci)) else 'Z';
+            const last_r: u32 = @intCast(ch.protein.len);
+            const first_n = findAtomIndex(atoms, cc, 1, "N");
+            const first_ca = findAtomIndex(atoms, cc, 1, "CA");
+            const last_c = findAtomIndex(atoms, cc, last_r, "C");
+            const last_ca = findAtomIndex(atoms, cc, last_r, "CA");
+            if (first_n != null and last_c != null) {
+                const eng_r = ensureRgi(&out.rgi_eng, gpa);
+                const g1 = [_]u32{last_c.?};
+                const g2 = [_]u32{first_n.?};
+                try eng_r.addDistanceRestraint(&g1, &g2, .harmonic, 1.33, 0.0, 12.0, std.math.inf(f64), 0.0);
+                added_prog += 1;
+                if (first_ca != null and last_ca != null) {
+                    const gca1 = [_]u32{last_ca.?};
+                    const gca2 = [_]u32{first_ca.?};
+                    try eng_r.addDistanceRestraint(&gca1, &gca2, .harmonic, 3.80, 0.0, 6.0, std.math.inf(f64), 0.0);
+                    try eng_r.addDistanceRestraint(&g1, &gca2, .harmonic, 2.43, 0.0, 6.0, std.math.inf(f64), 0.0);
+                    try eng_r.addDistanceRestraint(&gca1, &g2, .harmonic, 2.43, 0.0, 6.0, std.math.inf(f64), 0.0);
+                }
+            }
+        }
+
+        // 2. Explicit covalent bonds, contacts, and pockets from JobSpec
+        if (cfg.job_spec) |spec| {
+            for (spec.bonds) |bd| {
+                const c1 = resolveSpecChainChar(cfg, bd.atom1.chain_id) orelse continue;
+                const c2 = resolveSpecChainChar(cfg, bd.atom2.chain_id) orelse continue;
+                const a1 = findAtomIndex(atoms, c1, bd.atom1.res_idx, bd.atom1.atom_name) orelse continue;
+                const a2 = findAtomIndex(atoms, c2, bd.atom2.res_idx, bd.atom2.atom_name) orelse continue;
+                const d_target = bd.distance orelse zfold.input_spec.inferCovalentBondDistance(
+                    atoms[a1].element,
+                    atoms[a1].atomName(),
+                    atoms[a2].element,
+                    atoms[a2].atomName(),
+                );
+                const eng_r = ensureRgi(&out.rgi_eng, gpa);
+                const g1 = [_]u32{a1};
+                const g2 = [_]u32{a2};
+                try eng_r.addDistanceRestraint(&g1, &g2, .harmonic, d_target, 0.0, 12.0, std.math.inf(f64), 0.0);
+                added_prog += 1;
+            }
+            for (spec.contacts) |ct| {
+                const c1 = resolveSpecChainChar(cfg, ct.chain1) orelse continue;
+                const c2 = resolveSpecChainChar(cfg, ct.chain2) orelse continue;
+                const a1 = findResidueRepAtom(atoms, c1, ct.res1) orelse continue;
+                const a2 = findResidueRepAtom(atoms, c2, ct.res2) orelse continue;
+                const eng_r = ensureRgi(&out.rgi_eng, gpa);
+                const g1 = [_]u32{a1};
+                const g2 = [_]u32{a2};
+                try eng_r.addDistanceRestraint(&g1, &g2, .upper, ct.max_distance, 0.0, 5.0, std.math.inf(f64), 0.0);
+                added_prog += 1;
+            }
+            for (spec.pockets) |pk| {
+                const bc = resolveSpecChainChar(cfg, pk.binder_chain) orelse continue;
+                var binder_atoms: std.ArrayList(u32) = .empty;
+                defer binder_atoms.deinit(gpa);
+                for (atoms, 0..) |a, ai| {
+                    if (a.chain_id == bc) try binder_atoms.append(gpa, @intCast(ai));
+                }
+                if (binder_atoms.items.len == 0) continue;
+                const eng_r = ensureRgi(&out.rgi_eng, gpa);
+                for (pk.pocket_chains, pk.pocket_res) |pc_lbl, pr| {
+                    const pc = resolveSpecChainChar(cfg, pc_lbl) orelse continue;
+                    const pa = findResidueRepAtom(atoms, pc, pr) orelse continue;
+                    const gp = [_]u32{pa};
+                    try eng_r.addDistanceRestraint(binder_atoms.items, &gp, .upper, pk.max_distance, 0.0, 5.0, std.math.inf(f64), 0.0);
+                    added_prog += 1;
+                }
+            }
+        }
+
+        if (added_prog > 0) {
+            try out.rgi_eng.?.finalizeSetup(atoms.len);
+            if (!cfg.quiet) {
+                std.debug.print("[constraints] Activated {d} geometric restraint(s) (cyclic/bonds/contacts/pockets; {d} active atoms)\n", .{
+                    added_prog, out.rgi_eng.?.active_atoms.len,
+                });
+            }
+        }
+
         if (cfg.inpaint) |ipath| {
             const opts = zfold.inpaint.InpaintOptions{
                 .lrd_enabled = !cfg.inpaint_no_lrd,
@@ -1514,17 +2076,10 @@ fn runBoltz2(
         try chain_inputs.append(gpa, .{ .ligand = &ligands.items[ligands.items.len - 1] });
     }
 
-    // Optional A3M MSA
-    var msa_parsed: ?zfold.msa.Msa = null;
-    defer if (msa_parsed) |*m| m.deinit();
+    // Optional per-chain A3M MSA (CLI --msa or inline AF3 JSON / YAML)
     const max_msa: u32 = if (cfg.n_msa_set) cfg.n_msa else 1024;
-    if (cfg.msa_spec) |spec| {
-        const path = std.mem.trim(u8, spec, " \t\r\n");
-        if (path.len > 0) {
-            msa_parsed = zfold.msa.Msa.readA3mFile(gpa, io, path, max_msa) catch |err|
-                fail("MSA load ({s}): {s}", .{ path, @errorName(err) });
-        }
-    }
+    var loaded_msas = try LoadedMsas.load(gpa, io, cfg, chain_inputs.items.len, max_msa);
+    defer loaded_msas.deinit();
 
     // Optional oracle ref_pos override
     var ref_pos_ov: ?[]f32 = null;
@@ -1534,26 +2089,29 @@ fn runBoltz2(
         ref_pos_ov = readF32File(gpa, io, rp_path) catch null;
     }
 
-    var inp = zfold.boltz2.Boltz2Input.buildComplex(
+    var inp = zfold.boltz2.Boltz2Input.buildComplexMultiMsa(
         gpa,
         eng,
         chain_inputs.items,
-        if (msa_parsed) |*m| m else null,
+        if (loaded_msas.any_loaded) loaded_msas.ptrs else null,
         max_msa,
         ref_pos_ov,
     ) catch |err| fail("Boltz-2 featurize: {s}", .{@errorName(err)});
     defer inp.deinit();
 
+    // Inject covalent / cyclic token bonds into Boltz-2 Pairformer inputs (type=6 covalent)
+    const extra_b2_bonds = try collectExtraTokenBonds(gpa, cfg, inp.atoms, inp.atom_to_token, chain_inputs.items);
+    defer gpa.free(extra_b2_bonds);
+    if (extra_b2_bonds.len > 0) {
+        inp.addTokenBonds(extra_b2_bonds, 6);
+    }
+
     if (!cfg.quiet) {
         std.debug.print("Target: {d} chain(s), {d} tokens, {d} heavy atoms ({d} ligand(s))\n", .{
             inp.n_chains, inp.n_tokens, inp.n_atoms_real, ligands.items.len,
         });
-        if (msa_parsed) |m| {
-            if (inp.n_msa > 1) {
-                std.debug.print("Loaded Boltz-2 MSA: {d} rows (cap {d})\n", .{ inp.n_msa, max_msa });
-            } else if (m.rows.len > 1) {
-                std.debug.print("Warning: MSA width ({d}) did not match target/first-chain length; using single-sequence mode\n", .{m.rows[0].len});
-            }
+        if (loaded_msas.any_loaded) {
+            std.debug.print("Loaded Boltz-2 MSA: {d} rows (cap {d})\n", .{ inp.n_msa, max_msa });
         }
     }
 
@@ -1795,7 +2353,7 @@ fn runBoltz2(
             cfg,
             home,
             chain_inputs.items,
-            if (msa_parsed) |*m| m else null,
+            loaded_msas.firstOrNull(),
             max_msa,
             inp.atoms,
             samples[aff_best][0..nr3],
@@ -1821,8 +2379,8 @@ fn runBoltz2(
             const comma: []const u8 = if (rank + 1 < K) "," else "";
             const m = scores[si];
             try jw.print(
-                "    {{\"rank\": {d}, \"seed\": {d}, \"path\": \"{s}\", \"ranking_score\": {d:.5}, \"mean_plddt\": {d:.2}, \"ptm\": {d:.5}, \"iptm\": {d:.5}, \"ligand_iptm\": {d:.5}, \"gpde\": {d:.3}}}{s}\n",
-                .{ rank + 1, cfg.seed +% si, spath, m.ranking_score, m.mean_plddt, m.ptm, m.iptm, m.ligand_iptm, m.gpde, comma },
+                "    {{\"rank\": {d}, \"seed\": {d}, \"path\": \"{s}\", \"ranking_score\": {d:.5}, \"mean_plddt\": {d:.2}, \"ptm\": {d:.5}, \"iptm\": {d:.5}, \"ipsae\": {d:.5}, \"pdockq2\": {d:.5}, \"lis\": {d:.5}, \"ligand_iptm\": {d:.5}, \"gpde\": {d:.3}}}{s}\n",
+                .{ rank + 1, cfg.seed +% si, spath, m.ranking_score, m.mean_plddt, m.ptm, m.iptm, m.ipsae, m.pdockq2, m.lis, m.ligand_iptm, m.gpde, comma },
             );
         }
         if (aff_res) |ares| {
@@ -1906,16 +2464,9 @@ fn runBioEmu2(
         try chain_inputs.append(gpa, .{ .ligand = &ligands.items[ligands.items.len - 1] });
     }
 
-    var msa_parsed: ?zfold.msa.Msa = null;
-    defer if (msa_parsed) |*m| m.deinit();
     const max_msa: u32 = if (cfg.n_msa_set) cfg.n_msa else 1024;
-    if (cfg.msa_spec) |spec| {
-        const path = std.mem.trim(u8, spec, " \t\r\n");
-        if (path.len > 0) {
-            msa_parsed = zfold.msa.Msa.readA3mFile(gpa, io, path, max_msa) catch |err|
-                fail("MSA load ({s}): {s}", .{ path, @errorName(err) });
-        }
-    }
+    var loaded_msas = try LoadedMsas.load(gpa, io, cfg, chain_inputs.items.len, max_msa);
+    defer loaded_msas.deinit();
 
     var ref_pos_ov: ?[]f32 = null;
     defer if (ref_pos_ov) |r| gpa.free(r);
@@ -1924,11 +2475,11 @@ fn runBioEmu2(
         ref_pos_ov = readF32File(gpa, io, rp_path) catch null;
     }
 
-    var inp = zfold.boltz2.Boltz2Input.buildComplex(
+    var inp = zfold.boltz2.Boltz2Input.buildComplexMultiMsa(
         gpa,
         eng,
         chain_inputs.items,
-        if (msa_parsed) |*m| m else null,
+        if (loaded_msas.any_loaded) loaded_msas.ptrs else null,
         max_msa,
         ref_pos_ov,
     ) catch |err| fail("BioEmu2 featurize: {s}", .{@errorName(err)});
@@ -2037,7 +2588,7 @@ fn runBioEmu2(
             cfg,
             home,
             chain_inputs.items,
-            if (msa_parsed) |*m| m else null,
+            loaded_msas.firstOrNull(),
             max_msa,
             inp.atoms,
             first_coords.?[0..nr3],
@@ -2127,23 +2678,16 @@ fn runAf2(
         elapsedMs(t1, t2),
     });
 
-    // Optional A3M MSA
-    var parsed_msa: ?zfold.msa.Msa = null;
-    defer if (parsed_msa) |*m| m.deinit();
-    if (cfg.msa_spec) |spec| {
-        const path = std.mem.trim(u8, spec, " \t\r\n");
-        if (path.len > 0) {
-            parsed_msa = zfold.msa.Msa.readA3mFile(gpa, io, path, zfold.msa.max_msa_rows) catch |err|
-                fail("MSA load ({s}): {s}", .{ path, @errorName(err) });
-        }
-    }
-
+    // Optional A3M MSA (CLI --msa or inline AF3 JSON / YAML)
     const max_msa: usize = if (cfg.n_msa_set) cfg.n_msa else 512;
+    var loaded_msas = try LoadedMsas.load(gpa, io, cfg, chain_list.items.len, @intCast(max_msa));
+    defer loaded_msas.deinit();
+
     var inp = try zfold.af2.Af2Input.build(
         gpa,
         eng,
         chain_list.items,
-        if (parsed_msa) |*m| m else null,
+        loaded_msas.firstOrNull(),
         model.is_multimer,
         max_msa,
         1024,
@@ -2396,8 +2940,8 @@ fn runEsmfold2(
         const jw = &jfw.interface;
         const total_s = elapsedMs(t_start, std.Io.Clock.awake.now(io)) / 1000.0;
         try jw.print(
-            "{{\n  \"version\": \"{s}\",\n  \"model\": \"esmfold2\",\n  \"bf16\": {any},\n  \"n_chains\": {d},\n  \"n_tokens\": {d},\n  \"n_atoms\": {d},\n  \"mean_plddt\": {d:.2},\n  \"ptm\": {d:.5},\n  \"iptm\": {d:.5},\n  \"elapsed_s\": {d:.3}",
-            .{ build_options.version, cfg.bf16, chain_inputs.items.len, inp.n_tokens, inp.n_atoms_real, bconf.mean_plddt, bconf.ptm, bconf.iptm, total_s },
+            "{{\n  \"version\": \"{s}\",\n  \"model\": \"esmfold2\",\n  \"bf16\": {any},\n  \"n_chains\": {d},\n  \"n_tokens\": {d},\n  \"n_atoms\": {d},\n  \"mean_plddt\": {d:.2},\n  \"ptm\": {d:.5},\n  \"iptm\": {d:.5},\n  \"ipsae\": {d:.5},\n  \"pdockq2\": {d:.5},\n  \"lis\": {d:.5},\n  \"elapsed_s\": {d:.3}",
+            .{ build_options.version, cfg.bf16, chain_inputs.items.len, inp.n_tokens, inp.n_atoms_real, bconf.mean_plddt, bconf.ptm, bconf.iptm, bconf.ipsae, bconf.pdockq2, bconf.lis, total_s },
         );
         if (aff_res) |ares| {
             try jw.writeAll(",\n");
@@ -2471,40 +3015,33 @@ fn runAf3(
     }
     if (chain_inputs.items.len == 0) fail("AlphaFold 3 requires at least one chain", .{});
 
-    // Optional per-chain A3M MSA
+    // Optional per-chain A3M MSA (CLI --msa or inline AF3 JSON / YAML)
     const max_msa: u32 = if (cfg.n_msa_set) cfg.n_msa else 1024;
-    var parsed_msas = try gpa.alloc(?zfold.msa.Msa, chain_inputs.items.len);
-    defer {
-        for (parsed_msas) |*om| if (om.*) |*m| m.deinit();
-        gpa.free(parsed_msas);
-    }
-    @memset(parsed_msas, null);
-    var msa_ptrs = try gpa.alloc(?*const zfold.msa.Msa, chain_inputs.items.len);
-    defer gpa.free(msa_ptrs);
-    @memset(msa_ptrs, null);
-
-    if (cfg.msa_spec) |spec| {
-        var it = std.mem.splitScalar(u8, spec, ':');
-        var ci: usize = 0;
-        while (it.next()) |raw_p| : (ci += 1) {
-            if (ci >= chain_inputs.items.len) break;
-            const p = std.mem.trim(u8, raw_p, " \t\r\n");
-            if (p.len == 0) continue;
-            const data = try std.Io.Dir.cwd().readFileAlloc(io, p, gpa, .unlimited);
-            defer gpa.free(data);
-            parsed_msas[ci] = try zfold.msa.Msa.parseA3m(gpa, data, max_msa);
-            msa_ptrs[ci] = &parsed_msas[ci].?;
-        }
-    }
+    var loaded_msas = try LoadedMsas.load(gpa, io, cfg, chain_inputs.items.len, max_msa);
+    defer loaded_msas.deinit();
 
     var inp = try zfold.af3.Af3Input.build(
         gpa,
         eng,
         chain_inputs.items,
-        if (cfg.msa_spec != null) msa_ptrs else null,
+        if (loaded_msas.any_loaded) loaded_msas.ptrs else null,
         max_msa,
     );
     defer inp.deinit();
+
+    // Inject covalent / cyclic token bonds into AF3 trunk bond_embedding
+    const extra_af3_bonds = try collectExtraTokenBonds(gpa, cfg, inp.atom_records, inp.atom_to_token.slice(u32)[0..inp.n_atoms_real], chain_inputs.items);
+    defer gpa.free(extra_af3_bonds);
+    if (extra_af3_bonds.len > 0) {
+        inp.addTokenBonds(extra_af3_bonds);
+    }
+
+    // Load real structural templates (--template or YAML/AF3 JSON templates)
+    const af3_templates = try loadAf3Templates(gpa, io, cfg, &inp);
+    defer {
+        for (af3_templates) |*th| th.deinit();
+        gpa.free(af3_templates);
+    }
 
     const af3_dir = cfg.af3_dir orelse try std.fs.path.join(arena, &.{ home, ".cache", "zfold", "af3" });
     const af3_path = try std.fs.path.join(arena, &.{ af3_dir, "model.safetensors" });
@@ -2520,8 +3057,8 @@ fn runAf3(
     {
         const t0 = std.Io.Clock.awake.now(io);
         if (!cfg.quiet) {
-            std.debug.print("Target: {d} chain(s), {d} tokens, {d} heavy atoms, {d} MSA row(s)\n", .{
-                chain_inputs.items.len, inp.n_tokens, inp.n_atoms_real, inp.n_msa,
+            std.debug.print("Target: {d} chain(s), {d} tokens, {d} heavy atoms, {d} MSA row(s), {d} template(s)\n", .{
+                chain_inputs.items.len, inp.n_tokens, inp.n_atoms_real, inp.n_msa, af3_templates.len,
             });
             std.debug.print("[1/4] Loading AlphaFold 3 ({s})...\n", .{af3_path});
         }
@@ -2531,7 +3068,7 @@ fn runAf3(
         if (!cfg.quiet) std.debug.print("      Loaded in {d:.0} ms\n", .{elapsedMs(t0, t1)});
 
         if (!cfg.quiet) std.debug.print("[2/4] Running AlphaFold 3 Trunk ({d} cycle(s) x [2 Templ + 4 MSA + 48 Pairformer])...\n", .{cfg.recycles + 1});
-        var trunk = try model.runTrunk(eng, &inp, cfg.recycles);
+        var trunk = try model.runTrunkWithTemplates(eng, &inp, cfg.recycles, af3_templates);
         defer trunk.deinit();
         const t2 = std.Io.Clock.awake.now(io);
         if (!cfg.quiet) std.debug.print("      Trunk done in {d:.0} ms\n", .{elapsedMs(t1, t2)});
@@ -2602,7 +3139,6 @@ fn runAf3(
 
     var aff_res: ?zfold.affinity.AffinityResult = null;
     if (cfg.affinity) {
-        const first_msa: ?*const zfold.msa.Msa = if (msa_ptrs.len > 0) msa_ptrs[0] else null;
         aff_res = try runUniversalAffinity(
             arena,
             gpa,
@@ -2611,7 +3147,7 @@ fn runAf3(
             cfg,
             home,
             chain_inputs.items,
-            first_msa,
+            loaded_msas.firstOrNull(),
             max_msa,
             inp.atom_records,
             bc[0..nr3],
@@ -2629,8 +3165,12 @@ fn runAf3(
         const jw = &jfw.interface;
         const total_s = elapsedMs(t_start, std.Io.Clock.awake.now(io)) / 1000.0;
         try jw.print(
-            "{{\n  \"version\": \"{s}\",\n  \"model\": \"af3\",\n  \"bf16\": {any},\n  \"n_chains\": {d},\n  \"n_tokens\": {d},\n  \"n_atoms\": {d},\n  \"mean_plddt\": {d:.2},\n  \"ptm\": {d:.5},\n  \"iptm\": {d:.5},\n  \"ipsae\": {d:.5},\n  \"pdockq\": {d:.5},\n  \"pdockq2\": {d:.5},\n  \"lis\": {d:.5},\n  \"elapsed_s\": {d:.3}",
-            .{ build_options.version, cfg.bf16, chain_inputs.items.len, inp.n_tokens, inp.n_atoms_real, bconf.mean_plddt, bconf.ptm, bconf.iptm, bconf.ipsae, bconf.pdockq, bconf.pdockq2, bconf.lis, total_s },
+            "{{\n  \"version\": \"{s}\",\n  \"model\": \"af3\",",
+            .{build_options.version},
+        );
+        try jw.print(
+            "\n  \"bf16\": {any},\n  \"n_chains\": {d},\n  \"n_tokens\": {d},\n  \"n_atoms\": {d},\n  \"mean_plddt\": {d:.2},\n  \"ptm\": {d:.5},\n  \"iptm\": {d:.5},\n  \"ipsae\": {d:.5},\n  \"pdockq\": {d:.5},\n  \"pdockq2\": {d:.5},\n  \"lis\": {d:.5},\n  \"elapsed_s\": {d:.3}",
+            .{ cfg.bf16, chain_inputs.items.len, inp.n_tokens, inp.n_atoms_real, bconf.mean_plddt, bconf.ptm, bconf.iptm, bconf.ipsae, bconf.pdockq, bconf.pdockq2, bconf.lis, total_s },
         );
         if (aff_res) |ares| {
             try jw.writeAll(",\n");
@@ -2705,37 +3245,16 @@ fn runProtenix2(
     }
     if (chain_inputs.items.len == 0) fail("Protenix-2 requires at least one chain", .{});
 
-    // Optional per-chain A3M MSA
+    // Optional per-chain A3M MSA (CLI --msa or inline AF3 JSON / YAML)
     const max_msa: u32 = if (cfg.n_msa_set) cfg.n_msa else 1024;
-    var parsed_msas = try gpa.alloc(?zfold.msa.Msa, chain_inputs.items.len);
-    defer {
-        for (parsed_msas) |*om| if (om.*) |*m| m.deinit();
-        gpa.free(parsed_msas);
-    }
-    @memset(parsed_msas, null);
-    var msa_ptrs = try gpa.alloc(?*const zfold.msa.Msa, chain_inputs.items.len);
-    defer gpa.free(msa_ptrs);
-    @memset(msa_ptrs, null);
-
-    if (cfg.msa_spec) |spec| {
-        var it = std.mem.splitScalar(u8, spec, ':');
-        var ci: usize = 0;
-        while (it.next()) |raw_p| : (ci += 1) {
-            if (ci >= chain_inputs.items.len) break;
-            const p = std.mem.trim(u8, raw_p, " \t\r\n");
-            if (p.len == 0) continue;
-            const data = try std.Io.Dir.cwd().readFileAlloc(io, p, gpa, .unlimited);
-            defer gpa.free(data);
-            parsed_msas[ci] = try zfold.msa.Msa.parseA3m(gpa, data, max_msa);
-            msa_ptrs[ci] = &parsed_msas[ci].?;
-        }
-    }
+    var loaded_msas = try LoadedMsas.load(gpa, io, cfg, chain_inputs.items.len, max_msa);
+    defer loaded_msas.deinit();
 
     var inp = try zfold.protenix2.Px2Input.build(
         gpa,
         eng,
         chain_inputs.items,
-        if (cfg.msa_spec != null) msa_ptrs else null,
+        if (loaded_msas.any_loaded) loaded_msas.ptrs else null,
         max_msa,
     );
     defer inp.deinit();
@@ -2842,7 +3361,6 @@ fn runProtenix2(
 
     var aff_res: ?zfold.affinity.AffinityResult = null;
     if (cfg.affinity) {
-        const first_msa: ?*const zfold.msa.Msa = if (msa_ptrs.len > 0) msa_ptrs[0] else null;
         aff_res = try runUniversalAffinity(
             arena,
             gpa,
@@ -2851,7 +3369,7 @@ fn runProtenix2(
             cfg,
             home,
             chain_inputs.items,
-            first_msa,
+            loaded_msas.firstOrNull(),
             max_msa,
             inp.atom_records,
             bc[0..nr3],
@@ -2869,8 +3387,8 @@ fn runProtenix2(
         const jw = &jfw.interface;
         const total_s = elapsedMs(t_start, std.Io.Clock.awake.now(io)) / 1000.0;
         try jw.print(
-            "{{\n  \"version\": \"{s}\",\n  \"model\": \"protenix2\",\n  \"bf16\": {any},\n  \"n_chains\": {d},\n  \"n_tokens\": {d},\n  \"n_atoms\": {d},\n  \"mean_plddt\": {d:.2},\n  \"ptm\": {d:.5},\n  \"iptm\": {d:.5},\n  \"elapsed_s\": {d:.3}",
-            .{ build_options.version, cfg.bf16, chain_inputs.items.len, inp.n_tokens, inp.n_atoms_real, bconf.mean_plddt, bconf.ptm, bconf.iptm, total_s },
+            "{{\n  \"version\": \"{s}\",\n  \"model\": \"protenix2\",\n  \"bf16\": {any},\n  \"n_chains\": {d},\n  \"n_tokens\": {d},\n  \"n_atoms\": {d},\n  \"mean_plddt\": {d:.2},\n  \"ptm\": {d:.5},\n  \"iptm\": {d:.5},\n  \"ipsae\": {d:.5},\n  \"pdockq2\": {d:.5},\n  \"lis\": {d:.5},\n  \"elapsed_s\": {d:.3}",
+            .{ build_options.version, cfg.bf16, chain_inputs.items.len, inp.n_tokens, inp.n_atoms_real, bconf.mean_plddt, bconf.ptm, bconf.iptm, bconf.ipsae, bconf.pdockq2, bconf.lis, total_s },
         );
         if (aff_res) |ares| {
             try jw.writeAll(",\n");
@@ -2950,29 +3468,8 @@ fn runChai1(
     if (chain_inputs.items.len == 0) fail("Chai-1 requires at least one chain", .{});
 
     const max_msa: u32 = if (cfg.n_msa_set) cfg.n_msa else 1024;
-    var parsed_msas = try gpa.alloc(?zfold.msa.Msa, chain_inputs.items.len);
-    defer {
-        for (parsed_msas) |*om| if (om.*) |*m| m.deinit();
-        gpa.free(parsed_msas);
-    }
-    @memset(parsed_msas, null);
-    var msa_ptrs = try gpa.alloc(?*const zfold.msa.Msa, chain_inputs.items.len);
-    defer gpa.free(msa_ptrs);
-    @memset(msa_ptrs, null);
-
-    if (cfg.msa_spec) |spec| {
-        var it = std.mem.splitScalar(u8, spec, ':');
-        var ci: usize = 0;
-        while (it.next()) |raw_p| : (ci += 1) {
-            if (ci >= chain_inputs.items.len) break;
-            const p = std.mem.trim(u8, raw_p, " \t\r\n");
-            if (p.len == 0) continue;
-            const data = try std.Io.Dir.cwd().readFileAlloc(io, p, gpa, .unlimited);
-            defer gpa.free(data);
-            parsed_msas[ci] = try zfold.msa.Msa.parseA3m(gpa, data, max_msa);
-            msa_ptrs[ci] = &parsed_msas[ci].?;
-        }
-    }
+    var loaded_msas = try LoadedMsas.load(gpa, io, cfg, chain_inputs.items.len, max_msa);
+    defer loaded_msas.deinit();
 
     const chai_dir = cfg.chai1_dir orelse try std.fs.path.join(arena, &.{ home, ".cache", "zfold", "chai1" });
     const chai_path = try std.fs.path.join(arena, &.{ chai_dir, "model.safetensors" });
@@ -3008,7 +3505,7 @@ fn runChai1(
             &model,
             if (esm_opt) |*em| em else null,
             chain_inputs.items,
-            if (cfg.msa_spec != null) msa_ptrs else null,
+            if (loaded_msas.any_loaded) loaded_msas.ptrs else null,
             max_msa,
         );
         defer inp.deinit();
@@ -3078,7 +3575,7 @@ fn runChai1(
         const bc = best_coords.?;
         const bconf = best_conf.?;
         try zfold.cif_writer.writeAtomRecordsStructure(io, cfg.out_path, inp.atom_records, bc[0..nr3], bconf.plddt_atom);
-        if (cfg.affinity) {
+        if (cfg.affinity or ligands.items.len > 0) {
             atom_records_copy = try gpa.dupe(zfold.boltz2.AtomRecord, inp.atom_records);
         }
         const t3 = std.Io.Clock.awake.now(io);
@@ -3103,7 +3600,6 @@ fn runChai1(
     }
     var aff_res: ?zfold.affinity.AffinityResult = null;
     if (cfg.affinity) {
-        const first_msa: ?*const zfold.msa.Msa = if (msa_ptrs.len > 0) msa_ptrs[0] else null;
         aff_res = try runUniversalAffinity(
             arena,
             gpa,
@@ -3112,7 +3608,7 @@ fn runChai1(
             cfg,
             home,
             chain_inputs.items,
-            first_msa,
+            loaded_msas.firstOrNull(),
             max_msa,
             atom_records_copy,
             bc[0..nr3],
@@ -3130,8 +3626,8 @@ fn runChai1(
         const jw = &jfw.interface;
         const total_s = elapsedMs(t_start, std.Io.Clock.awake.now(io)) / 1000.0;
         try jw.print(
-            "{{\n  \"version\": \"{s}\",\n  \"model\": \"chai1\",\n  \"bf16\": {any},\n  \"n_chains\": {d},\n  \"n_tokens\": {d},\n  \"n_atoms\": {d},\n  \"mean_plddt\": {d:.2},\n  \"ptm\": {d:.5},\n  \"iptm\": {d:.5},\n  \"elapsed_s\": {d:.3}",
-            .{ build_options.version, cfg.bf16, chain_inputs.items.len, n_tokens_chai, n_atoms_chai, bconf.mean_plddt, bconf.ptm, bconf.iptm, total_s },
+            "{{\n  \"version\": \"{s}\",\n  \"model\": \"chai1\",\n  \"bf16\": {any},\n  \"n_chains\": {d},\n  \"n_tokens\": {d},\n  \"n_atoms\": {d},\n  \"mean_plddt\": {d:.2},\n  \"ptm\": {d:.5},\n  \"iptm\": {d:.5},\n  \"ipsae\": {d:.5},\n  \"pdockq2\": {d:.5},\n  \"lis\": {d:.5},\n  \"elapsed_s\": {d:.3}",
+            .{ build_options.version, cfg.bf16, chain_inputs.items.len, n_tokens_chai, n_atoms_chai, bconf.mean_plddt, bconf.ptm, bconf.iptm, bconf.ipsae, bconf.pdockq2, bconf.lis, total_s },
         );
         if (aff_res) |ares| {
             try jw.writeAll(",\n");
@@ -4754,5 +5250,169 @@ fn runScreen(
             }
         }
         std.debug.print("Wrote {s} and {s}\n", .{ csv_path, json_path });
+    }
+}
+
+/// Multi-Model Cross-Execution & Structural Consensus Ranking (`--model af3,boltz2,...` or YAML `models:`).
+fn runMultiModelEnsemble(
+    arena: std.mem.Allocator,
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    eng: *zfold.gpu.Engine,
+    cfg: *const Config,
+    home: []const u8,
+    sf2_cache_env: ?[]const u8,
+    t_start: std.Io.Timestamp,
+) !void {
+    var model_names: std.ArrayList([]const u8) = .empty;
+    var mit = std.mem.splitScalar(u8, cfg.model, ',');
+    while (mit.next()) |raw| {
+        const tr = std.mem.trim(u8, raw, " \t\r\n");
+        if (tr.len > 0) try model_names.append(arena, tr);
+    }
+    if (model_names.items.len == 0) fail("empty --model list", .{});
+
+    const out_dir = if (cfg.ensemble_out_set)
+        cfg.ensemble_out
+    else if (cfg.out_set and !std.mem.endsWith(u8, cfg.out_path, ".cif") and !std.mem.endsWith(u8, cfg.out_path, ".pdb"))
+        cfg.out_path
+    else
+        cfg.ensemble_out;
+    try std.Io.Dir.cwd().createDirPath(io, out_dir);
+
+    if (!cfg.quiet) {
+        std.debug.print("\n[ensemble] Running {d} models sequentially -> {s}/\n", .{ model_names.items.len, out_dir });
+    }
+
+    const outcomes = try gpa.alloc(zfold.ensemble.ModelOutcome, model_names.items.len);
+    var n_init: usize = 0;
+    defer {
+        for (outcomes[0..n_init]) |*o| o.deinit(gpa);
+        gpa.free(outcomes);
+    }
+
+    const jsonFloat = struct {
+        fn get(v: zfold.input_spec.Value, key: []const u8) ?f64 {
+            if (v.get(key)) |fv| return fv.asFloat();
+            return null;
+        }
+    }.get;
+
+    for (model_names.items, 0..) |mname, mi| {
+        const t_m0 = std.Io.Clock.awake.now(io);
+        const safe_m = try zfold.screen.sanitizeId(arena, mname);
+        const cif_name = try std.fmt.allocPrint(arena, "{s}.cif", .{safe_m});
+        const json_name = try std.fmt.allocPrint(arena, "{s}.json", .{safe_m});
+        const spath = try std.fs.path.join(arena, &.{ out_dir, cif_name });
+        const jpath = try std.fs.path.join(arena, &.{ out_dir, json_name });
+
+        if (!cfg.quiet) {
+            std.debug.print("\n=== [ensemble {d}/{d}] Model: {s} ===\n", .{ mi + 1, model_names.items.len, mname });
+        }
+
+        var sub_cfg = cfg.*;
+        sub_cfg.model = mname;
+        sub_cfg.out_path = spath;
+        sub_cfg.out_set = true;
+        sub_cfg.json_summary = jpath;
+        // Enable confidence automatically for SimpleFold2 models in ensemble mode
+        if (isSf2ModelName(mname)) sub_cfg.confidence = true;
+        // Reset per-model GPU weight counter cleanly
+        eng.weight_bytes = 0;
+
+        var outcome: zfold.ensemble.ModelOutcome = .{
+            .model_name = mname,
+            .structure_path = try gpa.dupe(u8, spath),
+        };
+
+        dispatchSingleModel(arena, gpa, io, eng, &sub_cfg, home, sf2_cache_env, t_m0) catch |err| {
+            outcome.ok = false;
+            outcome.err_msg = try gpa.dupe(u8, @errorName(err));
+            outcome.elapsed_s = elapsedMs(t_m0, std.Io.Clock.awake.now(io)) / 1000.0;
+            outcomes[mi] = outcome;
+            n_init = mi + 1;
+            if (!cfg.quiet) std.debug.print("[ensemble] {s} FAILED: {s}\n", .{ mname, @errorName(err) });
+            continue;
+        };
+
+        outcome.elapsed_s = elapsedMs(t_m0, std.Io.Clock.awake.now(io)) / 1000.0;
+
+        // Parse per-model JSON summary for uniform metrics
+        if (std.Io.Dir.cwd().readFileAlloc(io, jpath, arena, .unlimited)) |jtxt| {
+            if (zfold.input_spec.parseJson(arena, jtxt)) |jroot| {
+                if (jroot.get("n_chains")) |nc| if (nc.asInt()) |iv| {
+                    outcome.n_chains = @intCast(@max(iv, 0));
+                };
+                if (jroot.get("n_atoms")) |na| if (na.asInt()) |iv| {
+                    outcome.n_atoms = @intCast(@max(iv, 0));
+                };
+                // Top-level metrics (AF3, AF2, OpenFold, ESMFold2, Protenix-2, Chai-1)
+                var src_obj = jroot;
+                if (jroot.get("samples")) |sv| {
+                    if (sv.asArray()) |sarr| {
+                        if (sarr.len > 0 and sarr[0] == .object) src_obj = sarr[0];
+                    }
+                }
+                if (jsonFloat(src_obj, "mean_plddt")) |v| outcome.mean_plddt = @floatCast(v);
+                if (jsonFloat(src_obj, "ptm")) |v| outcome.ptm = @floatCast(v);
+                if (jsonFloat(src_obj, "iptm")) |v| outcome.iptm = @floatCast(v);
+                if (jsonFloat(src_obj, "ipsae")) |v| outcome.ipsae = @floatCast(v);
+                if (jsonFloat(src_obj, "pdockq2")) |v| outcome.pdockq2 = @floatCast(v);
+                if (jsonFloat(src_obj, "lis")) |v| outcome.lis = @floatCast(v);
+                if (jsonFloat(jroot, "affinity_pred_value")) |v| {
+                    outcome.has_affinity = true;
+                    outcome.affinity_pred_value = @floatCast(v);
+                }
+                if (jsonFloat(jroot, "affinity_prob_binary")) |v| outcome.affinity_prob_binary = @floatCast(v);
+                if (jsonFloat(jroot, "ic50_uM")) |v| outcome.ic50_uM = v;
+                if (jsonFloat(jroot, "delta_g_kcal_mol")) |v| outcome.delta_g_kcal_mol = v;
+            } else |_| {}
+        } else |_| {}
+
+        // Extract canonical representative backbone coords (CA / C1') from written mmCIF for pairwise TM-score / RMSD
+        if (zfold.structure_io.readStructureFile(gpa, io, spath)) |parsed_val| {
+            var parsed = parsed_val;
+            defer parsed.deinit();
+            const rc = try parsed.toRecordsAndCoords(gpa);
+            defer gpa.free(rc.records);
+            defer gpa.free(rc.coords);
+            outcome.rep_coords = try zfold.ensemble.extractRepCoords(gpa, rc.records, rc.coords);
+            if (outcome.n_atoms == 0) outcome.n_atoms = @intCast(rc.records.len);
+        } else |_| {}
+
+        outcomes[mi] = outcome;
+        n_init = mi + 1;
+    }
+
+    var rep = try zfold.ensemble.computeConsensus(gpa, outcomes);
+    defer rep.deinit();
+
+    // Copy #1 consensus-ranked structure to `<out_dir>/best.cif` (and to `-o` if explicitly a `.cif` path)
+    if (rep.order.len > 0 and outcomes[rep.order[0]].ok) {
+        const best_src = outcomes[rep.order[0]].structure_path;
+        if (std.Io.Dir.cwd().readFileAlloc(io, best_src, gpa, .unlimited)) |raw_best| {
+            defer gpa.free(raw_best);
+            const best_dst = try std.fs.path.join(arena, &.{ out_dir, "best.cif" });
+            const bf = try std.Io.Dir.cwd().createFile(io, best_dst, .{});
+            defer bf.close(io);
+            try bf.writeStreamingAll(io, raw_best);
+
+            if (cfg.out_set and (std.mem.endsWith(u8, cfg.out_path, ".cif") or std.mem.endsWith(u8, cfg.out_path, ".pdb"))) {
+                const of = try std.Io.Dir.cwd().createFile(io, cfg.out_path, .{});
+                defer of.close(io);
+                try of.writeStreamingAll(io, raw_best);
+            }
+        } else |_| {}
+    }
+
+    const total_s = elapsedMs(t_start, std.Io.Clock.awake.now(io)) / 1000.0;
+    const csv_path = try std.fs.path.join(arena, &.{ out_dir, "ensemble_ranking.csv" });
+    const sum_path = try std.fs.path.join(arena, &.{ out_dir, "ensemble_summary.json" });
+    try zfold.ensemble.writeRankingCsv(io, csv_path, outcomes, &rep);
+    try zfold.ensemble.writeSummaryJson(io, sum_path, outcomes, &rep, total_s);
+
+    if (!cfg.quiet) {
+        zfold.ensemble.printSummaryTable(outcomes, &rep);
+        std.debug.print("\nWrote {s}, {s}, and {s}/best.cif in {d:.2} s total.\n", .{ csv_path, sum_path, out_dir, total_s });
     }
 }
