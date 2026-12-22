@@ -40,7 +40,7 @@ pub const PairOuterParams = extern struct { T: u32, C: u32, mode: u32, dist_stri
 pub const TriMulParams = extern struct { T: u32, C: u32, outgoing: u32 };
 pub const PairSymParams = extern struct { T: u32, C: u32 };
 pub const PlddtProjParams = extern struct { N: u32, D: u32, n_bins: u32, max_slots: u32 };
-pub const TriAttnParams = extern struct { T: u32, H: u32, D: u32, scale: f32, starting: u32 };
+pub const TriAttnParams = extern struct { T: u32, H: u32, D: u32, scale: f32, starting: u32, has_mask: u32 };
 pub const PairSoftmaxParams = extern struct { T: u32, H: u32 };
 pub const MsaPwaParams = extern struct { S: u32, T: u32, H: u32, D: u32 };
 pub const OpmParams = extern struct { S: u32, T: u32, C: u32 };
@@ -805,6 +805,10 @@ pub const Engine = struct {
     }
 
     pub fn triAttn(self: *const Engine, enc: *const metal.Encoder, q: metal.Buffer, k: metal.Buffer, v: metal.Buffer, g: metal.Buffer, b: metal.Buffer, out: metal.Buffer, T: u32, H: u32, D: u32, starting: bool) void {
+        self.triAttnMasked(enc, q, k, v, g, b, null, out, T, H, D, starting);
+    }
+
+    pub fn triAttnMasked(self: *const Engine, enc: *const metal.Encoder, q: metal.Buffer, k: metal.Buffer, v: metal.Buffer, g: metal.Buffer, b: metal.Buffer, pair_mask: ?metal.Buffer, out: metal.Buffer, T: u32, H: u32, D: u32, starting: bool) void {
         enc.setPipeline(self.p_tri_attn);
         enc.setBuffer(q, 0, 0);
         enc.setBuffer(k, 0, 1);
@@ -813,7 +817,8 @@ pub const Engine = struct {
         enc.setBuffer(b, 0, 4);
         enc.setBuffer(out, 0, 5);
         const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(D)));
-        enc.setValue(TriAttnParams{ .T = T, .H = H, .D = D, .scale = scale, .starting = @intFromBool(starting) }, 6);
+        enc.setValue(TriAttnParams{ .T = T, .H = H, .D = D, .scale = scale, .starting = @intFromBool(starting), .has_mask = @intFromBool(pair_mask != null) }, 6);
+        enc.setBuffer(pair_mask orelse self.dummy, 0, 7);
         enc.dispatchGroups(.{ .width = (T + 31) / 32, .height = T, .depth = H }, .{ .width = 128 });
     }
 

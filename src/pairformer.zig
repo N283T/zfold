@@ -144,12 +144,28 @@ pub const TriMul = struct {
         T: u32,
         sc: *const Scratch,
     ) void {
+        self.forwardAddMasked(eng, enc, z, T, null, sc);
+    }
+
+    /// Masked residual update (multiplies `p_in(x) * sigmoid(g_in(x))` by binary `pair_mask [T*T]`).
+    pub fn forwardAddMasked(
+        self: TriMul,
+        eng: *const gpu.Engine,
+        enc: *const metal.Encoder,
+        z: metal.Buffer,
+        T: u32,
+        pair_mask: ?metal.Buffer,
+        sc: *const Scratch,
+    ) void {
         const C = self.p_in.in_dim;
         const TT = T * T;
         self.norm_in.forward(eng, enc, z, sc.z_norm, TT, C);
         eng.linear(enc, sc.z_norm, self.p_in, sc.z_2c_a, TT);
         eng.linear(enc, sc.z_norm, self.g_in, sc.z_2c_b, TT);
         eng.sigmoidMul(enc, sc.z_2c_b, sc.z_2c_a, sc.z_2c_a, TT * 2 * C);
+        if (pair_mask) |pm| {
+            eng.chaiMaskRows(enc, sc.z_2c_a, pm, TT, 2 * C);
+        }
         eng.triMulPacked(enc, sc.z_2c_a, sc.z_tmp1, T, C, self.outgoing);
         self.norm_out.forward(eng, enc, sc.z_tmp1, sc.z_tmp2, TT, C);
         eng.linear(enc, sc.z_tmp2, self.p_out, sc.z_tmp1, TT);
@@ -218,6 +234,18 @@ pub const TriAttn = struct {
         T: u32,
         sc: *const Scratch,
     ) void {
+        self.forwardAddMasked(eng, enc, z, T, null, sc);
+    }
+
+    pub fn forwardAddMasked(
+        self: TriAttn,
+        eng: *const gpu.Engine,
+        enc: *const metal.Encoder,
+        z: metal.Buffer,
+        T: u32,
+        pair_mask: ?metal.Buffer,
+        sc: *const Scratch,
+    ) void {
         const C = self.q.in_dim;
         const TT = T * T;
         self.norm.forward(eng, enc, z, sc.z_norm, TT, C);
@@ -226,7 +254,7 @@ pub const TriAttn = struct {
         eng.linear(enc, sc.z_norm, self.k, sc.tri_k, TT);
         eng.linear(enc, sc.z_norm, self.v, sc.tri_v, TT);
         eng.linear(enc, sc.z_norm, self.g, sc.tri_g, TT);
-        eng.triAttn(enc, sc.tri_q, sc.tri_k, sc.tri_v, sc.tri_g, sc.tri_bias, sc.tri_o, T, self.num_heads, self.head_dim, self.starting);
+        eng.triAttnMasked(enc, sc.tri_q, sc.tri_k, sc.tri_v, sc.tri_g, sc.tri_bias, pair_mask, sc.tri_o, T, self.num_heads, self.head_dim, self.starting);
         eng.gemmNT(enc, sc.tri_o, self.o.w, null, z, TT, self.o.out_dim, self.o.in_dim, true);
     }
 };
@@ -346,10 +374,14 @@ pub const PairformerNoSeqLayer = struct {
     }
 
     pub fn forward(self: PairformerNoSeqLayer, eng: *const gpu.Engine, enc: *const metal.Encoder, z: metal.Buffer, T: u32, sc: *const Scratch) void {
-        self.tri_mul_out.forwardAdd(eng, enc, z, T, sc);
-        self.tri_mul_in.forwardAdd(eng, enc, z, T, sc);
-        self.tri_att_start.forwardAdd(eng, enc, z, T, sc);
-        self.tri_att_end.forwardAdd(eng, enc, z, T, sc);
+        self.forwardMasked(eng, enc, z, T, null, sc);
+    }
+
+    pub fn forwardMasked(self: PairformerNoSeqLayer, eng: *const gpu.Engine, enc: *const metal.Encoder, z: metal.Buffer, T: u32, pair_mask: ?metal.Buffer, sc: *const Scratch) void {
+        self.tri_mul_out.forwardAddMasked(eng, enc, z, T, pair_mask, sc);
+        self.tri_mul_in.forwardAddMasked(eng, enc, z, T, pair_mask, sc);
+        self.tri_att_start.forwardAddMasked(eng, enc, z, T, pair_mask, sc);
+        self.tri_att_end.forwardAddMasked(eng, enc, z, T, pair_mask, sc);
         self.transition_z.forwardAdd(eng, enc, z, T * T, sc.z_norm, sc.z_trans_h1, sc.z_trans_h2);
     }
 };

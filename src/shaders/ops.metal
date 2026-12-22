@@ -1225,7 +1225,7 @@ kernel void tri_mul_packed(
 //   starting == 0: col j, query (i,j), key/val (k,j), bias B[k, i, h]
 // FlashAttention-2 simdgroup_float8x8 MMA: 4 simdgroups (128 threads) = BQ=32 queries x BK=32 keys
 // for D <= 32 (32x fewer global K/V reads, hardware MMA QK^T & PV, 32-lane parallel online softmax!).
-struct TriAttnParams { uint T; uint H; uint D; float scale; uint starting; };
+struct TriAttnParams { uint T; uint H; uint D; float scale; uint starting; uint has_mask; };
 kernel void tri_attn(
     device const float *Q [[buffer(0)]],
     device const float *K [[buffer(1)]],
@@ -1234,6 +1234,7 @@ kernel void tri_attn(
     device const float *B [[buffer(4)]],
     device float *O [[buffer(5)]],
     constant TriAttnParams &p [[buffer(6)]],
+    device const float *pair_mask [[buffer(7)]],
     uint3 tg [[threadgroup_position_in_grid]],
     uint tid [[thread_index_in_threadgroup]]
 ) {
@@ -1318,6 +1319,9 @@ kernel void tri_attn(
             float alpha[8];
             const uint k_lane = k0 + lane;
             const bool k_ok = (k_lane < p.T);
+            const float m_bias = (p.has_mask != 0 && k_ok)
+                ? ((pair_mask[(p.starting != 0) ? ((ulong)fixed_pos * p.T + k_lane) : ((ulong)k_lane * p.T + fixed_pos)] - 1.0f) * 1e9f)
+                : 0.0f;
             for (uint r = 0; r < 8; r++) {
                 const uint qp = sg_q0 + r;
                 if (qp < p.T) {
@@ -1326,7 +1330,7 @@ kernel void tri_attn(
                         const ulong b_idx = (p.starting != 0)
                             ? (((ulong)qp * p.T + k_lane) * p.H + h)
                             : (((ulong)k_lane * p.T + qp) * p.H + h);
-                        s_val = S_sg[r * LD + lane] * p.scale + B[b_idx];
+                        s_val = S_sg[r * LD + lane] * p.scale + B[b_idx] + m_bias;
                     }
                     const float row_max = simd_max(s_val);
                     const float m_new = max(m_i[r], row_max);
@@ -1461,6 +1465,9 @@ kernel void tri_attn(
             float alpha[8];
             const uint k_lane = k0 + lane;
             const bool k_ok = (k_lane < p.T);
+            const float m_bias = (p.has_mask != 0 && k_ok)
+                ? ((pair_mask[(p.starting != 0) ? ((ulong)fixed_pos * p.T + k_lane) : ((ulong)k_lane * p.T + fixed_pos)] - 1.0f) * 1e9f)
+                : 0.0f;
             for (uint r = 0; r < 8; r++) {
                 const uint qp = sg_q0 + r;
                 if (qp < p.T) {
@@ -1469,7 +1476,7 @@ kernel void tri_attn(
                         const ulong b_idx = (p.starting != 0)
                             ? (((ulong)qp * p.T + k_lane) * p.H + h)
                             : (((ulong)k_lane * p.T + qp) * p.H + h);
-                        s_val = S_sg[r * LDK + lane] * p.scale + B[b_idx];
+                        s_val = S_sg[r * LDK + lane] * p.scale + B[b_idx] + m_bias;
                     }
                     const float row_max = simd_max(s_val);
                     const float m_new = max(m_i[r], row_max);
@@ -1564,7 +1571,10 @@ kernel void tri_attn(
                 const uint d = lane + c * 32;
                 if (d < p.D) partial += q_reg[c] * K[kv_base + d];
             }
-            const float score = simd_sum(partial) * p.scale + B[b_idx];
+            const float m_bias = (p.has_mask != 0)
+                ? ((pair_mask[(p.starting != 0) ? ((ulong)qi * p.T + k) : ((ulong)k * p.T + qj)] - 1.0f) * 1e9f)
+                : 0.0f;
+            const float score = simd_sum(partial) * p.scale + B[b_idx] + m_bias;
             if (score > m_i) {
                 const float a = (m_i == -INFINITY) ? 0.0f : exp(m_i - score);
                 l_i = l_i * a + 1.0f;

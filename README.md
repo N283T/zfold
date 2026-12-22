@@ -7,7 +7,7 @@ Standalone multi-model biomolecular structure prediction & equilibrium ensemble 
 | Model | Flag | Parameters | Capabilities |
 |---|---|---:|---|
 | **Apple SimpleFold2** | `--model 155m\|410m\|850m\|3b` | up to **9.6B** | Protein monomers & multimers, A3M MSA (`E1-600M` + `ESMC-6B` + `BioMoleculeFlowTransformer` + `ConfidenceHead`) |
-| **Boltz-2** | `--model boltz2` | **521M** | **Proteins, DNA, RNA, SMILES & wwPDB CCD ligands** (pure-Zig 3D ETKDGv3/UFF conformers via [`zchem`](https://github.com/N283T/zchem)), A3M MSA, 64-block Pairformer trunk + EDM `AtomDiffusion` + 8-block `ConfidenceModule` (`pLDDT`, `pTM`, `ipTM`, `ligand_ipTM`, `gPDE`) |
+| **Boltz-2** | `--model boltz2` (+ `--affinity`) | **521M** (+ **8.4M** aff) | **Proteins, DNA, RNA, SMILES & wwPDB CCD ligands** (pure-Zig 3D ETKDGv3/UFF conformers via [`zchem`](https://github.com/N283T/zchem)), A3M MSA, 64-block Pairformer trunk + EDM `AtomDiffusion` + 8-block `ConfidenceModule` + **universal `--affinity` binding affinity head** (`boltz2_aff`, works across `boltz2`, `chai1`, `protenix2`, `esmfold2`, `bioemu2`) |
 | **Microsoft BioEmu2** (`bioemu2-preview`) | `--model bioemu2` | **512M** | **Equilibrium structural ensembles & structure prediction** (`--bioemu2-mode equilibrium\|structure`, `--num-samples K`) across proteins, DNA/RNA, and SMILES/CCD ligands; `PairMixerSequenceEmbedder` (4 MSA + 48 PairMixer blocks) + 16-layer dual-stream EDM denoiser |
 | **DeepMind AlphaFold 2** (`model_1_ptm`, `model_1_multimer_v3`) | `--model af2\|af2-multimer` | **93M** | **Fast single-pass Evoformer + Invariant Point Attention (IPA) Structure Module** (monomer & multimer v3 auto-detected from `.safetensors`), A3M MSA + ExtraMSA stack, rigid-body torsion all-atom (`atom14 -> atom37`) reconstruction, `pLDDT`, `pTM`, `ipTM` |
 | **Biohub ESMFold2** (`ESMFold2-Experimental-Fast` + `ESMC-6B`) | `--model esmfold2\|ef2` | **6.2B** | **Ultra-fast zero-MSA all-atom folding** (proteins, multimers, DNA/RNA, SMILES/CCD ligands via `zchem`); `ESMC-6B` + `LanguageModelShim` + 3-block SWA 3D-RoPE atom encoder + 24-block pair-only trunk (×4 passes) + 10-step Karras EDM diffusion + 4-block `ConfidenceHead` (`pLDDT`, `pTM`, `ipTM`) |
@@ -24,8 +24,9 @@ Everything runs inside a single native Zig binary (`~1.5 MB`), with `zchem` as i
    - Native `.a3m` MSA parser tracking per-column lowercase deletion counts (`has_deletion`, `deletion_value`, `deletion_mean`, profile) for Boltz-2/BioEmu2 and homolog sampling for E1-600M.
 2. **Reusable Pairformer / PairMixer Stack** (`src/pairformer.zig`)
    - Shared `LayerNorm`, `Transition` (SwiGLU), `TriMul` (Outgoing & Incoming packed), `TriAttn` (Starting & Ending Node), `AttentionPairBias`, `PairformerNoSeqLayer`, and `PairformerLayer`.
-3. **Boltz-2 Engine** (`src/boltz2.zig`)
-   - Full `InputEmbedder` (`AtomEncoder` + 3-layer windowed `W=32, H=128` `AtomAttentionEncoder` + per-token `mol_type` conditioning), `RelativePositionEncoder`, `ContactConditioning`, `token_bonds` / `token_bonds_type`, 4-block `MSAModule`, 64-block `PairformerModule` with recycling, `DistogramModule`, `DiffusionConditioning`, EDM `AtomDiffusion` (SO(3) augmentation + pure-Zig 3×3 Jacobi SVD Kabsch `weightedRigidAlign`), and 8-block `ConfidenceModule` (with dynamic nonpolymer frames and `ligand_iptm`).
+3. **Boltz-2 Engine & Universal Binding Affinity** (`src/boltz2.zig`, `src/affinity.zig`)
+   - Full `InputEmbedder` (`AtomEncoder` + 3-layer windowed `W=32, H=128` `AtomAttentionEncoder` + per-token `mol_type` conditioning + single-sequence `affinity=True` profile), `RelativePositionEncoder`, `ContactConditioning`, `token_bonds` / `token_bonds_type`, 4-block `MSAModule`, 64-block `PairformerModule` with recycling, `DistogramModule`, `DiffusionConditioning`, EDM `AtomDiffusion` (SO(3) augmentation + pure-Zig 3×3 Jacobi SVD Kabsch `weightedRigidAlign`), and 8-block `ConfidenceModule` (with dynamic nonpolymer frames and `ligand_iptm`).
+   - **Universal `--affinity` (`boltz2_aff`)**: spatial+contiguous `AffinityCropper` (`neighborhood_size=10`, `max_tokens_protein=200`, `max_tokens=256`, `max_atoms=2048`), universal 3D coordinate mapper from any model's predicted complex (`boltz2`, `chai1`, `protenix2`, `esmfold2`, `bioemu2`), `affinity_module1` (8 masked `PairformerNoSeqLayer`s) + `affinity_module2` (4 masked `PairformerNoSeqLayer`s) FP32 ensemble, `--affinity-pose input|rediffuse`, and optional `--affinity-mw-correction` (via `zchem.descriptors.molWeight`).
 4. **BioEmu2 Engine** (`src/bioemu2.zig`)
    - Full `bioemu2-preview` `InputEmbedder` (`s_inputs [T, 455]`), `PairMixerSequenceEmbedder` (method conditioning `4=equilibrium` / `7=structure`, 4 MSA layers + 48 PairMixer blocks × 4 passes), 64-bin `DistogramModule`, and 16-layer dual-stream `BioMoaCModel` EDM denoiser (windowed atom transformer `q [N, 128]`, global token transformer `a [T, 768]`, bidirectional adaLN-Zero SwiGLU coupling `896 -> 128/768`, dual-stream readout).
 5. **AlphaFold 2 Engine** (`src/af2.zig`, `src/af2_constants.zig`)
@@ -54,6 +55,7 @@ All seven model families achieve exact numerical parity against upstream FP32 CP
 |---|---:|---:|---:|---:|---|
 | **Boltz-2** (`1L2Y`, 3 recycles) | `6.40e-8` | `1.07e-6` | `3.30e-7` | **`1.95e-6`** (`0.000019 Å`) | `pLDDT 96.14 vs 96.14`, `pTM 0.5007 vs 0.5007` |
 | **Boltz-2 4-Entity Complex** (`Prot + DNA + RNA + CCD GOL`) | `1.37e-7` | `1.02e-6` | `4.58e-7` | **`2.08e-6`** (`0.000018 Å`) | `pLDDT 68.33 vs 68.33`, `pTM 0.3076`, `ipTM 0.2042`, `gPDE 0.4923` (exact 4-digit match) |
+| **Boltz-2 Affinity (`boltz2_aff`)** (`1L2Y` + Aspirin) | — | — | `1.03e-6` (`z_mod1`) / `5.40e-7` (`z_mod2`) | — | `ens_val abs_err 3.49e-7`, `ens_prob abs_err 7.51e-8`, `prob2 abs_err 9.13e-10`, `mw_corr abs_err 3.28e-7` |
 | **BioEmu2** (`1L2Y`, equilibrium, 2 passes) | `1.49e-7` | `3.22e-8` | `2.92e-7` | **`6.52e-6`** (`0.000038 Å`) | `ctx_q0 = 0.00e+00`, bitwise `0`-byte diff across runs |
 | **AlphaFold 2 Monomer** (`model_1_ptm`, `1L2Y`, 4 passes) | `3.94e-8` (`m_init`) | `3.13e-7` (`single`) | `3.77e-7` (`pair`) | **`1.73e-6`** (`pos37`, `0.000004 Å`) | `pLDDT 88.42 vs 88.42`, `pTM 0.1142 vs 0.1142` (`0.64 s`) |
 | **AlphaFold 2 Multimer** (`model_1_multimer_v3`, `1L2Y`, 4 passes) | `3.21e-8` (`m_init`) | `4.27e-7` (`single`) | `5.42e-7` (`pair`) | **`6.26e-7`** (`pos37`, `0.000001 Å`) | `pLDDT 66.96 vs 66.96`, `pTM 0.0656 vs 0.0656` (`0.63 s`) |
@@ -62,13 +64,19 @@ All seven model families achieve exact numerical parity against upstream FP32 CP
 | **Chai-1** (`models_v2` + `ESM2-3B`, `1L2Y`, 3 recycles) | **`9.08e-7`** (`esm`) / **`1.38e-6`** (`s_init`) | **`6.28e-7`** | **`6.40e-7`** | **`3.35e-7`** (`0.000008 Å`) | **`pLDDT 91.90 vs 91.90`**, **`pTM 0.5576 vs 0.5576`**, `plddt_atom rel 1.14e-7`, `pae rel 4.69e-7` |
 | **SimpleFold2-155M** (`1L2Y` vs IEEE FP32) | — | — | — | `6.33e-6` (vel0) | 20-step Kabsch RMSD **`0.00053 Å`**, `pLDDT` RMSE `0.0030` |
 
-### 2. Biomolecular Complexes (DNA, RNA, SMILES Ligands — Boltz-2 `--bf16 --steps 200`)
+### 2. Biomolecular Complexes & Universal Binding Affinity (`--bf16 --affinity`)
 
-| Complex | Input | Wall | Confidence | Structural Geometry |
+| Complex | Model / Mode | Wall (Aff) | Structure / Crop | Affinity (`pred_value`, `IC50`, `ΔG`, `P(binder)`) |
 |---|---|---:|---|---|
-| **Drew-Dickerson B-DNA 12-bp duplex** | `--dna CGCGAATTCGCG:CGCGAATTCGCG` | **13.3 s** | `pLDDT=98.29`, `score=0.8760` | 12/12 Watson-Crick `C1'-C1'` mean **`10.53 Å`** (10.40–10.80 Å, ideal ~10.6 Å) |
-| **Streptavidin + D-Biotin** | `--sequence ... --smiles "OC(=O)CCCC..."` | **17.9 s** | `pLDDT=91.61` (lig `90.60`), **`pTM=0.9511`**, **`lig_ipTM=0.9737`** | 39 pocket atoms `< 4 Å`, min H-bond `2.65 Å`, covalent bonds `1.23–1.79 Å` |
-| **U1A Protein + U1 snRNA Hairpin** | `--sequence ... --rna AAUCCAUUGCACUCCGGAUUU` | **19.9 s** | `pLDDT=87.48` (RNA `94.41`), `pTM=0.7972`, `ipTM=0.6978` | 82 protein–RNA interface atoms `< 4 Å` |
+| **Streptavidin + D-Biotin** | `boltz2 --affinity` | **6.43 s** (**0.11 s**) | `lig_ipTM=0.9719`, full (`143 tok`) | `val=+0.156`, `IC50=1.43 µM`, `ΔG=-7.97 kcal/mol`, **`P=0.849`** |
+| **Streptavidin + Aspirin** (decoy) | `boltz2 --affinity` | **6.41 s** (**0.07 s**) | `lig_ipTM=0.9401`, full (`140 tok`) | `val=+1.780`, `IC50=60.3 µM`, `ΔG=-5.76 kcal/mol`, **`P=0.488`** |
+| **Streptavidin + D-Biotin** | `chai1 --affinity` | **10.46 s** (**1.21 s**) | `ipTM=0.9857`, `pLDDT=96.74` | `val=+0.192`, `IC50=1.56 µM`, `ΔG=-7.92 kcal/mol`, **`P=0.841`** |
+| **Streptavidin + D-Biotin** | `esmfold2 --affinity` | **9.46 s** (**1.24 s**) | `ipTM=0.9824`, `pLDDT=96.31` | `val=+0.235`, `IC50=1.72 µM`, `ΔG=-7.86 kcal/mol`, **`P=0.842`** |
+| **Streptavidin + D-Biotin** | `protenix2 --affinity` | **9.15 s** (**1.21 s**) | full (`143 tok`, zero MSA) | `val=+0.175`, `IC50=1.50 µM`, `ΔG=-7.94 kcal/mol`, **`P=0.856`** |
+| **CA-II (260 aa) + Acetazolamide** | `boltz2 --affinity` | **13.49 s** (**2.40 s**) | `lig_ipTM=0.9633`, **cropped `212/273 tok`** | **`val=-0.766`**, **`IC50=171 nM`**, **`ΔG=-9.23 kcal/mol`**, **`P=0.982`** |
+| **CA-II (260 aa) + Acetazolamide** | `protenix2 --affinity` | **19.26 s** (**4.10 s**) | **cropped `213/273 tok`** (zero MSA) | **`val=-0.226`**, `IC50=594 nM`, `ΔG=-8.49 kcal/mol`, **`P=0.966`** |
+| **Drew-Dickerson B-DNA 12-bp duplex** | `boltz2` (`--dna ...`) | **13.3 s** | `pLDDT=98.29`, `score=0.8760` | 12/12 Watson-Crick `C1'-C1'` mean **`10.53 Å`** (ideal ~10.6 Å) |
+| **U1A Protein + U1 snRNA Hairpin** | `boltz2` (`--rna ...`) | **19.9 s** | `pLDDT=87.48`, `pTM=0.7972`, `ipTM=0.6978` | 82 protein–RNA interface atoms `< 4 Å` |
 
 ### 3. Experimental Crystal / NMR Folding & BioEmu2 Ensembles (`--bf16 --steps 200 --seed 42`)
 
@@ -108,7 +116,7 @@ zig build test --summary all
 - **Protenix-2** (`~/.cache/zfold/protenix2/model.safetensors`, or `--protenix2-dir`): exported from `protenix_base_default_v2.0.0.pt` via `scripts/export_protenix2_safetensors.py`
 - **ESMFold2** (`~/.cache/zfold/esmfold2/model.safetensors`, or `--esmfold2-dir`): directly from [`biohub/ESMFold2-Experimental-Fast`](https://huggingface.co/biohub/ESMFold2-Experimental-Fast) + `biohub/ESMC-6B` (`~/.cache/simplefold2/esmc-6b`)
 - **AlphaFold 2** (`~/.cache/zfold/af2/model_1_ptm.safetensors`, `model_1_multimer_v3.safetensors`, or `--af2-weights`): standard `.safetensors` directly from [`biofold-jl/alphafold2`](https://huggingface.co/biofold-jl/alphafold2) (DeepMind CC BY 4.0 weights)
-- **Boltz-2** (`~/.cache/zfold/boltz2/model.safetensors`): exported from `boltz-community/boltz-2` `boltz2_conf.ckpt` via `scripts/export_boltz2_safetensors.py`
+- **Boltz-2** (`~/.cache/zfold/boltz2/model.safetensors` + optional `affinity.safetensors` [`33.4 MiB`]): exported from `boltz-community/boltz-2` `boltz2_conf.ckpt` (`scripts/export_boltz2_safetensors.py`) and `boltz2_aff.ckpt` (`scripts/export_boltz2_aff_safetensors.py`, affinity-only delta with zero weight duplication)
 - **BioEmu2** (`~/.cache/zfold/bioemu2/model.safetensors`): exported from `microsoft/bioemu2` `checkpoints/bioemu2-preview/checkpoint.ckpt` via `scripts/export_bioemu2_safetensors.py`
 - **SimpleFold2** (`~/.cache/simplefold2/` or `--cache-dir`): `e1-600m`, `esmc-6b`, `simplefold2_{155m,410m,850m,3b}`, `simplefold2_confidence`
 
@@ -132,10 +140,13 @@ zig build test --summary all
 ./zig-out/bin/zfold --model af2 --bf16 --sequence GWSTELEKHREELKEFLKKEGITNVEIRIDNGRLEVRVEGGTERLKRFLEELRQKLEKKGYTVDIKIE -o 6mrr_af2.cif
 ./zig-out/bin/zfold --model af2 --bf16 --fasta target.fa --msa target.a3m -o target_af2.pdb
 
-# Boltz-2 protein + SMILES ligand (pure Zig 3D conformer via zchem, zero Python/RDKit)
+# Boltz-2 / Chai-1 / Protenix-2 / ESMFold2 + Universal Binding Affinity (`--affinity`)
 ./zig-out/bin/zfold --model boltz2 --bf16 \
-  --sequence EAGITGTWYNQLGSTFIVTAGADGALTGTYESAVGNAESRYVLTGRYDSAPATDGSGTALGWTVAWKNNYRNAHSATTWSGQYVGGAEARINTQWLLTSGTTEANAWKSTLVGHDTFTKVKPSAAS \
-  --smiles "OC(=O)CCCC[C@@H]1SC[C@@H]2NC(=O)N[C@H]12" -o strep_biotin.cif
+  --sequence AEAGITGTWYNQLGSTFIVTAGADGALTGTYESAVGNAESRYVLTGRYDSAPATDGSGTALGWTVAWKNNYRNAHSATTWSGQYVGGAEARINTQWLLTSGTTEANAWKSTLVGHDTFTKVKPSAAS \
+  --smiles "OC(=O)CCCC[C@@H]1SC[C@@H]2NC(=O)N[C@H]12" --affinity -o strep_biotin.cif
+./zig-out/bin/zfold --model chai1 --bf16 \
+  --sequence AEAGITGTWYNQLGSTFIVTAGADGALTGTYESAVGNAESRYVLTGRYDSAPATDGSGTALGWTVAWKNNYRNAHSATTWSGQYVGGAEARINTQWLLTSGTTEANAWKSTLVGHDTFTKVKPSAAS \
+  --smiles "OC(=O)CCCC[C@@H]1SC[C@@H]2NC(=O)N[C@H]12" --affinity --json-summary strep_biotin.json -o strep_biotin_chai1.cif
 
 # Boltz-2 B-DNA duplex or Protein + RNA hairpin
 ./zig-out/bin/zfold --model boltz2 --bf16 --dna CGCGAATTCGCG:CGCGAATTCGCG -o dna_duplex.cif

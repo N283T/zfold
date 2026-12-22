@@ -43,6 +43,7 @@ pub const Ligand = struct {
     comp_id: []u8,
     atoms: []LigandAtom,
     bonds: []LigandBond,
+    mol_weight: f32 = 0.0,
 
     pub fn deinit(self: *Ligand) void {
         self.allocator.free(self.comp_id);
@@ -182,11 +183,13 @@ pub fn fromSmiles(allocator: Allocator, smiles: []const u8, comp_id: []const u8,
     errdefer allocator.free(bonds);
 
     const cid = try allocator.dupe(u8, comp_id);
+    const mw: f32 = @floatCast(zchem.descriptors.molWeight(&mol));
     return .{
         .allocator = allocator,
         .comp_id = cid,
         .atoms = atoms,
         .bonds = bonds,
+        .mol_weight = mw,
     };
 }
 
@@ -258,11 +261,13 @@ pub fn fromCcdBlock(allocator: Allocator, text: []const u8, seed: u64) !Ligand {
         const bonds = try bonds_list.toOwnedSlice(allocator);
         errdefer allocator.free(bonds);
         const cid = try allocator.dupe(u8, comp.id);
+        const mw: f32 = @floatCast(zchem.descriptors.molWeight(&mol));
         return .{
             .allocator = allocator,
             .comp_id = cid,
             .atoms = atoms,
             .bonds = bonds,
+            .mol_weight = mw,
         };
     } else |_| {
         // Fallback for unusual/metal components where full sanitization fails: use raw CCD tables
@@ -311,12 +316,15 @@ pub fn fromCcdBlock(allocator: Allocator, text: []const u8, seed: u64) !Ligand {
         centerAtoms(atoms);
         const bonds = try bonds_list.toOwnedSlice(allocator);
         errdefer allocator.free(bonds);
+        var raw_mw: f64 = 0.0;
+        for (comp.atoms) |a| raw_mw += zchem.element.atomicWeight(a.spec.atomic_num);
         const cid = try allocator.dupe(u8, comp.id);
         return .{
             .allocator = allocator,
             .comp_id = cid,
             .atoms = atoms,
             .bonds = bonds,
+            .mol_weight = @floatCast(raw_mw),
         };
     }
 }

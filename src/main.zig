@@ -48,7 +48,12 @@ const usage_text =
     \\      --bf16               Store linear weights in BF16 (half memory)
     \\      --cache-dir DIR      Weight cache root (default: ~/.cache/simplefold2)
     \\      --boltz2-dir DIR     Override Boltz-2 safetensors directory (default: ~/.cache/zfold/boltz2)
+    \\      --boltz2-aff PATH    Override Boltz-2 affinity safetensors path (default: ~/.cache/zfold/boltz2/affinity.safetensors)
     \\      --boltz2-oracle DIR  Run stage-by-stage Boltz-2 oracle verification dump into DIR
+    \\      --boltz2-aff-oracle D Run Boltz-2 affinity FP32 oracle verification against D
+    \\      --affinity           Predict protein-ligand binding affinity using Boltz-2 affinity head (works with any ligand-capable model)
+    \\      --affinity-pose MODE Affinity 3D pose: input (default, score primary model pose) or rediffuse (Boltz-2 pocket diffusion)
+    \\      --affinity-mw-correction Apply Boltz-2 molecular-weight IC50 calibration correction
     \\      --bioemu2-dir DIR    Override BioEmu2 safetensors directory (default: ~/.cache/zfold/bioemu2)
     \\      --bioemu2-oracle DIR Run stage-by-stage BioEmu2 oracle verification dump into DIR
     \\      --af2-weights PATH   Override AF2 .safetensors file (default: ~/.cache/zfold/af2/model_1_ptm.safetensors)
@@ -71,6 +76,11 @@ const usage_text =
     \\  -V, --version            Show version
     \\
 ;
+
+const AffinityPoseMode = enum {
+    input,
+    rediffuse,
+};
 
 const Config = struct {
     sequence: ?[]const u8 = null,
@@ -96,7 +106,12 @@ const Config = struct {
     bf16: bool = false,
     cache_dir: ?[]const u8 = null,
     boltz2_dir: ?[]const u8 = null,
+    boltz2_aff: ?[]const u8 = null,
     boltz2_oracle: ?[]const u8 = null,
+    boltz2_aff_oracle: ?[]const u8 = null,
+    affinity: bool = false,
+    affinity_pose: AffinityPoseMode = .input,
+    affinity_mw_correction: bool = false,
     bioemu2_dir: ?[]const u8 = null,
     bioemu2_oracle: ?[]const u8 = null,
     bioemu2_mode: zfold.bioemu2.Mode = .equilibrium,
@@ -174,8 +189,23 @@ fn parseArgs(arena: std.mem.Allocator, args: []const []const u8) !Config {
             c.recycles = std.fmt.parseInt(u32, v, 10) catch fail("invalid --recycles '{s}'", .{v});
         } else if (std.mem.eql(u8, a, "--boltz2-dir")) {
             c.boltz2_dir = nextVal(args, &i, a);
+        } else if (std.mem.eql(u8, a, "--boltz2-aff")) {
+            c.boltz2_aff = nextVal(args, &i, a);
         } else if (std.mem.eql(u8, a, "--boltz2-oracle")) {
             c.boltz2_oracle = nextVal(args, &i, a);
+        } else if (std.mem.eql(u8, a, "--boltz2-aff-oracle")) {
+            c.boltz2_aff_oracle = nextVal(args, &i, a);
+        } else if (std.mem.eql(u8, a, "--affinity")) {
+            c.affinity = true;
+        } else if (std.mem.eql(u8, a, "--affinity-pose")) {
+            const v = nextVal(args, &i, a);
+            if (std.mem.eql(u8, v, "input")) {
+                c.affinity_pose = .input;
+            } else if (std.mem.eql(u8, v, "rediffuse")) {
+                c.affinity_pose = .rediffuse;
+            } else fail("invalid --affinity-pose '{s}' (want input or rediffuse)", .{v});
+        } else if (std.mem.eql(u8, a, "--affinity-mw-correction")) {
+            c.affinity_mw_correction = true;
         } else if (std.mem.eql(u8, a, "--bioemu2-dir")) {
             c.bioemu2_dir = nextVal(args, &i, a);
         } else if (std.mem.eql(u8, a, "--bioemu2-oracle")) {
@@ -355,8 +385,8 @@ pub fn main(init: std.process.Init) !void {
         return;
     }
 
-    if (cfg.dna != null or cfg.rna != null or cfg.smiles_list.len > 0 or cfg.ccd_list.len > 0) {
-        fail("--dna, --rna, --smiles, and --ccd are supported with --model boltz2 or --model bioemu2", .{});
+    if (cfg.dna != null or cfg.rna != null or cfg.smiles_list.len > 0 or cfg.ccd_list.len > 0 or cfg.affinity) {
+        fail("--dna, --rna, --smiles, --ccd, and --affinity are supported with --model boltz2, protenix2, chai1, esmfold2, or bioemu2", .{});
     }
 
     const seq_spec: []const u8 = if (cfg.sequence) |s|
@@ -633,6 +663,247 @@ pub fn main(init: std.process.Init) !void {
     }
 }
 
+fn findTargetLigand(chains: []const zfold.boltz2.ChainInput) ?struct { chain_idx: usize, mw: f32 } {
+    var has_protein = false;
+    var lig_idx: ?usize = null;
+    var lig_mw: f32 = 0.0;
+    for (chains, 0..) |ch, ci| {
+        switch (ch) {
+            .protein => has_protein = true,
+            .ligand => |l| {
+                if (lig_idx == null) {
+                    lig_idx = ci;
+                    lig_mw = l.mol_weight;
+                }
+            },
+            else => {},
+        }
+    }
+    if (!has_protein or lig_idx == null) return null;
+    return .{ .chain_idx = lig_idx.?, .mw = lig_mw };
+}
+
+fn printAffinityResult(res: zfold.affinity.AffinityResult, pose_mode: AffinityPoseMode, crop_full: usize, elapsed_ms: f64) void {
+    const crop_str: []const u8 = if (res.was_cropped) "cropped" else "full";
+    std.debug.print(
+        "[affinity] boltz2_aff ({s}, {d}/{d} tok, {d} prot, pose={s}, MW={d:.1}, {d:.0} ms):\n" ++
+            "           pred_value={d:.4} (log10 IC50_uM)  IC50={d:.4} uM  dG={d:.2} kcal/mol  P(binder)={d:.4}{s}\n" ++
+            "           [mod1: val={d:.4} prob={d:.4} | mod2: val={d:.4} prob={d:.4}]\n",
+        .{
+            crop_str,
+            res.n_tokens,
+            crop_full,
+            res.n_protein_tokens,
+            @tagName(pose_mode),
+            res.mw,
+            elapsed_ms,
+            res.pred_value,
+            res.ic50_uM,
+            res.delta_g_kcal_mol,
+            res.prob_binary,
+            if (res.mw_correction_applied) " [mw-corr]" else "",
+            res.pred_value1,
+            res.prob_binary1,
+            res.pred_value2,
+            res.prob_binary2,
+        },
+    );
+}
+
+fn writeAffinityJsonFields(jw: anytype, res: zfold.affinity.AffinityResult, pose_mode: AffinityPoseMode) !void {
+    try jw.print(
+        "  \"affinity\": {{\n" ++
+            "    \"pose_mode\": \"{s}\",\n" ++
+            "    \"pred_value\": {d:.6},\n" ++
+            "    \"prob_binary\": {d:.6},\n" ++
+            "    \"ic50_uM\": {d:.6},\n" ++
+            "    \"delta_g_kcal_mol\": {d:.4},\n" ++
+            "    \"pred_value1\": {d:.6},\n" ++
+            "    \"prob_binary1\": {d:.6},\n" ++
+            "    \"pred_value2\": {d:.6},\n" ++
+            "    \"prob_binary2\": {d:.6},\n" ++
+            "    \"mw\": {d:.3},\n" ++
+            "    \"mw_correction\": {any},\n" ++
+            "    \"n_tokens\": {d},\n" ++
+            "    \"n_protein_tokens\": {d},\n" ++
+            "    \"was_cropped\": {any}\n" ++
+            "  }}\n",
+        .{
+            @tagName(pose_mode),
+            res.pred_value,
+            res.prob_binary,
+            res.ic50_uM,
+            res.delta_g_kcal_mol,
+            res.pred_value1,
+            res.prob_binary1,
+            res.pred_value2,
+            res.prob_binary2,
+            res.mw,
+            res.mw_correction_applied,
+            res.n_tokens,
+            res.n_protein_tokens,
+            res.was_cropped,
+        },
+    );
+}
+
+/// Universal Boltz-2 binding affinity stage (`boltz2_aff`).
+/// Works with predicted 3D complexes from ANY model (`boltz2`, `protenix2`, `chai1`,
+/// `esmfold2`, `bioemu2`). When called from `runBoltz2` on an uncropped complex with
+/// `--affinity-pose input`, reuses the already-computed Boltz-2 trunk directly (~40 ms!).
+fn runUniversalAffinity(
+    arena: std.mem.Allocator,
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    eng: *zfold.gpu.Engine,
+    cfg: *const Config,
+    home: []const u8,
+    chains: []const zfold.boltz2.ChainInput,
+    msa_opt: ?*const zfold.msa.Msa,
+    max_msa: u32,
+    src_atoms: []const zfold.boltz2.AtomRecord,
+    src_coords: []const f32,
+    reuse_boltz2_model: ?*const zfold.boltz2.Boltz2,
+    reuse_boltz2_inp: ?*const zfold.boltz2.Boltz2Input,
+    reuse_boltz2_trunk: ?*const zfold.boltz2.Boltz2.TrunkOutput,
+) !zfold.affinity.AffinityResult {
+    const target = findTargetLigand(chains) orelse
+        fail("--affinity requires at least one protein chain and one ligand (--smiles or --ccd)", .{});
+
+    const t_aff0 = std.Io.Clock.awake.now(io);
+    const b2_dir = cfg.boltz2_dir orelse try std.fs.path.join(arena, &.{ home, ".cache", "zfold", "boltz2" });
+    const aff_path = cfg.boltz2_aff orelse try std.fs.path.join(arena, &.{ b2_dir, "affinity.safetensors" });
+
+    var crop = zfold.affinity.cropPocket(gpa, chains, src_atoms, src_coords, target.chain_idx, .{}) catch |err|
+        fail("affinity pocket crop: {s}", .{@errorName(err)});
+    defer crop.deinit();
+
+    var aff_store = zfold.safetensors.Store.open(gpa, aff_path) catch |err|
+        fail("Boltz-2 affinity open ({s}): {s} (export with scripts/export_boltz2_aff_safetensors.py)", .{ aff_path, @errorName(err) });
+    defer aff_store.deinit();
+    // Official Boltz-2 runs affinity_module1/2 in FP32 (torch.autocast enabled=False)
+    var aff_model = zfold.affinity.AffinityModel.load(gpa, eng, &aff_store, false) catch |err|
+        fail("Boltz-2 affinity load: {s}", .{@errorName(err)});
+    defer aff_model.deinit();
+
+    // Fast path: reuse existing Boltz-2 trunk when uncropped and scoring input pose
+    if (reuse_boltz2_model != null and reuse_boltz2_inp != null and reuse_boltz2_trunk != null and !crop.was_cropped and cfg.affinity_pose == .input) {
+        const b2_m = reuse_boltz2_model.?;
+        const b2_inp = reuse_boltz2_inp.?;
+        const b2_tr = reuse_boltz2_trunk.?;
+
+        var s_aff_owned: ?zfold.metal.Buffer = null;
+        defer if (s_aff_owned) |b| b.deinit();
+        const s_inputs_aff = if (b2_inp.n_msa == 1)
+            b2_tr.s_inputs
+        else blk: {
+            s_aff_owned = try b2_m.computeInputEmbed(eng, b2_inp, true);
+            break :blk s_aff_owned.?;
+        };
+
+        const res = try aff_model.predict(
+            eng,
+            b2_inp,
+            s_inputs_aff,
+            b2_tr.z_trunk,
+            src_coords,
+            @intCast(target.chain_idx),
+            target.mw,
+            cfg.affinity_mw_correction,
+            false,
+        );
+        const t_aff1 = std.Io.Clock.awake.now(io);
+        if (!cfg.quiet) printAffinityResult(res, cfg.affinity_pose, crop.n_full_tokens, elapsedMs(t_aff0, t_aff1));
+        return res;
+    }
+
+    // Universal path: build cropped Boltz2Input, run Boltz-2 trunk (+ optional pocket re-diffusion), score affinity
+    if (!cfg.quiet) {
+        if (crop.was_cropped) {
+            std.debug.print("[affinity] Cropped pocket to {d}/{d} tokens ({d} protein, {d} atoms); running Boltz-2 trunk...\n", .{
+                crop.n_kept_tokens, crop.n_full_tokens, crop.n_kept_protein, crop.n_kept_atoms,
+            });
+        } else {
+            std.debug.print("[affinity] Running Boltz-2 trunk on {d} tokens ({d} atoms) for affinity scoring...\n", .{
+                crop.n_kept_tokens, crop.n_kept_atoms,
+            });
+        }
+    }
+
+    var cropped_inp = try zfold.boltz2.Boltz2Input.buildCropped(
+        gpa,
+        eng,
+        chains,
+        msa_opt,
+        max_msa,
+        null,
+        crop.keep_mask,
+        null,
+    );
+    defer cropped_inp.deinit();
+
+    var owned_b2_store: ?zfold.safetensors.Store = null;
+    defer if (owned_b2_store) |*s| s.deinit();
+    var owned_b2_model: ?zfold.boltz2.Boltz2 = null;
+    defer if (owned_b2_model) |*m| m.deinit();
+
+    const b2_m: *const zfold.boltz2.Boltz2 = if (reuse_boltz2_model) |m| m else blk: {
+        const b2_path = try std.fs.path.join(arena, &.{ b2_dir, "model.safetensors" });
+        owned_b2_store = zfold.safetensors.Store.open(gpa, b2_path) catch |err|
+            fail("Boltz-2 open ({s}): {s}", .{ b2_path, @errorName(err) });
+        owned_b2_model = zfold.boltz2.Boltz2.load(gpa, eng, &owned_b2_store.?, cfg.bf16) catch |err|
+            fail("Boltz-2 load: {s}", .{@errorName(err)});
+        break :blk &owned_b2_model.?;
+    };
+
+    var cropped_trunk = try b2_m.runTrunk(eng, &cropped_inp, cfg.recycles);
+    defer cropped_trunk.deinit();
+
+    var s_aff_owned: ?zfold.metal.Buffer = null;
+    defer if (s_aff_owned) |b| b.deinit();
+    const s_inputs_aff = if (cropped_inp.n_msa == 1)
+        cropped_trunk.s_inputs
+    else blk: {
+        s_aff_owned = try b2_m.computeInputEmbed(eng, &cropped_inp, true);
+        break :blk s_aff_owned.?;
+    };
+
+    const aff_coords = switch (cfg.affinity_pose) {
+        .input => try zfold.affinity.mapCoordsToBoltz2(gpa, &cropped_inp, src_atoms, src_coords),
+        .rediffuse => blk: {
+            if (!cfg.quiet) std.debug.print("[affinity] Re-diffusing pocket pose with Boltz-2 ({d} steps)...\n", .{cfg.steps});
+            var dc = try b2_m.runDiffusionConditioning(eng, &cropped_inp, &cropped_trunk);
+            defer dc.deinit();
+            break :blk try b2_m.sample(
+                eng,
+                &cropped_inp,
+                &cropped_trunk,
+                &dc,
+                cfg.steps,
+                cfg.seed,
+                zfold.boltz2.default_noise_scale,
+                zfold.boltz2.default_step_scale,
+            );
+        },
+    };
+    defer gpa.free(aff_coords);
+
+    const res = try aff_model.predict(
+        eng,
+        &cropped_inp,
+        s_inputs_aff,
+        cropped_trunk.z_trunk,
+        aff_coords,
+        @intCast(target.chain_idx),
+        target.mw,
+        cfg.affinity_mw_correction,
+        crop.was_cropped,
+    );
+    const t_aff1 = std.Io.Clock.awake.now(io);
+    if (!cfg.quiet) printAffinityResult(res, cfg.affinity_pose, crop.n_full_tokens, elapsedMs(t_aff0, t_aff1));
+    return res;
+}
+
 fn runBoltz2(
     arena: std.mem.Allocator,
     gpa: std.mem.Allocator,
@@ -715,7 +986,7 @@ fn runBoltz2(
     // Optional oracle ref_pos override
     var ref_pos_ov: ?[]f32 = null;
     defer if (ref_pos_ov) |r| gpa.free(r);
-    if (cfg.boltz2_oracle) |odir| {
+    if (cfg.boltz2_oracle orelse cfg.boltz2_aff_oracle) |odir| {
         const rp_path = try std.fs.path.join(arena, &.{ odir, "ref_pos.bin" });
         ref_pos_ov = readF32File(gpa, io, rp_path) catch null;
     }
@@ -757,6 +1028,70 @@ fn runBoltz2(
     defer trunk.deinit();
     const t2 = std.Io.Clock.awake.now(io);
     if (!cfg.quiet) std.debug.print("      Trunk done in {d:.0} ms\n", .{elapsedMs(t1, t2)});
+
+    // Boltz-2 Affinity FP32 oracle verification mode
+    if (cfg.boltz2_aff_oracle) |odir| {
+        const target = findTargetLigand(chain_inputs.items) orelse
+            fail("--boltz2-aff-oracle requires protein + ligand", .{});
+        const aff_path = cfg.boltz2_aff orelse try std.fs.path.join(arena, &.{ b2_dir, "affinity.safetensors" });
+        var aff_store = zfold.safetensors.Store.open(gpa, aff_path) catch |err|
+            fail("Boltz-2 affinity open ({s}): {s}", .{ aff_path, @errorName(err) });
+        defer aff_store.deinit();
+        var aff_model = try zfold.affinity.AffinityModel.load(gpa, eng, &aff_store, false);
+        defer aff_model.deinit();
+
+        const T: usize = inp.n_tokens;
+        const TT: usize = T * T;
+        var s_aff = try model.computeInputEmbed(eng, &inp, true);
+        defer s_aff.deinit();
+        try writeF32File(io, try std.fs.path.join(arena, &.{ odir, "zfold_s_inputs_aff.bin" }), s_aff.slice(f32)[0 .. T * zfold.boltz2.token_s]);
+
+        const z_mod1_cap = try gpa.alloc(f32, TT * zfold.boltz2.token_z);
+        defer gpa.free(z_mod1_cap);
+        const z_mod2_cap = try gpa.alloc(f32, TT * zfold.boltz2.token_z);
+        defer gpa.free(z_mod2_cap);
+
+        // Isolated AffinityModule parity on exact PyTorch inputs
+        const os_path = try std.fs.path.join(arena, &.{ odir, "oracle_s_inputs_aff.bin" });
+        const oz_path = try std.fs.path.join(arena, &.{ odir, "oracle_z_trunk.bin" });
+        const ox_path = try std.fs.path.join(arena, &.{ odir, "oracle_x_pred.bin" });
+        const o_s = try readF32File(gpa, io, os_path);
+        defer gpa.free(o_s);
+        const o_z = try readF32File(gpa, io, oz_path);
+        defer gpa.free(o_z);
+        const o_x = try readF32File(gpa, io, ox_path);
+        defer gpa.free(o_x);
+
+        const os_buf = try eng.allocF32(T * zfold.boltz2.token_s);
+        defer os_buf.deinit();
+        @memcpy(os_buf.slice(f32)[0 .. T * zfold.boltz2.token_s], o_s[0 .. T * zfold.boltz2.token_s]);
+        const oz_buf = try eng.allocF32(TT * zfold.boltz2.token_z);
+        defer oz_buf.deinit();
+        @memcpy(oz_buf.slice(f32)[0 .. TT * zfold.boltz2.token_z], o_z[0 .. TT * zfold.boltz2.token_z]);
+
+        const iso = try aff_model.predictWithDebug(eng, &inp, os_buf, oz_buf, o_x, @intCast(target.chain_idx), target.mw, false, false, z_mod1_cap, z_mod2_cap);
+        const iso_mw = try aff_model.predict(eng, &inp, os_buf, oz_buf, o_x, @intCast(target.chain_idx), target.mw, true, false);
+        try writeF32File(io, try std.fs.path.join(arena, &.{ odir, "zfold_aff_z_mod1.bin" }), z_mod1_cap);
+        try writeF32File(io, try std.fs.path.join(arena, &.{ odir, "zfold_aff_z_mod2.bin" }), z_mod2_cap);
+
+        const e2e = try aff_model.predict(eng, &inp, s_aff, trunk.z_trunk, o_x, @intCast(target.chain_idx), target.mw, false, false);
+
+        const mpath = try std.fs.path.join(arena, &.{ odir, "zfold_aff_metrics.txt" });
+        const mf = try std.Io.Dir.cwd().createFile(io, mpath, .{});
+        defer mf.close(io);
+        var mbuf: [4096]u8 = undefined;
+        var mfw = mf.writerStreaming(io, &mbuf);
+        const mw_w = &mfw.interface;
+        try mw_w.print(
+            "iso_val1={d:.8}\niso_prob1={d:.8}\niso_val2={d:.8}\niso_prob2={d:.8}\niso_ens_val={d:.8}\niso_ens_prob={d:.8}\niso_ens_val_mw={d:.8}\ne2e_ens_val={d:.8}\ne2e_ens_prob={d:.8}\nmw={d:.6}\n",
+            .{ iso.pred_value1, iso.prob_binary1, iso.pred_value2, iso.prob_binary2, iso.pred_value, iso.prob_binary, iso_mw.pred_value, e2e.pred_value, e2e.prob_binary, target.mw },
+        );
+        try mw_w.flush();
+        std.debug.print("[affinity-oracle] iso val={d:.6} prob={d:.6} (mw_corr={d:.6}) | e2e val={d:.6} prob={d:.6}\n", .{
+            iso.pred_value, iso.prob_binary, iso_mw.pred_value, e2e.pred_value, e2e.prob_binary,
+        });
+        return;
+    }
 
     var dc = try model.runDiffusionConditioning(eng, &inp, &trunk);
     defer dc.deinit();
@@ -881,6 +1216,37 @@ fn runBoltz2(
         }
     }
 
+    var aff_res: ?zfold.affinity.AffinityResult = null;
+    if (cfg.affinity) {
+        // Pick best sample by ipTM (matching official Boltz-2 argsort(iptm))
+        var aff_best: usize = best;
+        if (K > 1) {
+            var best_iptm: f32 = -1.0;
+            for (0..K) |si| {
+                if (scores[si].iptm > best_iptm) {
+                    best_iptm = scores[si].iptm;
+                    aff_best = si;
+                }
+            }
+        }
+        aff_res = try runUniversalAffinity(
+            arena,
+            gpa,
+            io,
+            eng,
+            cfg,
+            home,
+            chain_inputs.items,
+            if (msa_parsed) |*m| m else null,
+            max_msa,
+            inp.atoms,
+            samples[aff_best][0..nr3],
+            &model,
+            &inp,
+            &trunk,
+        );
+    }
+
     if (cfg.json_summary) |jpath| {
         const jfile = try std.Io.Dir.cwd().createFile(io, jpath, .{});
         defer jfile.close(io);
@@ -901,7 +1267,13 @@ fn runBoltz2(
                 .{ rank + 1, cfg.seed +% si, spath, m.ranking_score, m.mean_plddt, m.ptm, m.iptm, m.ligand_iptm, m.gpde, comma },
             );
         }
-        try jw.writeAll("  ]\n}\n");
+        if (aff_res) |ares| {
+            try jw.writeAll("  ],\n");
+            try writeAffinityJsonFields(jw, ares, cfg.affinity_pose);
+            try jw.writeAll("}\n");
+        } else {
+            try jw.writeAll("  ]\n}\n");
+        }
         try jw.flush();
     }
 
@@ -1012,78 +1384,130 @@ fn runBioEmu2(
     }
 
     const t0 = std.Io.Clock.awake.now(io);
-    if (!cfg.quiet) std.debug.print("[1/3] Loading BioEmu2 ({s}, bf16={any})...\n", .{ st_path, cfg.bf16 });
-    var store = zfold.safetensors.Store.open(gpa, st_path) catch |err| fail("BioEmu2 open ({s}): {s}", .{ st_path, @errorName(err) });
-    defer store.deinit();
-    var model = zfold.bioemu2.BioEmu2.load(gpa, eng, &store, cfg.bf16) catch |err| fail("BioEmu2 load: {s}", .{@errorName(err)});
-    defer model.deinit();
-    const t1 = std.Io.Clock.awake.now(io);
-    if (!cfg.quiet) std.debug.print("      BioEmu2 loaded in {d:.0} ms\n", .{elapsedMs(t0, t1)});
-
-    if (!cfg.quiet) std.debug.print("[2/3] Running BioEmu2 PairMixer trunk ({d} passes, S={d} MSA rows, L={d} tokens)...\n", .{ cfg.recycles + 1, inp.n_msa, inp.n_tokens });
-    var trunk = try model.runTrunk(eng, &inp, cfg.bioemu2_mode, cfg.recycles);
-    defer trunk.deinit();
-    const t2 = std.Io.Clock.awake.now(io);
-    if (!cfg.quiet) std.debug.print("      Trunk done in {d:.0} ms\n", .{elapsedMs(t1, t2)});
-
-    var ctx = try model.buildStaticContext(eng, &inp, &trunk);
-    defer ctx.deinit();
-    const t2b = std.Io.Clock.awake.now(io);
-    if (!cfg.quiet) std.debug.print("      StaticContext done in {d:.0} ms\n", .{elapsedMs(t2, t2b)});
-
-    // Stage-by-stage oracle dump mode
-    if (cfg.bioemu2_oracle) |odir| {
-        const T: usize = inp.n_tokens;
-        const N_pad: usize = inp.n_atoms_pad;
-        try writeF32File(io, try std.fs.path.join(arena, &.{ odir, "zfold_s_inputs.bin" }), trunk.s_inputs.slice(f32)[0 .. T * zfold.bioemu2.s_input_dim]);
-        try writeF32File(io, try std.fs.path.join(arena, &.{ odir, "zfold_s_init.bin" }), trunk.s_init.slice(f32)[0 .. T * zfold.bioemu2.token_s]);
-        try writeF32File(io, try std.fs.path.join(arena, &.{ odir, "zfold_z_init.bin" }), trunk.z_init.slice(f32)[0 .. T * T * zfold.bioemu2.token_z]);
-        try writeF32File(io, try std.fs.path.join(arena, &.{ odir, "zfold_s_trunk.bin" }), trunk.s_trunk.slice(f32)[0 .. T * zfold.bioemu2.token_s]);
-        try writeF32File(io, try std.fs.path.join(arena, &.{ odir, "zfold_z_trunk.bin" }), trunk.z_trunk.slice(f32)[0 .. T * T * zfold.bioemu2.token_z]);
-        try writeF32File(io, try std.fs.path.join(arena, &.{ odir, "zfold_pdistogram.bin" }), trunk.pdistogram.slice(f32)[0 .. T * T * 64]);
-        try writeF32File(io, try std.fs.path.join(arena, &.{ odir, "zfold_ctx_q0.bin" }), ctx.q0.slice(f32)[0 .. N_pad * zfold.bioemu2.atom_s]);
-        try writeF32File(io, try std.fs.path.join(arena, &.{ odir, "zfold_ctx_sc0.bin" }), ctx.sc0.slice(f32)[0 .. T * zfold.bioemu2.a_s]);
-        try writeF32File(io, try std.fs.path.join(arena, &.{ odir, "zfold_ctx_a0.bin" }), ctx.a0.slice(f32)[0 .. T * zfold.bioemu2.a_s]);
-
-        const rn_path = try std.fs.path.join(arena, &.{ odir, "step0_r_noisy.bin" });
-        if (readF32File(gpa, io, rn_path)) |r_noisy0| {
-            defer gpa.free(r_noisy0);
-            var dsc = try zfold.bioemu2.BioEmu2.DenoiseScratch.init(eng, inp.n_tokens, inp.n_atoms_pad);
-            defer dsc.deinit();
-            const den0 = try gpa.alloc(f32, N_pad * 3);
-            defer gpa.free(den0);
-            const sigma0: f32 = zfold.bioemu2.sigma_data * zfold.bioemu2.sigma_max * (1.0 + zfold.bioemu2.gamma_0);
-            try model.denoiseStep(eng, &inp, &ctx, &dsc, r_noisy0, sigma0, den0);
-            try writeF32File(io, try std.fs.path.join(arena, &.{ odir, "zfold_step0_denoised.bin" }), den0);
-        } else |_| {}
-    }
-
-    const K: usize = cfg.num_samples;
-    if (!cfg.quiet) std.debug.print("[3/3] Sampling BioEmu2 EDM ({d} sample(s) x {d} steps, seed={d})...\n", .{ K, cfg.steps, cfg.seed });
     const nr3: usize = @as(usize, inp.n_atoms_real) * 3;
-    for (0..K) |si| {
-        const coords = try model.sample(
-            eng,
-            &inp,
-            &ctx,
-            cfg.steps,
-            cfg.seed +% si,
-            zfold.bioemu2.default_noise_scale,
-            step_scale,
-        );
-        defer gpa.free(coords);
-        if (si == 0) {
-            try zfold.cif_writer.writeBoltz2Structure(io, cfg.out_path, &inp, coords[0..nr3], null);
+    const K: usize = cfg.num_samples;
+    var first_coords: ?[]f32 = null;
+    defer if (first_coords) |fc| gpa.free(fc);
+    {
+        if (!cfg.quiet) std.debug.print("[1/3] Loading BioEmu2 ({s}, bf16={any})...\n", .{ st_path, cfg.bf16 });
+        var store = zfold.safetensors.Store.open(gpa, st_path) catch |err| fail("BioEmu2 open ({s}): {s}", .{ st_path, @errorName(err) });
+        defer store.deinit();
+        var model = zfold.bioemu2.BioEmu2.load(gpa, eng, &store, cfg.bf16) catch |err| fail("BioEmu2 load: {s}", .{@errorName(err)});
+        defer model.deinit();
+        const t1 = std.Io.Clock.awake.now(io);
+        if (!cfg.quiet) std.debug.print("      BioEmu2 loaded in {d:.0} ms\n", .{elapsedMs(t0, t1)});
+
+        if (!cfg.quiet) std.debug.print("[2/3] Running BioEmu2 PairMixer trunk ({d} passes, S={d} MSA rows, L={d} tokens)...\n", .{ cfg.recycles + 1, inp.n_msa, inp.n_tokens });
+        var trunk = try model.runTrunk(eng, &inp, cfg.bioemu2_mode, cfg.recycles);
+        defer trunk.deinit();
+        const t2 = std.Io.Clock.awake.now(io);
+        if (!cfg.quiet) std.debug.print("      Trunk done in {d:.0} ms\n", .{elapsedMs(t1, t2)});
+
+        var ctx = try model.buildStaticContext(eng, &inp, &trunk);
+        defer ctx.deinit();
+        const t2b = std.Io.Clock.awake.now(io);
+        if (!cfg.quiet) std.debug.print("      StaticContext done in {d:.0} ms\n", .{elapsedMs(t2, t2b)});
+
+        // Stage-by-stage oracle dump mode
+        if (cfg.bioemu2_oracle) |odir| {
+            const T: usize = inp.n_tokens;
+            const N_pad: usize = inp.n_atoms_pad;
+            try writeF32File(io, try std.fs.path.join(arena, &.{ odir, "zfold_s_inputs.bin" }), trunk.s_inputs.slice(f32)[0 .. T * zfold.bioemu2.s_input_dim]);
+            try writeF32File(io, try std.fs.path.join(arena, &.{ odir, "zfold_s_init.bin" }), trunk.s_init.slice(f32)[0 .. T * zfold.bioemu2.token_s]);
+            try writeF32File(io, try std.fs.path.join(arena, &.{ odir, "zfold_z_init.bin" }), trunk.z_init.slice(f32)[0 .. T * T * zfold.bioemu2.token_z]);
+            try writeF32File(io, try std.fs.path.join(arena, &.{ odir, "zfold_s_trunk.bin" }), trunk.s_trunk.slice(f32)[0 .. T * zfold.bioemu2.token_s]);
+            try writeF32File(io, try std.fs.path.join(arena, &.{ odir, "zfold_z_trunk.bin" }), trunk.z_trunk.slice(f32)[0 .. T * T * zfold.bioemu2.token_z]);
+            try writeF32File(io, try std.fs.path.join(arena, &.{ odir, "zfold_pdistogram.bin" }), trunk.pdistogram.slice(f32)[0 .. T * T * 64]);
+            try writeF32File(io, try std.fs.path.join(arena, &.{ odir, "zfold_ctx_q0.bin" }), ctx.q0.slice(f32)[0 .. N_pad * zfold.bioemu2.atom_s]);
+            try writeF32File(io, try std.fs.path.join(arena, &.{ odir, "zfold_ctx_sc0.bin" }), ctx.sc0.slice(f32)[0 .. T * zfold.bioemu2.a_s]);
+            try writeF32File(io, try std.fs.path.join(arena, &.{ odir, "zfold_ctx_a0.bin" }), ctx.a0.slice(f32)[0 .. T * zfold.bioemu2.a_s]);
+
+            const rn_path = try std.fs.path.join(arena, &.{ odir, "step0_r_noisy.bin" });
+            if (readF32File(gpa, io, rn_path)) |r_noisy0| {
+                defer gpa.free(r_noisy0);
+                var dsc = try zfold.bioemu2.BioEmu2.DenoiseScratch.init(eng, inp.n_tokens, inp.n_atoms_pad);
+                defer dsc.deinit();
+                const den0 = try gpa.alloc(f32, N_pad * 3);
+                defer gpa.free(den0);
+                const sigma0: f32 = zfold.bioemu2.sigma_data * zfold.bioemu2.sigma_max * (1.0 + zfold.bioemu2.gamma_0);
+                try model.denoiseStep(eng, &inp, &ctx, &dsc, r_noisy0, sigma0, den0);
+                try writeF32File(io, try std.fs.path.join(arena, &.{ odir, "zfold_step0_denoised.bin" }), den0);
+            } else |_| {}
         }
-        if (K > 1) {
-            const p = try sampleOutPath(arena, cfg.out_path, si + 1);
-            try zfold.cif_writer.writeBoltz2Structure(io, p, &inp, coords[0..nr3], null);
+
+        if (!cfg.quiet) std.debug.print("[3/3] Sampling BioEmu2 EDM ({d} sample(s) x {d} steps, seed={d})...\n", .{ K, cfg.steps, cfg.seed });
+        for (0..K) |si| {
+            const coords = try model.sample(
+                eng,
+                &inp,
+                &ctx,
+                cfg.steps,
+                cfg.seed +% si,
+                zfold.bioemu2.default_noise_scale,
+                step_scale,
+            );
+            errdefer gpa.free(coords);
+            if (si == 0) {
+                try zfold.cif_writer.writeBoltz2Structure(io, cfg.out_path, &inp, coords[0..nr3], null);
+            }
+            if (K > 1) {
+                const p = try sampleOutPath(arena, cfg.out_path, si + 1);
+                try zfold.cif_writer.writeBoltz2Structure(io, p, &inp, coords[0..nr3], null);
+            }
+            if (si == 0 and cfg.affinity) {
+                first_coords = coords;
+            } else {
+                gpa.free(coords);
+            }
         }
+        const t3 = std.Io.Clock.awake.now(io);
+        if (!cfg.quiet) std.debug.print("      Diffusion done in {d:.0} ms\n", .{elapsedMs(t2b, t3)});
     }
-    const t3 = std.Io.Clock.awake.now(io);
+
+    var aff_res: ?zfold.affinity.AffinityResult = null;
+    if (cfg.affinity) {
+        aff_res = try runUniversalAffinity(
+            arena,
+            gpa,
+            io,
+            eng,
+            cfg,
+            home,
+            chain_inputs.items,
+            if (msa_parsed) |*m| m else null,
+            max_msa,
+            inp.atoms,
+            first_coords.?[0..nr3],
+            null,
+            null,
+            null,
+        );
+    }
+
+    if (cfg.json_summary) |jpath| {
+        const jfile = try std.Io.Dir.cwd().createFile(io, jpath, .{});
+        defer jfile.close(io);
+        var jbuf: [16 * 1024]u8 = undefined;
+        var jfw = jfile.writerStreaming(io, &jbuf);
+        const jw = &jfw.interface;
+        const total_s = elapsedMs(t_start, std.Io.Clock.awake.now(io)) / 1000.0;
+        try jw.print(
+            "{{\n  \"version\": \"{s}\",\n  \"model\": \"bioemu2\",\n  \"bf16\": {any},\n  \"n_chains\": {d},\n  \"n_tokens\": {d},\n  \"n_atoms\": {d},\n  \"elapsed_s\": {d:.3}",
+            .{ build_options.version, cfg.bf16, inp.n_chains, inp.n_tokens, inp.n_atoms_real, total_s },
+        );
+        if (aff_res) |ares| {
+            try jw.writeAll(",\n");
+            try writeAffinityJsonFields(jw, ares, cfg.affinity_pose);
+            try jw.writeAll("}\n");
+        } else {
+            try jw.writeAll("\n}\n");
+        }
+        try jw.flush();
+    }
+
+    const t_end = std.Io.Clock.awake.now(io);
     if (!cfg.quiet) {
-        std.debug.print("      Diffusion done in {d:.0} ms\n", .{elapsedMs(t2b, t3)});
-        std.debug.print("Wrote {s} ({d} atoms, {d} sample(s)) in {d:.2} s total.\n", .{ cfg.out_path, inp.n_atoms_real, K, elapsedMs(t_start, t3) / 1000.0 });
+        std.debug.print("Wrote {s} ({d} atoms, {d} sample(s)) in {d:.2} s total.\n", .{ cfg.out_path, inp.n_atoms_real, K, elapsedMs(t_start, t_end) / 1000.0 });
     }
 }
 fn runAf2(
@@ -1095,8 +1519,8 @@ fn runAf2(
     home: []const u8,
     t_start: std.Io.Timestamp,
 ) !void {
-    if (cfg.dna != null or cfg.rna != null or cfg.smiles_list.len > 0 or cfg.ccd_list.len > 0) {
-        fail("AlphaFold 2 supports protein chains only (use --model boltz2 or --model bioemu2 for nucleic acids/ligands)", .{});
+    if (cfg.dna != null or cfg.rna != null or cfg.smiles_list.len > 0 or cfg.ccd_list.len > 0 or cfg.affinity) {
+        fail("AlphaFold 2 supports protein chains only (use --model boltz2, protenix2, chai1, esmfold2, or bioemu2 for ligands/affinity)", .{});
     }
     const seq_spec: []const u8 = if (cfg.sequence) |s|
         s
@@ -1251,86 +1675,134 @@ fn runEsmfold2(
     const ef2_dir = cfg.esmfold2_dir orelse try std.fs.path.join(arena, &.{ home, ".cache", "zfold", "esmfold2" });
     const ef2_path = try std.fs.path.join(arena, &.{ ef2_dir, "model.safetensors" });
 
-    const t0 = std.Io.Clock.awake.now(io);
-    if (!cfg.quiet) {
-        std.debug.print("Target: {d} chain(s), {d} tokens, {d} heavy atoms\n", .{ chain_inputs.items.len, inp.n_tokens, inp.n_atoms_real });
-        std.debug.print("[1/4] Loading ESMC-6B ({s}) & ESMFold2 ({s})...\n", .{ esmc_dir, ef2_path });
-    }
-    var esmc_model = try zfold.esmc.Model.load(gpa, eng, esmc_dir, cfg.bf16);
-    defer esmc_model.deinit();
-    var model = try zfold.esmfold2.Model.load(gpa, eng, ef2_path, cfg.bf16);
-    defer model.deinit();
-    const t1 = std.Io.Clock.awake.now(io);
-    if (!cfg.quiet) std.debug.print("      Loaded in {d:.0} ms\n", .{elapsedMs(t0, t1)});
-
-    if (cfg.esmfold2_oracle) |odir| {
-        std.debug.print("[oracle] Verifying ESMFold2 FP32 parity against {s}...\n", .{odir});
-        try model.verifyOracle(eng, &esmc_model, &inp, odir, io);
-        return;
-    }
-
-    if (!cfg.quiet) std.debug.print("[2/4] Running ESMC-6B + FoldingTrunk ({d} passes x 24 blocks)...\n", .{cfg.recycles + 1});
-    var trunk = try model.runTrunk(eng, &esmc_model, &inp, cfg.recycles);
-    defer trunk.deinit();
-    const t2 = std.Io.Clock.awake.now(io);
-    if (!cfg.quiet) std.debug.print("      Trunk done in {d:.0} ms\n", .{elapsedMs(t1, t2)});
-
-    var prep = try model.prepareDiffusion(eng, &inp, &trunk);
-    defer prep.deinit();
-
-    const steps = if (cfg.steps_set) cfg.steps else zfold.esmfold2.default_steps;
-    const step_scale = cfg.step_scale orelse zfold.esmfold2.default_step_scale;
-    const K: usize = cfg.num_samples;
-    if (!cfg.quiet) std.debug.print("[3/4] Sampling ESMFold2 Karras EDM ({d} sample(s), schedule={d}, seed={d})...\n", .{ K, steps, cfg.seed });
-
     const nr3: usize = @as(usize, inp.n_atoms_real) * 3;
+    const K: usize = cfg.num_samples;
     var best_score: f32 = -1.0;
     var best_coords: ?[]f32 = null;
     defer if (best_coords) |bc| gpa.free(bc);
     var best_conf: ?zfold.esmfold2.ConfidenceResult = null;
     defer if (best_conf) |*bc| bc.deinit();
 
-    for (0..K) |si| {
-        const coords = try model.sample(eng, &inp, &prep, steps, cfg.seed +% si, step_scale);
-        errdefer gpa.free(coords);
-        var conf = try model.runConfidence(eng, &inp, &trunk, coords);
-        errdefer conf.deinit();
-        const is_multi = chain_inputs.items.len > 1;
-        const score = if (is_multi) 0.8 * conf.iptm + 0.2 * conf.ptm else conf.ptm;
-        if (!cfg.quiet and K > 1) {
-            std.debug.print("      sample {d}: pLDDT={d:.2}  pTM={d:.4}  ipTM={d:.4}\n", .{ si, conf.mean_plddt, conf.ptm, conf.iptm });
+    {
+        const t0 = std.Io.Clock.awake.now(io);
+        if (!cfg.quiet) {
+            std.debug.print("Target: {d} chain(s), {d} tokens, {d} heavy atoms\n", .{ chain_inputs.items.len, inp.n_tokens, inp.n_atoms_real });
+            std.debug.print("[1/4] Loading ESMC-6B ({s}) & ESMFold2 ({s})...\n", .{ esmc_dir, ef2_path });
         }
-        if (K > 1) {
-            const p = try sampleOutPath(arena, cfg.out_path, si + 1);
-            try zfold.cif_writer.writeAtomRecordsStructure(io, p, inp.atom_records, coords[0..nr3], conf.plddt_atom);
+        var esmc_model = try zfold.esmc.Model.load(gpa, eng, esmc_dir, cfg.bf16);
+        defer esmc_model.deinit();
+        var model = try zfold.esmfold2.Model.load(gpa, eng, ef2_path, cfg.bf16);
+        defer model.deinit();
+        const t1 = std.Io.Clock.awake.now(io);
+        if (!cfg.quiet) std.debug.print("      Loaded in {d:.0} ms\n", .{elapsedMs(t0, t1)});
+
+        if (cfg.esmfold2_oracle) |odir| {
+            std.debug.print("[oracle] Verifying ESMFold2 FP32 parity against {s}...\n", .{odir});
+            try model.verifyOracle(eng, &esmc_model, &inp, odir, io);
+            return;
         }
-        if (best_coords == null or score > best_score) {
-            if (best_coords) |old| gpa.free(old);
-            if (best_conf) |*old| old.deinit();
-            best_score = score;
-            best_coords = coords;
-            best_conf = conf;
-        } else {
-            gpa.free(coords);
-            conf.deinit();
+
+        if (!cfg.quiet) std.debug.print("[2/4] Running ESMC-6B + FoldingTrunk ({d} passes x 24 blocks)...\n", .{cfg.recycles + 1});
+        var trunk = try model.runTrunk(eng, &esmc_model, &inp, cfg.recycles);
+        defer trunk.deinit();
+        const t2 = std.Io.Clock.awake.now(io);
+        if (!cfg.quiet) std.debug.print("      Trunk done in {d:.0} ms\n", .{elapsedMs(t1, t2)});
+
+        var prep = try model.prepareDiffusion(eng, &inp, &trunk);
+        defer prep.deinit();
+
+        const steps = if (cfg.steps_set) cfg.steps else zfold.esmfold2.default_steps;
+        const step_scale = cfg.step_scale orelse zfold.esmfold2.default_step_scale;
+        if (!cfg.quiet) std.debug.print("[3/4] Sampling ESMFold2 Karras EDM ({d} sample(s), schedule={d}, seed={d})...\n", .{ K, steps, cfg.seed });
+
+        for (0..K) |si| {
+            const coords = try model.sample(eng, &inp, &prep, steps, cfg.seed +% si, step_scale);
+            errdefer gpa.free(coords);
+            var conf = try model.runConfidence(eng, &inp, &trunk, coords);
+            errdefer conf.deinit();
+            const is_multi = chain_inputs.items.len > 1;
+            const score = if (is_multi) 0.8 * conf.iptm + 0.2 * conf.ptm else conf.ptm;
+            if (!cfg.quiet and K > 1) {
+                std.debug.print("      sample {d}: pLDDT={d:.2}  pTM={d:.4}  ipTM={d:.4}\n", .{ si, conf.mean_plddt, conf.ptm, conf.iptm });
+            }
+            if (K > 1) {
+                const p = try sampleOutPath(arena, cfg.out_path, si + 1);
+                try zfold.cif_writer.writeAtomRecordsStructure(io, p, inp.atom_records, coords[0..nr3], conf.plddt_atom);
+            }
+            if (best_coords == null or score > best_score) {
+                if (best_coords) |old| gpa.free(old);
+                if (best_conf) |*old| old.deinit();
+                best_score = score;
+                best_coords = coords;
+                best_conf = conf;
+            } else {
+                gpa.free(coords);
+                conf.deinit();
+            }
+        }
+        const t3 = std.Io.Clock.awake.now(io);
+        if (!cfg.quiet) {
+            const bconf = best_conf.?;
+            if (chain_inputs.items.len > 1) {
+                std.debug.print("[4/4] Done in {d:.0} ms | pLDDT={d:.2}  pTM={d:.4}  ipTM={d:.4}\n", .{
+                    elapsedMs(t2, t3), bconf.mean_plddt, bconf.ptm, bconf.iptm,
+                });
+            } else {
+                std.debug.print("[4/4] Done in {d:.0} ms | pLDDT={d:.2}  pTM={d:.4}\n", .{
+                    elapsedMs(t2, t3), bconf.mean_plddt, bconf.ptm,
+                });
+            }
         }
     }
 
     const bc = best_coords.?;
     const bconf = best_conf.?;
     try zfold.cif_writer.writeAtomRecordsStructure(io, cfg.out_path, inp.atom_records, bc[0..nr3], bconf.plddt_atom);
-    const t3 = std.Io.Clock.awake.now(io);
-    if (!cfg.quiet) {
-        if (chain_inputs.items.len > 1) {
-            std.debug.print("[4/4] Done in {d:.0} ms | pLDDT={d:.2}  pTM={d:.4}  ipTM={d:.4}\n", .{
-                elapsedMs(t2, t3), bconf.mean_plddt, bconf.ptm, bconf.iptm,
-            });
+
+    var aff_res: ?zfold.affinity.AffinityResult = null;
+    if (cfg.affinity) {
+        aff_res = try runUniversalAffinity(
+            arena,
+            gpa,
+            io,
+            eng,
+            cfg,
+            home,
+            chain_inputs.items,
+            null,
+            1024,
+            inp.atom_records,
+            bc[0..nr3],
+            null,
+            null,
+            null,
+        );
+    }
+
+    if (cfg.json_summary) |jpath| {
+        const jfile = try std.Io.Dir.cwd().createFile(io, jpath, .{});
+        defer jfile.close(io);
+        var jbuf: [16 * 1024]u8 = undefined;
+        var jfw = jfile.writerStreaming(io, &jbuf);
+        const jw = &jfw.interface;
+        const total_s = elapsedMs(t_start, std.Io.Clock.awake.now(io)) / 1000.0;
+        try jw.print(
+            "{{\n  \"version\": \"{s}\",\n  \"model\": \"esmfold2\",\n  \"bf16\": {any},\n  \"n_chains\": {d},\n  \"n_tokens\": {d},\n  \"n_atoms\": {d},\n  \"mean_plddt\": {d:.2},\n  \"ptm\": {d:.5},\n  \"iptm\": {d:.5},\n  \"elapsed_s\": {d:.3}",
+            .{ build_options.version, cfg.bf16, chain_inputs.items.len, inp.n_tokens, inp.n_atoms_real, bconf.mean_plddt, bconf.ptm, bconf.iptm, total_s },
+        );
+        if (aff_res) |ares| {
+            try jw.writeAll(",\n");
+            try writeAffinityJsonFields(jw, ares, cfg.affinity_pose);
+            try jw.writeAll("}\n");
         } else {
-            std.debug.print("[4/4] Done in {d:.0} ms | pLDDT={d:.2}  pTM={d:.4}\n", .{
-                elapsedMs(t2, t3), bconf.mean_plddt, bconf.ptm,
-            });
+            try jw.writeAll("\n}\n");
         }
-        std.debug.print("Wrote {s} ({d} atoms, {d} sample(s)) in {d:.2} s total.\n", .{ cfg.out_path, inp.n_atoms_real, K, elapsedMs(t_start, t3) / 1000.0 });
+        try jw.flush();
+    }
+
+    const t_end = std.Io.Clock.awake.now(io);
+    if (!cfg.quiet) {
+        std.debug.print("Wrote {s} ({d} atoms, {d} sample(s)) in {d:.2} s total.\n", .{ cfg.out_path, inp.n_atoms_real, K, elapsedMs(t_start, t_end) / 1000.0 });
     }
 }
 fn runProtenix2(
@@ -1428,86 +1900,135 @@ fn runProtenix2(
     const px2_dir = cfg.protenix2_dir orelse try std.fs.path.join(arena, &.{ home, ".cache", "zfold", "protenix2" });
     const px2_path = try std.fs.path.join(arena, &.{ px2_dir, "model.safetensors" });
 
-    const t0 = std.Io.Clock.awake.now(io);
-    if (!cfg.quiet) {
-        std.debug.print("Target: {d} chain(s), {d} tokens, {d} heavy atoms, {d} MSA row(s)\n", .{
-            chain_inputs.items.len, inp.n_tokens, inp.n_atoms_real, inp.n_msa,
-        });
-        std.debug.print("[1/4] Loading Protenix-2 ({s})...\n", .{px2_path});
-    }
-    var model = try zfold.protenix2.Model.load(gpa, eng, px2_path, cfg.bf16);
-    defer model.deinit();
-    const t1 = std.Io.Clock.awake.now(io);
-    if (!cfg.quiet) std.debug.print("      Loaded in {d:.0} ms\n", .{elapsedMs(t0, t1)});
-
-    if (cfg.protenix2_oracle) |odir| {
-        std.debug.print("[oracle] Verifying Protenix-2 FP32 parity against {s} (cycles={d})...\n", .{ odir, cfg.recycles + 1 });
-        try model.verifyOracle(eng, &inp, odir, cfg.recycles, io);
-        return;
-    }
-
-    if (!cfg.quiet) std.debug.print("[2/4] Running Protenix-2 Trunk ({d} cycle(s) x [4 MSA + 48 Pairformer])...\n", .{cfg.recycles + 1});
-    var trunk = try model.runTrunk(eng, &inp, cfg.recycles);
-    defer trunk.deinit();
-    const t2 = std.Io.Clock.awake.now(io);
-    if (!cfg.quiet) std.debug.print("      Trunk done in {d:.0} ms\n", .{elapsedMs(t1, t2)});
-
-    var prep = try model.prepareDiffusion(eng, &inp, &trunk);
-    defer prep.deinit();
-
-    const steps = if (cfg.steps_set) cfg.steps else zfold.protenix2.default_steps;
-    const step_scale = cfg.step_scale orelse zfold.protenix2.default_step_scale;
-    const K: usize = cfg.num_samples;
-    if (!cfg.quiet) std.debug.print("[3/4] Sampling Protenix-2 Karras EDM ({d} sample(s), {d} steps, seed={d})...\n", .{ K, steps, cfg.seed });
-
     const nr3: usize = @as(usize, inp.n_atoms_real) * 3;
+    const K: usize = cfg.num_samples;
     var best_score: f32 = -1.0;
     var best_coords: ?[]f32 = null;
     defer if (best_coords) |bc| gpa.free(bc);
     var best_conf: ?zfold.protenix2.ConfidenceResult = null;
     defer if (best_conf) |*bc| bc.deinit();
 
-    for (0..K) |si| {
-        const coords = try model.sample(eng, &inp, &prep, steps, cfg.seed +% si, step_scale);
-        errdefer gpa.free(coords);
-        var conf = try model.runConfidence(eng, &inp, &trunk, coords);
-        errdefer conf.deinit();
-        const is_multi = chain_inputs.items.len > 1;
-        const score = if (is_multi) 0.8 * conf.iptm + 0.2 * conf.ptm else conf.ptm;
-        if (!cfg.quiet and K > 1) {
-            std.debug.print("      sample {d}: pLDDT={d:.2}  pTM={d:.4}  ipTM={d:.4}\n", .{ si, conf.mean_plddt, conf.ptm, conf.iptm });
+    {
+        const t0 = std.Io.Clock.awake.now(io);
+        if (!cfg.quiet) {
+            std.debug.print("Target: {d} chain(s), {d} tokens, {d} heavy atoms, {d} MSA row(s)\n", .{
+                chain_inputs.items.len, inp.n_tokens, inp.n_atoms_real, inp.n_msa,
+            });
+            std.debug.print("[1/4] Loading Protenix-2 ({s})...\n", .{px2_path});
         }
-        if (K > 1) {
-            const p = try sampleOutPath(arena, cfg.out_path, si + 1);
-            try zfold.cif_writer.writeAtomRecordsStructure(io, p, inp.atom_records, coords[0..nr3], conf.plddt_atom);
+        var model = try zfold.protenix2.Model.load(gpa, eng, px2_path, cfg.bf16);
+        defer model.deinit();
+        const t1 = std.Io.Clock.awake.now(io);
+        if (!cfg.quiet) std.debug.print("      Loaded in {d:.0} ms\n", .{elapsedMs(t0, t1)});
+
+        if (cfg.protenix2_oracle) |odir| {
+            std.debug.print("[oracle] Verifying Protenix-2 FP32 parity against {s} (cycles={d})...\n", .{ odir, cfg.recycles + 1 });
+            try model.verifyOracle(eng, &inp, odir, cfg.recycles, io);
+            return;
         }
-        if (best_coords == null or score > best_score) {
-            if (best_coords) |old| gpa.free(old);
-            if (best_conf) |*old| old.deinit();
-            best_score = score;
-            best_coords = coords;
-            best_conf = conf;
-        } else {
-            gpa.free(coords);
-            conf.deinit();
+
+        if (!cfg.quiet) std.debug.print("[2/4] Running Protenix-2 Trunk ({d} cycle(s) x [4 MSA + 48 Pairformer])...\n", .{cfg.recycles + 1});
+        var trunk = try model.runTrunk(eng, &inp, cfg.recycles);
+        defer trunk.deinit();
+        const t2 = std.Io.Clock.awake.now(io);
+        if (!cfg.quiet) std.debug.print("      Trunk done in {d:.0} ms\n", .{elapsedMs(t1, t2)});
+
+        var prep = try model.prepareDiffusion(eng, &inp, &trunk);
+        defer prep.deinit();
+
+        const steps = if (cfg.steps_set) cfg.steps else zfold.protenix2.default_steps;
+        const step_scale = cfg.step_scale orelse zfold.protenix2.default_step_scale;
+        if (!cfg.quiet) std.debug.print("[3/4] Sampling Protenix-2 Karras EDM ({d} sample(s), {d} steps, seed={d})...\n", .{ K, steps, cfg.seed });
+
+        for (0..K) |si| {
+            const coords = try model.sample(eng, &inp, &prep, steps, cfg.seed +% si, step_scale);
+            errdefer gpa.free(coords);
+            var conf = try model.runConfidence(eng, &inp, &trunk, coords);
+            errdefer conf.deinit();
+            const is_multi = chain_inputs.items.len > 1;
+            const score = if (is_multi) 0.8 * conf.iptm + 0.2 * conf.ptm else conf.ptm;
+            if (!cfg.quiet and K > 1) {
+                std.debug.print("      sample {d}: pLDDT={d:.2}  pTM={d:.4}  ipTM={d:.4}\n", .{ si, conf.mean_plddt, conf.ptm, conf.iptm });
+            }
+            if (K > 1) {
+                const p = try sampleOutPath(arena, cfg.out_path, si + 1);
+                try zfold.cif_writer.writeAtomRecordsStructure(io, p, inp.atom_records, coords[0..nr3], conf.plddt_atom);
+            }
+            if (best_coords == null or score > best_score) {
+                if (best_coords) |old| gpa.free(old);
+                if (best_conf) |*old| old.deinit();
+                best_score = score;
+                best_coords = coords;
+                best_conf = conf;
+            } else {
+                gpa.free(coords);
+                conf.deinit();
+            }
+        }
+        const t3 = std.Io.Clock.awake.now(io);
+        if (!cfg.quiet) {
+            const bconf = best_conf.?;
+            if (chain_inputs.items.len > 1) {
+                std.debug.print("[4/4] Done in {d:.0} ms | pLDDT={d:.2}  pTM={d:.4}  ipTM={d:.4}\n", .{
+                    elapsedMs(t2, t3), bconf.mean_plddt, bconf.ptm, bconf.iptm,
+                });
+            } else {
+                std.debug.print("[4/4] Done in {d:.0} ms | pLDDT={d:.2}  pTM={d:.4}\n", .{
+                    elapsedMs(t2, t3), bconf.mean_plddt, bconf.ptm,
+                });
+            }
         }
     }
 
     const bc = best_coords.?;
     const bconf = best_conf.?;
     try zfold.cif_writer.writeAtomRecordsStructure(io, cfg.out_path, inp.atom_records, bc[0..nr3], bconf.plddt_atom);
-    const t3 = std.Io.Clock.awake.now(io);
-    if (!cfg.quiet) {
-        if (chain_inputs.items.len > 1) {
-            std.debug.print("[4/4] Done in {d:.0} ms | pLDDT={d:.2}  pTM={d:.4}  ipTM={d:.4}\n", .{
-                elapsedMs(t2, t3), bconf.mean_plddt, bconf.ptm, bconf.iptm,
-            });
+
+    var aff_res: ?zfold.affinity.AffinityResult = null;
+    if (cfg.affinity) {
+        const first_msa: ?*const zfold.msa.Msa = if (msa_ptrs.len > 0) msa_ptrs[0] else null;
+        aff_res = try runUniversalAffinity(
+            arena,
+            gpa,
+            io,
+            eng,
+            cfg,
+            home,
+            chain_inputs.items,
+            first_msa,
+            max_msa,
+            inp.atom_records,
+            bc[0..nr3],
+            null,
+            null,
+            null,
+        );
+    }
+
+    if (cfg.json_summary) |jpath| {
+        const jfile = try std.Io.Dir.cwd().createFile(io, jpath, .{});
+        defer jfile.close(io);
+        var jbuf: [16 * 1024]u8 = undefined;
+        var jfw = jfile.writerStreaming(io, &jbuf);
+        const jw = &jfw.interface;
+        const total_s = elapsedMs(t_start, std.Io.Clock.awake.now(io)) / 1000.0;
+        try jw.print(
+            "{{\n  \"version\": \"{s}\",\n  \"model\": \"protenix2\",\n  \"bf16\": {any},\n  \"n_chains\": {d},\n  \"n_tokens\": {d},\n  \"n_atoms\": {d},\n  \"mean_plddt\": {d:.2},\n  \"ptm\": {d:.5},\n  \"iptm\": {d:.5},\n  \"elapsed_s\": {d:.3}",
+            .{ build_options.version, cfg.bf16, chain_inputs.items.len, inp.n_tokens, inp.n_atoms_real, bconf.mean_plddt, bconf.ptm, bconf.iptm, total_s },
+        );
+        if (aff_res) |ares| {
+            try jw.writeAll(",\n");
+            try writeAffinityJsonFields(jw, ares, cfg.affinity_pose);
+            try jw.writeAll("}\n");
         } else {
-            std.debug.print("[4/4] Done in {d:.0} ms | pLDDT={d:.2}  pTM={d:.4}\n", .{
-                elapsedMs(t2, t3), bconf.mean_plddt, bconf.ptm,
-            });
+            try jw.writeAll("\n}\n");
         }
-        std.debug.print("Wrote {s} ({d} atoms, {d} sample(s)) in {d:.2} s total.\n", .{ cfg.out_path, inp.n_atoms_real, K, elapsedMs(t_start, t3) / 1000.0 });
+        try jw.flush();
+    }
+
+    const t_end = std.Io.Clock.awake.now(io);
+    if (!cfg.quiet) {
+        std.debug.print("Wrote {s} ({d} atoms, {d} sample(s)) in {d:.2} s total.\n", .{ cfg.out_path, inp.n_atoms_real, K, elapsedMs(t_start, t_end) / 1000.0 });
     }
 }
 
@@ -1601,106 +2122,166 @@ fn runChai1(
     const chai_path = try std.fs.path.join(arena, &.{ chai_dir, "model.safetensors" });
     const esm_path = try std.fs.path.join(arena, &.{ chai_dir, "esm2_3b.safetensors" });
 
-    const t0 = std.Io.Clock.awake.now(io);
-    if (!cfg.quiet) std.debug.print("[1/4] Loading Chai-1 ({s})...\n", .{chai_path});
-    var model = try zfold.chai1.Model.load(gpa, eng, chai_path, cfg.bf16);
-    defer model.deinit();
-
-    var esm_opt: ?zfold.esm2.Esm2Model = null;
-    defer if (esm_opt) |*em| em.deinit();
-    if (has_protein) {
-        if (!cfg.quiet) std.debug.print("      Loading ESM2-3B ({s})...\n", .{esm_path});
-        esm_opt = try zfold.esm2.Esm2Model.load(gpa, eng, esm_path, cfg.bf16);
-    }
-
-    var inp = try zfold.chai1.ChaiInput.build(
-        gpa,
-        eng,
-        &model,
-        if (esm_opt) |*em| em else null,
-        chain_inputs.items,
-        if (cfg.msa_spec != null) msa_ptrs else null,
-        max_msa,
-    );
-    defer inp.deinit();
-    // Free ESM2-3B immediately after encoding protein chains (~5.6 GB freed!)
-    if (esm_opt) |*em| {
-        em.deinit();
-        esm_opt = null;
-    }
-
-    const t1 = std.Io.Clock.awake.now(io);
-    if (!cfg.quiet) {
-        std.debug.print("      Loaded & encoded ({d} chain(s), {d} tokens, {d} heavy atoms, {d} MSA row(s)) in {d:.0} ms\n", .{
-            chain_inputs.items.len, inp.n_tokens, inp.n_atoms_real, inp.n_msa, elapsedMs(t0, t1),
-        });
-    }
-
-    if (cfg.chai1_oracle) |odir| {
-        try model.verifyOracle(eng, &inp, odir, cfg.recycles, io);
-        return;
-    }
-
-    if (!cfg.quiet) std.debug.print("[2/4] Running Chai-1 Trunk ({d} recycle(s) x [4 MSA + 48 Pairformer])...\n", .{cfg.recycles});
-    var trunk = try model.runTrunk(eng, &inp, cfg.recycles);
-    defer trunk.deinit();
-    const t2 = std.Io.Clock.awake.now(io);
-    if (!cfg.quiet) std.debug.print("      Trunk done in {d:.0} ms\n", .{elapsedMs(t1, t2)});
-
-    var prep = try model.prepareDiffusion(eng, &inp, &trunk);
-    defer prep.deinit();
-
-    const steps = if (cfg.steps_set) cfg.steps else zfold.chai1.default_steps;
     const K: usize = cfg.num_samples;
-    if (!cfg.quiet) std.debug.print("[3/4] Sampling Chai-1 Heun EDM ({d} sample(s), {d} steps, seed={d})...\n", .{ K, steps, cfg.seed });
-
-    const nr3: usize = @as(usize, inp.n_atoms_real) * 3;
     var best_score: f32 = -1.0;
     var best_coords: ?[]f32 = null;
     defer if (best_coords) |bc| gpa.free(bc);
     var best_conf: ?zfold.chai1.ConfidenceResult = null;
     defer if (best_conf) |*bc| bc.deinit();
+    var atom_records_copy: []zfold.boltz2.AtomRecord = &.{};
+    defer if (atom_records_copy.len > 0) gpa.free(atom_records_copy);
+    var n_tokens_chai: u32 = 0;
+    var n_atoms_chai: u32 = 0;
 
-    for (0..K) |si| {
-        const coords = try model.sample(eng, &inp, &prep, steps, cfg.seed +% si);
-        errdefer gpa.free(coords);
-        var conf = try model.runConfidence(eng, &inp, &trunk, coords);
-        errdefer conf.deinit();
-        const is_multi = chain_inputs.items.len > 1;
-        const score = if (is_multi) 0.8 * conf.iptm + 0.2 * conf.ptm else conf.ptm;
-        if (!cfg.quiet and K > 1) {
-            std.debug.print("      sample {d}: pLDDT={d:.2}  pTM={d:.4}  ipTM={d:.4}\n", .{ si, conf.mean_plddt, conf.ptm, conf.iptm });
+    {
+        const t0 = std.Io.Clock.awake.now(io);
+        if (!cfg.quiet) std.debug.print("[1/4] Loading Chai-1 ({s})...\n", .{chai_path});
+        var model = try zfold.chai1.Model.load(gpa, eng, chai_path, cfg.bf16);
+        defer model.deinit();
+
+        var esm_opt: ?zfold.esm2.Esm2Model = null;
+        defer if (esm_opt) |*em| em.deinit();
+        if (has_protein) {
+            if (!cfg.quiet) std.debug.print("      Loading ESM2-3B ({s})...\n", .{esm_path});
+            esm_opt = try zfold.esm2.Esm2Model.load(gpa, eng, esm_path, cfg.bf16);
         }
-        if (K > 1) {
-            const p = try sampleOutPath(arena, cfg.out_path, si + 1);
-            try zfold.cif_writer.writeAtomRecordsStructure(io, p, inp.atom_records, coords[0..nr3], conf.plddt_atom);
+
+        var inp = try zfold.chai1.ChaiInput.build(
+            gpa,
+            eng,
+            &model,
+            if (esm_opt) |*em| em else null,
+            chain_inputs.items,
+            if (cfg.msa_spec != null) msa_ptrs else null,
+            max_msa,
+        );
+        defer inp.deinit();
+        n_tokens_chai = inp.n_tokens;
+        n_atoms_chai = inp.n_atoms_real;
+        // Free ESM2-3B immediately after encoding protein chains (~5.6 GB freed!)
+        if (esm_opt) |*em| {
+            em.deinit();
+            esm_opt = null;
         }
-        if (best_coords == null or score > best_score) {
-            if (best_coords) |old| gpa.free(old);
-            if (best_conf) |*old| old.deinit();
-            best_score = score;
-            best_coords = coords;
-            best_conf = conf;
-        } else {
-            gpa.free(coords);
-            conf.deinit();
+
+        const t1 = std.Io.Clock.awake.now(io);
+        if (!cfg.quiet) {
+            std.debug.print("      Loaded & encoded ({d} chain(s), {d} tokens, {d} heavy atoms, {d} MSA row(s)) in {d:.0} ms\n", .{
+                chain_inputs.items.len, inp.n_tokens, inp.n_atoms_real, inp.n_msa, elapsedMs(t0, t1),
+            });
+        }
+
+        if (cfg.chai1_oracle) |odir| {
+            try model.verifyOracle(eng, &inp, odir, cfg.recycles, io);
+            return;
+        }
+
+        if (!cfg.quiet) std.debug.print("[2/4] Running Chai-1 Trunk ({d} recycle(s) x [4 MSA + 48 Pairformer])...\n", .{cfg.recycles});
+        var trunk = try model.runTrunk(eng, &inp, cfg.recycles);
+        defer trunk.deinit();
+        const t2 = std.Io.Clock.awake.now(io);
+        if (!cfg.quiet) std.debug.print("      Trunk done in {d:.0} ms\n", .{elapsedMs(t1, t2)});
+
+        var prep = try model.prepareDiffusion(eng, &inp, &trunk);
+        defer prep.deinit();
+
+        const steps = if (cfg.steps_set) cfg.steps else zfold.chai1.default_steps;
+        if (!cfg.quiet) std.debug.print("[3/4] Sampling Chai-1 Heun EDM ({d} sample(s), {d} steps, seed={d})...\n", .{ K, steps, cfg.seed });
+
+        const nr3: usize = @as(usize, inp.n_atoms_real) * 3;
+        for (0..K) |si| {
+            const coords = try model.sample(eng, &inp, &prep, steps, cfg.seed +% si);
+            errdefer gpa.free(coords);
+            var conf = try model.runConfidence(eng, &inp, &trunk, coords);
+            errdefer conf.deinit();
+            const is_multi = chain_inputs.items.len > 1;
+            const score = if (is_multi) 0.8 * conf.iptm + 0.2 * conf.ptm else conf.ptm;
+            if (!cfg.quiet and K > 1) {
+                std.debug.print("      sample {d}: pLDDT={d:.2}  pTM={d:.4}  ipTM={d:.4}\n", .{ si, conf.mean_plddt, conf.ptm, conf.iptm });
+            }
+            if (K > 1) {
+                const p = try sampleOutPath(arena, cfg.out_path, si + 1);
+                try zfold.cif_writer.writeAtomRecordsStructure(io, p, inp.atom_records, coords[0..nr3], conf.plddt_atom);
+            }
+            if (best_coords == null or score > best_score) {
+                if (best_coords) |old| gpa.free(old);
+                if (best_conf) |*old| old.deinit();
+                best_score = score;
+                best_coords = coords;
+                best_conf = conf;
+            } else {
+                gpa.free(coords);
+                conf.deinit();
+            }
+        }
+
+        const bc = best_coords.?;
+        const bconf = best_conf.?;
+        try zfold.cif_writer.writeAtomRecordsStructure(io, cfg.out_path, inp.atom_records, bc[0..nr3], bconf.plddt_atom);
+        if (cfg.affinity) {
+            atom_records_copy = try gpa.dupe(zfold.boltz2.AtomRecord, inp.atom_records);
+        }
+        const t3 = std.Io.Clock.awake.now(io);
+        if (!cfg.quiet) {
+            if (chain_inputs.items.len > 1) {
+                std.debug.print("[4/4] Done in {d:.0} ms | pLDDT={d:.2}  pTM={d:.4}  ipTM={d:.4}\n", .{
+                    elapsedMs(t2, t3), bconf.mean_plddt, bconf.ptm, bconf.iptm,
+                });
+            } else {
+                std.debug.print("[4/4] Done in {d:.0} ms | pLDDT={d:.2}  pTM={d:.4}\n", .{
+                    elapsedMs(t2, t3), bconf.mean_plddt, bconf.ptm,
+                });
+            }
         }
     }
 
     const bc = best_coords.?;
     const bconf = best_conf.?;
-    try zfold.cif_writer.writeAtomRecordsStructure(io, cfg.out_path, inp.atom_records, bc[0..nr3], bconf.plddt_atom);
-    const t3 = std.Io.Clock.awake.now(io);
-    if (!cfg.quiet) {
-        if (chain_inputs.items.len > 1) {
-            std.debug.print("[4/4] Done in {d:.0} ms | pLDDT={d:.2}  pTM={d:.4}  ipTM={d:.4}\n", .{
-                elapsedMs(t2, t3), bconf.mean_plddt, bconf.ptm, bconf.iptm,
-            });
+    const nr3: usize = @as(usize, n_atoms_chai) * 3;
+    var aff_res: ?zfold.affinity.AffinityResult = null;
+    if (cfg.affinity) {
+        const first_msa: ?*const zfold.msa.Msa = if (msa_ptrs.len > 0) msa_ptrs[0] else null;
+        aff_res = try runUniversalAffinity(
+            arena,
+            gpa,
+            io,
+            eng,
+            cfg,
+            home,
+            chain_inputs.items,
+            first_msa,
+            max_msa,
+            atom_records_copy,
+            bc[0..nr3],
+            null,
+            null,
+            null,
+        );
+    }
+
+    if (cfg.json_summary) |jpath| {
+        const jfile = try std.Io.Dir.cwd().createFile(io, jpath, .{});
+        defer jfile.close(io);
+        var jbuf: [16 * 1024]u8 = undefined;
+        var jfw = jfile.writerStreaming(io, &jbuf);
+        const jw = &jfw.interface;
+        const total_s = elapsedMs(t_start, std.Io.Clock.awake.now(io)) / 1000.0;
+        try jw.print(
+            "{{\n  \"version\": \"{s}\",\n  \"model\": \"chai1\",\n  \"bf16\": {any},\n  \"n_chains\": {d},\n  \"n_tokens\": {d},\n  \"n_atoms\": {d},\n  \"mean_plddt\": {d:.2},\n  \"ptm\": {d:.5},\n  \"iptm\": {d:.5},\n  \"elapsed_s\": {d:.3}",
+            .{ build_options.version, cfg.bf16, chain_inputs.items.len, n_tokens_chai, n_atoms_chai, bconf.mean_plddt, bconf.ptm, bconf.iptm, total_s },
+        );
+        if (aff_res) |ares| {
+            try jw.writeAll(",\n");
+            try writeAffinityJsonFields(jw, ares, cfg.affinity_pose);
+            try jw.writeAll("}\n");
         } else {
-            std.debug.print("[4/4] Done in {d:.0} ms | pLDDT={d:.2}  pTM={d:.4}\n", .{
-                elapsedMs(t2, t3), bconf.mean_plddt, bconf.ptm,
-            });
+            try jw.writeAll("\n}\n");
         }
-        std.debug.print("Wrote {s} ({d} atoms, {d} sample(s)) in {d:.2} s total.\n", .{ cfg.out_path, inp.n_atoms_real, K, elapsedMs(t_start, t3) / 1000.0 });
+        try jw.flush();
+    }
+
+    const t_end = std.Io.Clock.awake.now(io);
+    if (!cfg.quiet) {
+        std.debug.print("Wrote {s} ({d} atoms, {d} sample(s)) in {d:.2} s total.\n", .{ cfg.out_path, n_atoms_chai, K, elapsedMs(t_start, t_end) / 1000.0 });
     }
 }

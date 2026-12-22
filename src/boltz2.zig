@@ -609,6 +609,7 @@ pub const Boltz2Input = struct {
     token_bonds_buf: metal.Buffer, // [T*T, 1] f32
     type_bonds_buf: metal.Buffer, // [T*T] u32
     msa_profile_buf: metal.Buffer, // [T, 34] ([profile(33), deletion_mean(1)])
+    msa_profile_aff_buf: metal.Buffer, // [T, 34] single-seq (S=1) profile for InputEmbedder(affinity=True)
     rel_pos_feats_buf: metal.Buffer, // [T*T, 139]
     msa_feats_buf: metal.Buffer, // [S*T, 36] ([msa_oh(33), has_del(1), del_val(1), paired(1)])
     msa_mask_buf: metal.Buffer, // [S*T]
@@ -639,6 +640,7 @@ pub const Boltz2Input = struct {
         self.token_bonds_buf.deinit();
         self.type_bonds_buf.deinit();
         self.msa_profile_buf.deinit();
+        self.msa_profile_aff_buf.deinit();
         self.rel_pos_feats_buf.deinit();
         self.msa_feats_buf.deinit();
         self.msa_mask_buf.deinit();
@@ -724,42 +726,82 @@ pub const Boltz2Input = struct {
         max_msa_seqs: u32,
         ref_pos_override: ?[]const f32,
     ) !Boltz2Input {
+        return buildCropped(allocator, eng, chains, msa_opt, max_msa_seqs, ref_pos_override, null, null);
+    }
+
+    /// Build Boltz-2 input tensors, optionally keeping only tokens where `keep_token_mask[orig_t]` is true
+    /// (preserving original `residue_index`, `asym_id`, `entity_id`, `sym_id`, ligand bonds, and MSA column alignment).
+    /// When `kept_atom_indices_out` is non-null, appends the original uncropped atom index of each kept atom.
+    pub fn buildCropped(
+        allocator: Allocator,
+        eng: *gpu.Engine,
+        chains: []const ChainInput,
+        msa_opt: ?*const msa_mod.Msa,
+        max_msa_seqs: u32,
+        ref_pos_override: ?[]const f32,
+        keep_token_mask: ?[]const bool,
+        kept_atom_indices_out: ?*std.ArrayList(u32),
+    ) !Boltz2Input {
+        var full_total_tokens: usize = 0;
         var total_tokens: usize = 0;
         var total_atoms: usize = 0;
         var max_apt: usize = 0;
-        for (chains) |ch_in| {
+        var first_protein_len: usize = 0;
+        for (chains, 0..) |ch_in, c_idx| {
             switch (ch_in) {
                 .protein => |seq| {
-                    total_tokens += seq.len;
+                    if (c_idx == 0) first_protein_len = seq.len;
                     for (seq) |ch| {
                         const tmpl = aa.lookup(ch) orelse return error.UnknownAminoAcid;
-                        total_atoms += tmpl.atoms.len;
-                        max_apt = @max(max_apt, tmpl.atoms.len);
+                        const keep = if (keep_token_mask) |km| km[full_total_tokens] else true;
+                        full_total_tokens += 1;
+                        if (keep) {
+                            total_tokens += 1;
+                            total_atoms += tmpl.atoms.len;
+                            max_apt = @max(max_apt, tmpl.atoms.len);
+                        }
                     }
                 },
                 .dna => |seq| {
-                    total_tokens += seq.len;
                     for (seq) |ch| {
                         const tmpl = na.getDna(ch) orelse return error.UnknownNucleotide;
-                        total_atoms += tmpl.atoms.len;
-                        max_apt = @max(max_apt, tmpl.atoms.len);
+                        const keep = if (keep_token_mask) |km| km[full_total_tokens] else true;
+                        full_total_tokens += 1;
+                        if (keep) {
+                            total_tokens += 1;
+                            total_atoms += tmpl.atoms.len;
+                            max_apt = @max(max_apt, tmpl.atoms.len);
+                        }
                     }
                 },
                 .rna => |seq| {
-                    total_tokens += seq.len;
                     for (seq) |ch| {
                         const tmpl = na.getRna(ch) orelse return error.UnknownNucleotide;
-                        total_atoms += tmpl.atoms.len;
-                        max_apt = @max(max_apt, tmpl.atoms.len);
+                        const keep = if (keep_token_mask) |km| km[full_total_tokens] else true;
+                        full_total_tokens += 1;
+                        if (keep) {
+                            total_tokens += 1;
+                            total_atoms += tmpl.atoms.len;
+                            max_apt = @max(max_apt, tmpl.atoms.len);
+                        }
                     }
                 },
                 .ligand => |lig| {
                     if (lig.atoms.len == 0) return error.EmptyLigand;
-                    total_tokens += lig.atoms.len;
-                    total_atoms += lig.atoms.len;
-                    max_apt = @max(max_apt, 1);
+                    for (0..lig.atoms.len) |_| {
+                        const keep = if (keep_token_mask) |km| km[full_total_tokens] else true;
+                        full_total_tokens += 1;
+                        if (keep) {
+                            total_tokens += 1;
+                            total_atoms += 1;
+                            max_apt = @max(max_apt, 1);
+                        }
+                    }
                 },
             }
+        }
+        if (keep_token_mask) |km| {
+            if (km.len != full_total_tokens) return error.InvalidCropMask;
         }
         if (total_tokens == 0) return error.EmptySequence;
 
@@ -768,6 +810,8 @@ pub const Boltz2Input = struct {
         const N_pad: u32 = ((N_real + window_q - 1) / window_q) * window_q;
         const max_apt_u32: u32 = @intCast(max_apt);
 
+        const orig_token_idx = try allocator.alloc(u32, T);
+        defer allocator.free(orig_token_idx);
         const residue_index = try allocator.alloc(u32, T);
         errdefer allocator.free(residue_index);
         const asym_id = try allocator.alloc(u32, T);
@@ -859,8 +903,9 @@ pub const Boltz2Input = struct {
 
         var t_idx: u32 = 0;
         var a_idx: u32 = 0;
+        var orig_t_idx: u32 = 0;
+        var orig_a_idx: u32 = 0;
         var uid_counter: u32 = 0;
-        var first_protein_len: usize = 0;
 
         for (chains, 0..) |ch_in, c_idx| {
             var eid: u32 = 0;
@@ -883,13 +928,20 @@ pub const Boltz2Input = struct {
 
             switch (ch_in) {
                 .protein => |seq| {
-                    if (c_idx == 0) first_protein_len = seq.len;
                     for (seq, 0..) |ch, r_idx| {
                         const tmpl = aa.lookup(ch).?;
+                        const keep = if (keep_token_mask) |km| km[orig_t_idx] else true;
+                        const cur_orig_t = orig_t_idx;
+                        orig_t_idx += 1;
+                        if (!keep) {
+                            orig_a_idx += @intCast(tmpl.atoms.len);
+                            continue;
+                        }
                         const boltz_tok: u32 = @as(u32, tmpl.restype_idx) + 2;
                         const cur_uid = uid_counter;
                         uid_counter += 1;
 
+                        orig_token_idx[t_idx] = cur_orig_t;
                         residue_index[t_idx] = @intCast(r_idx);
                         asym_id[t_idx] = @intCast(c_idx);
                         entity_id[t_idx] = eid;
@@ -916,6 +968,9 @@ pub const Boltz2Input = struct {
                         frames_idx[t_idx] = .{ a_idx + 0, a_idx + 1, a_idx + 2 }; // N, CA, C
 
                         for (tmpl.atoms, 0..) |at, li| {
+                            const cur_orig_a = orig_a_idx;
+                            orig_a_idx += 1;
+                            if (kept_atom_indices_out) |out_list| try out_list.append(allocator, cur_orig_a);
                             const px: f32 = if (ref_pos_override) |ov| ov[@as(usize, a_idx) * 3 + 0] else (at.ref_pos[0] - mean[0]);
                             const py: f32 = if (ref_pos_override) |ov| ov[@as(usize, a_idx) * 3 + 1] else (at.ref_pos[1] - mean[1]);
                             const pz: f32 = if (ref_pos_override) |ov| ov[@as(usize, a_idx) * 3 + 2] else (at.ref_pos[2] - mean[2]);
@@ -953,9 +1008,17 @@ pub const Boltz2Input = struct {
                     const is_dna = (ch_in == .dna);
                     for (seq, 0..) |ch, r_idx| {
                         const tmpl = (if (is_dna) na.getDna(ch) else na.getRna(ch)).?;
+                        const keep = if (keep_token_mask) |km| km[orig_t_idx] else true;
+                        const cur_orig_t = orig_t_idx;
+                        orig_t_idx += 1;
+                        if (!keep) {
+                            orig_a_idx += @intCast(tmpl.atoms.len);
+                            continue;
+                        }
                         const cur_uid = uid_counter;
                         uid_counter += 1;
 
+                        orig_token_idx[t_idx] = cur_orig_t;
                         residue_index[t_idx] = @intCast(r_idx);
                         asym_id[t_idx] = @intCast(c_idx);
                         entity_id[t_idx] = eid;
@@ -975,6 +1038,9 @@ pub const Boltz2Input = struct {
                         };
 
                         for (tmpl.atoms, 0..) |at, li| {
+                            const cur_orig_a = orig_a_idx;
+                            orig_a_idx += 1;
+                            if (kept_atom_indices_out) |out_list| try out_list.append(allocator, cur_orig_a);
                             const px: f32 = if (ref_pos_override) |ov| ov[@as(usize, a_idx) * 3 + 0] else at.pos[0];
                             const py: f32 = if (ref_pos_override) |ov| ov[@as(usize, a_idx) * 3 + 1] else at.pos[1];
                             const pz: f32 = if (ref_pos_override) |ov| ov[@as(usize, a_idx) * 3 + 2] else at.pos[2];
@@ -1012,10 +1078,22 @@ pub const Boltz2Input = struct {
                     // All heavy atoms of a nonpolymer ligand share the same ref_space_uid and res_idx=0
                     const lig_uid = uid_counter;
                     uid_counter += 1;
-                    const t_start_lig = t_idx;
                     const pool_weight: f32 = 1.0 / (1.0 + 1e-6);
+                    const lig_atom_to_tok = try allocator.alloc(?u32, lig.atoms.len);
+                    defer allocator.free(lig_atom_to_tok);
+                    @memset(lig_atom_to_tok, null);
 
-                    for (lig.atoms) |at| {
+                    for (lig.atoms, 0..) |at, la_i| {
+                        const keep = if (keep_token_mask) |km| km[orig_t_idx] else true;
+                        const cur_orig_t = orig_t_idx;
+                        const cur_orig_a = orig_a_idx;
+                        orig_t_idx += 1;
+                        orig_a_idx += 1;
+                        if (!keep) continue;
+                        if (kept_atom_indices_out) |out_list| try out_list.append(allocator, cur_orig_a);
+                        lig_atom_to_tok[la_i] = t_idx;
+
+                        orig_token_idx[t_idx] = cur_orig_t;
                         residue_index[t_idx] = 0;
                         asym_id[t_idx] = @intCast(c_idx);
                         entity_id[t_idx] = eid;
@@ -1064,8 +1142,8 @@ pub const Boltz2Input = struct {
 
                     // Populate symmetric token_bonds & type_bonds (+1 offset already in lig_mod.LigandBond.boltz_type)
                     for (lig.bonds) |bond| {
-                        const ti = t_start_lig + bond.a1;
-                        const tj = t_start_lig + bond.a2;
+                        const ti = lig_atom_to_tok[bond.a1] orelse continue;
+                        const tj = lig_atom_to_tok[bond.a2] orelse continue;
                         tbonds[@as(usize, ti) * T + tj] = 1.0;
                         tbonds[@as(usize, tj) * T + ti] = 1.0;
                         tybonds[@as(usize, ti) * T + tj] = bond.boltz_type;
@@ -1095,7 +1173,7 @@ pub const Boltz2Input = struct {
                 rpf[base + d_res] = 1.0;
 
                 const d_tok: usize = if (same_chain and same_res)
-                    @intCast(std.math.clamp(@as(i64, @intCast(i)) - @as(i64, @intCast(j)) + 32, 0, 64))
+                    @intCast(std.math.clamp(@as(i64, orig_token_idx[i]) - @as(i64, orig_token_idx[j]) + 32, 0, 64))
                 else
                     65;
                 rpf[base + 66 + d_tok] = 1.0;
@@ -1110,23 +1188,27 @@ pub const Boltz2Input = struct {
             }
         }
 
-        // MSA features ([S, T, 36]) & profile ([T, 34])
-        // Supports either full-width MSA (cols == T) or first-protein-chain MSA (cols == first_protein_len)
+        // MSA features ([S, T, 36]), profile ([T, 34]), and single-seq affinity profile ([T, 34])
+        // Supports either full-width MSA (cols == full_total_tokens) or first-protein-chain MSA (cols == first_protein_len)
         const msa_cols: usize = if (msa_opt != null and msa_opt.?.rows.len > 0) msa_opt.?.rows[0].len else 0;
-        const use_msa = (msa_cols > 0 and (msa_cols == T or (first_protein_len > 0 and msa_cols == first_protein_len)));
+        const use_msa = (msa_cols > 0 and (msa_cols == full_total_tokens or (first_protein_len > 0 and msa_cols == first_protein_len)));
         const S: u32 = if (use_msa) @intCast(@min(msa_opt.?.rows.len, max_msa_seqs)) else 1;
 
         const msa_profile_buf = try eng.allocF32(@as(usize, T) * (num_tokens + 1));
         errdefer msa_profile_buf.deinit();
+        const msa_profile_aff_buf = try eng.allocF32(@as(usize, T) * (num_tokens + 1));
+        errdefer msa_profile_aff_buf.deinit();
         const msa_feats_buf = try eng.allocF32(@as(usize, S) * T * (num_tokens + 3));
         errdefer msa_feats_buf.deinit();
         const msa_mask_buf = try eng.allocF32(@as(usize, S) * T);
         errdefer msa_mask_buf.deinit();
 
         const prof = msa_profile_buf.slice(f32);
+        const prof_aff = msa_profile_aff_buf.slice(f32);
         const mf = msa_feats_buf.slice(f32);
         const mm = msa_mask_buf.slice(f32);
         @memset(prof, 0.0);
+        @memset(prof_aff, 0.0);
         @memset(mf, 0.0);
         @memset(mm, 1.0);
 
@@ -1138,14 +1220,15 @@ pub const Boltz2Input = struct {
                 const dels = if (s_i < msa_data.deletions.len) msa_data.deletions[s_i] else null;
                 const paired_val: f32 = if (s_i == 0) 1.0 else 0.0;
                 for (0..T) |ti| {
-                    const in_msa_span = (ti < msa_cols);
+                    const orig_ti: usize = orig_token_idx[ti];
+                    const in_msa_span = (orig_ti < msa_cols);
                     const tok: u32 = if (s_i == 0)
                         token_res_type[ti]
                     else if (in_msa_span)
-                        aaCharToBoltzToken(row[ti])
+                        aaCharToBoltzToken(row[orig_ti])
                     else
                         1; // gap '-' for non-MSA chains on homologous rows
-                    const d_cnt: f32 = if (in_msa_span) (if (dels) |ds| @floatFromInt(ds[ti]) else 0.0) else 0.0;
+                    const d_cnt: f32 = if (in_msa_span) (if (dels) |ds| @floatFromInt(ds[orig_ti]) else 0.0) else 0.0;
                     const has_del: f32 = if (d_cnt > 0.0) 1.0 else 0.0;
                     const del_val: f32 = (std.math.pi / 2.0) * std.math.atan(d_cnt / 3.0);
 
@@ -1157,6 +1240,10 @@ pub const Boltz2Input = struct {
 
                     prof[ti * (num_tokens + 1) + tok] += inv_s;
                     prof[ti * (num_tokens + 1) + num_tokens] += del_val * inv_s;
+                    if (s_i == 0) {
+                        prof_aff[ti * (num_tokens + 1) + tok] = 1.0;
+                        prof_aff[ti * (num_tokens + 1) + num_tokens] = del_val;
+                    }
                 }
             }
         } else {
@@ -1167,6 +1254,7 @@ pub const Boltz2Input = struct {
                 mf[base + tok] = 1.0;
                 mf[base + num_tokens + 2] = 1.0; // msa_paired = 1 for query row
                 prof[ti * (num_tokens + 1) + tok] = 1.0;
+                prof_aff[ti * (num_tokens + 1) + tok] = 1.0;
             }
         }
 
@@ -1203,6 +1291,7 @@ pub const Boltz2Input = struct {
             .token_bonds_buf = token_bonds_buf,
             .type_bonds_buf = type_bonds_buf,
             .msa_profile_buf = msa_profile_buf,
+            .msa_profile_aff_buf = msa_profile_aff_buf,
             .rel_pos_feats_buf = rel_pos_feats_buf,
             .msa_feats_buf = msa_feats_buf,
             .msa_mask_buf = msa_mask_buf,
@@ -1677,6 +1766,87 @@ pub const Boltz2 = struct {
             self.token_trans_bias.deinit();
         }
     };
+
+    /// Compute InputEmbedder output `s_inputs` [T, 384].
+    /// When `use_affinity_profile` is true, uses single-sequence (`S=1`) profile/deletion_mean
+    /// matching official `self.input_embedder(feats, affinity=True)`.
+    pub fn computeInputEmbed(
+        self: *const Boltz2,
+        eng: *gpu.Engine,
+        inp: *const Boltz2Input,
+        use_affinity_profile: bool,
+    ) !metal.Buffer {
+        const T = inp.n_tokens;
+        const N_pad = inp.n_atoms_pad;
+        const NP128 = N_pad * window_k;
+
+        const s_inputs = try eng.allocF32(@as(usize, T) * token_s);
+        errdefer s_inputs.deinit();
+
+        const q_at = try eng.allocF32(@as(usize, N_pad) * atom_s);
+        defer q_at.deinit();
+        const c_at = try eng.allocF32(@as(usize, N_pad) * atom_s);
+        defer c_at.deinit();
+        const p_at = try eng.allocF32(@as(usize, NP128) * atom_z);
+        defer p_at.deinit();
+        const c_tmp = try eng.allocF32(@as(usize, N_pad) * atom_s);
+        defer c_tmp.deinit();
+        const cq_tmp = try eng.allocF32(@as(usize, N_pad) * atom_z);
+        defer cq_tmp.deinit();
+        const ck_tmp = try eng.allocF32(@as(usize, N_pad) * atom_z);
+        defer ck_tmp.deinit();
+        const p_tmp1 = try eng.allocF32(@as(usize, NP128) * atom_z);
+        defer p_tmp1.deinit();
+        const p_tmp2 = try eng.allocF32(@as(usize, NP128) * atom_z);
+        defer p_tmp2.deinit();
+        const bias_in = try eng.allocF32(@as(usize, NP128) * 12);
+        defer bias_in.deinit();
+        const q2a = try eng.allocF32(@as(usize, N_pad) * token_s);
+        defer q2a.deinit();
+        var at_sc = try DiffLayerScratch.init(eng, N_pad, atom_s);
+        defer at_sc.deinit();
+
+        const cb = try eng.dev.commandBuffer(&eng.diag);
+        const enc = try cb.encoder(&eng.diag);
+
+        self.in_atom_encoder.forward(
+            eng,
+            &enc,
+            inp,
+            null,
+            null,
+            q_at,
+            c_at,
+            p_at,
+            c_tmp,
+            cq_tmp,
+            ck_tmp,
+            p_tmp1,
+            p_tmp2,
+            null,
+            null,
+            null,
+            null,
+        );
+        self.in_atom_enc_proj_z.norm.forward(eng, &enc, p_at, p_tmp1, NP128, atom_z);
+        eng.linear(&enc, p_tmp1, self.in_atom_enc_proj_z.lin, bias_in, NP128);
+        for (self.in_atom_layers, 0..) |layer, li| {
+            layer.forwardWindowedAtom(eng, &enc, q_at, c_at, bias_in, inp.atom_mask_buf, N_pad, 12, @intCast(li * 4), &at_sc);
+        }
+        eng.linear(&enc, q_at, self.in_atom_to_token, q2a, N_pad);
+        eng.reluInplace(&enc, q2a, N_pad * token_s);
+        eng.poolTokens(&enc, q2a, inp.pool_idx_buf, inp.pool_w_buf, s_inputs, T, inp.max_atoms_per_token, token_s);
+
+        eng.gemmNT(&enc, inp.res_type_oh_buf, self.res_type_encoding.w, null, s_inputs, T, token_s, num_tokens, true);
+        const prof_buf = if (use_affinity_profile) inp.msa_profile_aff_buf else inp.msa_profile_buf;
+        eng.gemmNT(&enc, prof_buf, self.msa_profile_encoding.w, null, s_inputs, T, token_s, num_tokens + 1, true);
+        eng.gatherAddMasked(&enc, s_inputs, self.in_const_s_table, inp.mol_type_buf, inp.token_ones_buf, T, token_s);
+
+        enc.end();
+        cb.commit();
+        try cb.wait(&eng.diag);
+        return s_inputs;
+    }
 
     /// Run InputEmbedder + Recycling Trunk (MSAModule + 64-block Pairformer) + Distogram.
     pub fn runTrunk(self: *const Boltz2, eng: *gpu.Engine, inp: *const Boltz2Input, recycles: u32) !TrunkOutput {
