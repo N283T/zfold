@@ -193,6 +193,16 @@ Screen a fixed receptor target (`--sequence`/`--fasta` + optional `--msa`, `--dn
 - **Cyclic Peptides (`--cyclic` / `cyclic: true`) & Covalent Bonds (`bondedAtomPairs` / `constraints.bond`)**: Injects covalent token-bond features into AF3/Boltz-2 trunks and activates analytical RGI bond/contact/pocket restraints across all generative models (`cyclo-(CWKDGVPLNYCR)` + Cys1–Cys11 disulfide: head-to-tail `C(12)–N(1) = 1.330 Å`, disulfide `SG(1)–SG(11) = 2.050 Å` on both AF3 & Boltz-2, `1.01 Å` inter-model Cα RMSD).
 - **Multi-Model Consensus Ensemble (`--model af3,boltz2,protenix2,esmfold2,openfold` or YAML `models:`)**: Sequentially executes all requested models on the same input spec, computes the full all-vs-all pairwise Kabsch Cα RMSD & Zhang–Skolnick TM-score matrix, ranks by composite self-confidence + structural consensus (`ensemble_ranking.csv`, `ensemble_summary.json`, `best.cif`), and isolates outliers (`MDM2+PMI` 4-model Q8 ensemble in **`11.20 s`**: `boltz2` vs `esmfold2` **`TM = 0.9805, 0.66 Å`**, `af3` **`TM = 0.885, 1.62 Å`**; `1UBQ` 5-model Q8 ensemble in **`17.02 s`**).
 
+### 11. Embedding Extraction (`--embed-only` / `--save-emb`), Trunk Caching (`--load-emb`), Standalone PLMs (`esmc`/`esm2`/`e1`), & Native Pocket Conditioning (`--pocket`)
+
+- **Pure-Zig `.safetensors` Embedding Export & Trunk Caching (`src/embeddings.zig`, `src/safetensors.zig`)**:
+  - `--save-emb out.safetensors` & `--embed-only` (skipping Diffusion / Structure Module / Confidence) across all 9 folding models with configurable `--emb-dtype f32|bf16|f16` and `--no-pair-emb` (`AF3 1UBQ` BF16 `322 ms` trunk -> `1.57 MiB`; `Boltz-2 1UBQ` F16 `407 ms` trunk -> `3.00 MiB`; `OpenFold 1UBQ` Q8 `--no-pair-emb` -> `192 KiB` in `0.86 s`).
+  - `--load-emb trunk.safetensors` on `af3`, `boltz2`, `protenix2`, `chai1`: skips the entire 48–64 block Pairformer trunk and runs Diffusion + Confidence in `< 1 s` (`AF3 1UBQ`: `pLDDT=90.08, pTM=0.8323` in `0.93 s`; `Boltz-2 1UBQ`: `pLDDT=91.41, pTM=0.8920` in `1.23 s`).
+- **Standalone Metal PLMs (`--model esmc|esm2|e1`) & 1×-Load FASTA Batch (`--embed-batch seqs.fasta`)**:
+  - Run `ESMC-6B`, `ESM2-3B`, or `E1-600M` directly on Apple Metal (`--bf16`/`--q8`/`--q4`) for per-residue `[L, D]` + mean-pooled `[D]` embeddings, or batch-extract FASTA libraries with 1× weight load (`ESM2-3B Q8`: **54–76 ms / seq**; `E1-600M`: **27–43 ms / seq**; `AF3 --no-pair-emb`: **103–156 ms / seq**).
+- **Native Boltz-2 `ContactConditioning` & Universal `--pocket` / `--contact` Steering**:
+  - `--pocket CHAIN:RES1,RES2-RES3[@BINDER][:MAX_DIST]` and `--contact C1:R1-C2:R2[:MAX_DIST]` (plus YAML `constraints:`) drive **exact native Boltz-2 trunk + confidence `ContactConditioning`** (`POCKET>BINDER`, `BINDER>POCKET`, `CONTACT`, `FourierEmbedding` + `Linear(132->128)`) on Boltz-2, and RGI analytical pocket steering across all other generative models (and Boltz-2 with `--pocket-force`). Verified on `Streptavidin + Aspirin` pure native Boltz-2: `--pocket A:35,37,67,79,88,98` places ligand at `2.08 Å` from core (`14.92 Å` from N-term), while `--pocket A:1-8` moves it to **`3.05 Å` from N-term** (`11.10 Å` from core, `PB-valid 10/10`, `lig_ipTM=0.889`, `2.51 s`).
+
 ## Build & Usage
 
 Requires Zig `0.17.1` on Apple silicon macOS (`aarch64-macos`) with `../zchem` checked out alongside `zfold`.
@@ -295,6 +305,17 @@ uv run --with torch --with safetensors --with numpy python3 scripts/quantize_saf
 ./zig-out/bin/zfold --model af3 --bf16 --sequence "$SEQ" --template ref.cif -o templated.cif
 ./zig-out/bin/zfold --model af3 --bf16 --sequence CWKDGVPLNYCR --cyclic -o cyclic.cif
 ./zig-out/bin/zfold --input complex.yaml --model af3,boltz2,protenix2,esmfold2,openfold --q8 --ensemble-out ens_out
+
+# Embedding extraction (--embed-only / --save-emb), Trunk cache reuse (--load-emb), Standalone PLMs & FASTA batch
+./zig-out/bin/zfold --model af3 --bf16 --sequence "$SEQ" --embed-only --emb-dtype bf16 -o af3_trunk.safetensors
+./zig-out/bin/zfold --model af3 --bf16 --sequence "$SEQ" --load-emb af3_trunk.safetensors --seed 99 -o resampled.cif
+./zig-out/bin/zfold --model esmc --q8 --sequence "$SEQ" --emb-dtype bf16 -o esmc.safetensors
+./zig-out/bin/zfold --model esm2 --q8 --embed-batch library.fasta --emb-dtype f16 -o esm2_embs.safetensors
+./zig-out/bin/zfold --model e1 --embed-batch library.fasta --emb-dtype bf16 -o e1_embs.safetensors
+
+# Site-directed binding pocket conditioning (native Boltz-2 ContactConditioning + universal RGI across all models)
+./zig-out/bin/zfold --model boltz2 --bf16 --sequence "$PROT" --smiles "$LIG" --pocket A:35,37,67,79,88,98 -o pocket_dock.cif
+./zig-out/bin/zfold --model af3 --bf16 --sequence "$PROT" --smiles "$LIG" --pocket A:1-10@B:6.0 -o af3_pocket.cif
 ```
 
 ## License

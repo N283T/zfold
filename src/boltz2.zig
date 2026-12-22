@@ -574,6 +574,114 @@ const ProjZLayer = struct {
 // Boltz-2 Input Featurization (Protein Monomer/Multimer + Optional A3M MSA)
 // ============================================================================
 
+pub const PocketCondition = struct {
+    binder_asym: u32,
+    pocket_tokens: []const u32,
+    max_distance: f32 = 6.0,
+};
+
+pub const ContactCondition = struct {
+    tok1: u32,
+    tok2: u32,
+    max_distance: f32 = 8.0,
+};
+
+const ContactCondWeights = struct {
+    allocator: Allocator,
+    encoding_unspecified: []f32, // [128]
+    encoding_unselected: []f32, // [128]
+    fourier_w: []f32, // [128]
+    fourier_b: []f32, // [128]
+    encoder_w: []f32, // [128 * 132]
+    encoder_b: []f32, // [128]
+
+    fn load(allocator: Allocator, store: *const st.Store, prefix: []const u8) !ContactCondWeights {
+        var b: [256]u8 = undefined;
+        const enc_unspec = try allocator.alloc(f32, token_z);
+        errdefer allocator.free(enc_unspec);
+        try store.copyAsF32(try std.fmt.bufPrint(&b, "{s}.encoding_unspecified", .{prefix}), enc_unspec);
+
+        const enc_unsel = try allocator.alloc(f32, token_z);
+        errdefer allocator.free(enc_unsel);
+        try store.copyAsF32(try std.fmt.bufPrint(&b, "{s}.encoding_unselected", .{prefix}), enc_unsel);
+
+        const fw = try allocator.alloc(f32, token_z);
+        errdefer allocator.free(fw);
+        try store.copyAsF32(try std.fmt.bufPrint(&b, "{s}.fourier_embedding.proj.weight", .{prefix}), fw);
+
+        const fb = try allocator.alloc(f32, token_z);
+        errdefer allocator.free(fb);
+        try store.copyAsF32(try std.fmt.bufPrint(&b, "{s}.fourier_embedding.proj.bias", .{prefix}), fb);
+
+        const ew = try allocator.alloc(f32, @as(usize, token_z) * 132);
+        errdefer allocator.free(ew);
+        try store.copyAsF32(try std.fmt.bufPrint(&b, "{s}.encoder.weight", .{prefix}), ew);
+
+        const eb = try allocator.alloc(f32, token_z);
+        errdefer allocator.free(eb);
+        try store.copyAsF32(try std.fmt.bufPrint(&b, "{s}.encoder.bias", .{prefix}), eb);
+
+        return .{
+            .allocator = allocator,
+            .encoding_unspecified = enc_unspec,
+            .encoding_unselected = enc_unsel,
+            .fourier_w = fw,
+            .fourier_b = fb,
+            .encoder_w = ew,
+            .encoder_b = eb,
+        };
+    }
+
+    fn deinit(self: ContactCondWeights) void {
+        self.allocator.free(self.encoding_unspecified);
+        self.allocator.free(self.encoding_unselected);
+        self.allocator.free(self.fourier_w);
+        self.allocator.free(self.fourier_b);
+        self.allocator.free(self.encoder_w);
+        self.allocator.free(self.encoder_b);
+    }
+
+    /// Exact Boltz-2 `ContactConditioning.forward` (`trunkv2.py:21-65`, `cutoff_min=4.0, cutoff_max=20.0`).
+    /// Categories: 0=UNSPECIFIED, 1=UNSELECTED, 2=POCKET>BINDER, 3=BINDER>POCKET, 4=CONTACT.
+    fn buildPairTensor(self: *const ContactCondWeights, eng: *gpu.Engine, T: u32, cat: []const u8, thresh: []const f32) !metal.Buffer {
+        const tt: usize = @as(usize, T) * T;
+        const buf = try eng.allocF32(tt * token_z);
+        errdefer buf.deinit();
+        const out = buf.slice(f32);
+
+        const cutoff_min: f32 = 4.0;
+        const cutoff_max: f32 = 20.0;
+        const inv_span: f32 = 1.0 / (cutoff_max - cutoff_min);
+        var cc_feat: [132]f32 = undefined;
+
+        for (0..tt) |idx| {
+            const dst = out[idx * token_z ..][0..token_z];
+            const c = cat[idx];
+            if (c == 0) {
+                @memcpy(dst, self.encoding_unspecified);
+            } else if (c == 1) {
+                @memcpy(dst, self.encoding_unselected);
+            } else {
+                const t_norm = (thresh[idx] - cutoff_min) * inv_span;
+                cc_feat[0] = if (c == 2) 1.0 else 0.0; // POCKET>BINDER
+                cc_feat[1] = if (c == 3) 1.0 else 0.0; // BINDER>POCKET
+                cc_feat[2] = if (c == 4) 1.0 else 0.0; // CONTACT
+                cc_feat[3] = t_norm;
+                for (0..token_z) |k| {
+                    cc_feat[4 + k] = @cos(2.0 * std.math.pi * (t_norm * self.fourier_w[k] + self.fourier_b[k]));
+                }
+                for (0..token_z) |o| {
+                    var sum: f32 = self.encoder_b[o];
+                    const wrow = self.encoder_w[o * 132 ..][0..132];
+                    for (0..132) |j| sum += wrow[j] * cc_feat[j];
+                    dst[o] = sum;
+                }
+            }
+        }
+        return buf;
+    }
+};
+
 pub const Boltz2Input = struct {
     allocator: Allocator,
     n_chains: u32,
@@ -615,8 +723,13 @@ pub const Boltz2Input = struct {
     rel_pos_feats_buf: metal.Buffer, // [T*T, 139]
     msa_feats_buf: metal.Buffer, // [S*T, 36] ([msa_oh(33), has_del(1), del_val(1), paired(1)])
     msa_mask_buf: metal.Buffer, // [S*T]
+    // Optional native Boltz-2 ContactConditioning (pocket & contact constraints)
+    contact_cat: ?[]u8 = null, // [T*T]: 0=UNSPECIFIED, 1=UNSELECTED, 2=POCKET>BINDER, 3=BINDER>POCKET, 4=CONTACT
+    contact_thresh: ?[]f32 = null, // [T*T]: max_distance in Angstroms
 
     pub fn deinit(self: *Boltz2Input) void {
+        if (self.contact_cat) |cc| self.allocator.free(cc);
+        if (self.contact_thresh) |ct| self.allocator.free(ct);
         self.allocator.free(self.residue_index);
         self.allocator.free(self.asym_id);
         self.allocator.free(self.entity_id);
@@ -647,6 +760,51 @@ pub const Boltz2Input = struct {
         self.msa_feats_buf.deinit();
         self.msa_mask_buf.deinit();
         self.* = undefined;
+    }
+
+    /// Configure native Boltz-2 `ContactConditioning` (`POCKET>BINDER`, `BINDER>POCKET`, `CONTACT`)
+    /// matching `boltz/data/feature/featurizerv2.py:710-765`.
+    pub fn setContactConditioning(
+        self: *Boltz2Input,
+        pockets: []const PocketCondition,
+        contacts: []const ContactCondition,
+    ) !void {
+        if (pockets.len == 0 and contacts.len == 0) return;
+        const T: usize = self.n_tokens;
+        const tt = T * T;
+        if (self.contact_cat) |old| self.allocator.free(old);
+        if (self.contact_thresh) |old| self.allocator.free(old);
+
+        const cat = try self.allocator.alloc(u8, tt);
+        errdefer self.allocator.free(cat);
+        const thresh = try self.allocator.alloc(f32, tt);
+        errdefer self.allocator.free(thresh);
+        // Official Boltz-2 initializes all pairs to UNSELECTED (1) when pocket/contact constraints are active
+        @memset(cat, 1);
+        @memset(thresh, 0.0);
+
+        for (pockets) |pk| {
+            for (0..T) |bi| {
+                if (self.asym_id[bi] != pk.binder_asym) continue;
+                for (pk.pocket_tokens) |pi| {
+                    if (pi >= T) continue;
+                    cat[bi * T + pi] = 3; // BINDER>POCKET
+                    cat[pi * T + bi] = 2; // POCKET>BINDER
+                    thresh[bi * T + pi] = pk.max_distance;
+                    thresh[pi * T + bi] = pk.max_distance;
+                }
+            }
+        }
+        for (contacts) |ct| {
+            if (ct.tok1 < T and ct.tok2 < T) {
+                cat[@as(usize, ct.tok1) * T + ct.tok2] = 4; // CONTACT
+                cat[@as(usize, ct.tok2) * T + ct.tok1] = 4; // CONTACT
+                thresh[@as(usize, ct.tok1) * T + ct.tok2] = ct.max_distance;
+                thresh[@as(usize, ct.tok2) * T + ct.tok1] = ct.max_distance;
+            }
+        }
+        self.contact_cat = cat;
+        self.contact_thresh = thresh;
     }
 
     pub fn build(
@@ -1487,6 +1645,7 @@ pub const Boltz2 = struct {
     token_bonds_lin: gpu.Linear, // [128, 1]
     token_bonds_type: metal.Buffer, // [7, 128]
     contact_unspecified: metal.Buffer, // [128]
+    contact_cond: ContactCondWeights,
     s_norm: pf.LayerNorm,
     z_norm: pf.LayerNorm,
     s_recycle: gpu.Linear,
@@ -1539,6 +1698,7 @@ pub const Boltz2 = struct {
     conf_token_bonds_lin: gpu.Linear, // [128, 1]
     conf_token_bonds_type: metal.Buffer, // [7, 128]
     conf_contact_unspecified: metal.Buffer, // [128]
+    conf_contact_cond: ContactCondWeights,
     conf_s_to_z: gpu.Linear,
     conf_s_to_z_t: gpu.Linear,
     conf_s_to_z_p1: gpu.Linear,
@@ -1599,6 +1759,7 @@ pub const Boltz2 = struct {
         const token_bonds_lin = try eng.loadLinear(store, "token_bonds", false, false);
         const token_bonds_type = try eng.loadF32(store, "token_bonds_type.weight");
         const contact_unspecified = try eng.loadF32(store, "contact_conditioning.encoding_unspecified");
+        const contact_cond = try ContactCondWeights.load(allocator, store, "contact_conditioning");
 
         const s_norm = try pf.LayerNorm.load(eng, store, "s_norm", true, true);
         const z_norm = try pf.LayerNorm.load(eng, store, "z_norm", true, true);
@@ -1698,6 +1859,7 @@ pub const Boltz2 = struct {
         const conf_token_bonds_lin = try eng.loadLinear(store, "confidence_module.token_bonds", false, false);
         const conf_token_bonds_type = try eng.loadF32(store, "confidence_module.token_bonds_type.weight");
         const conf_contact_unspecified = try eng.loadF32(store, "confidence_module.contact_conditioning.encoding_unspecified");
+        const conf_contact_cond = try ContactCondWeights.load(allocator, store, "confidence_module.contact_conditioning");
         const conf_s_to_z = try eng.loadLinear(store, "confidence_module.s_to_z", false, prefer_bf16);
         const conf_s_to_z_t = try eng.loadLinear(store, "confidence_module.s_to_z_transpose", false, prefer_bf16);
         const conf_s_to_z_p1 = try eng.loadLinear(store, "confidence_module.s_to_z_prod_in1", false, prefer_bf16);
@@ -1732,6 +1894,7 @@ pub const Boltz2 = struct {
             .token_bonds_lin = token_bonds_lin,
             .token_bonds_type = token_bonds_type,
             .contact_unspecified = contact_unspecified,
+            .contact_cond = contact_cond,
             .s_norm = s_norm,
             .z_norm = z_norm,
             .s_recycle = s_recycle,
@@ -1774,6 +1937,7 @@ pub const Boltz2 = struct {
             .conf_token_bonds_lin = conf_token_bonds_lin,
             .conf_token_bonds_type = conf_token_bonds_type,
             .conf_contact_unspecified = conf_contact_unspecified,
+            .conf_contact_cond = conf_contact_cond,
             .conf_s_to_z = conf_s_to_z,
             .conf_s_to_z_t = conf_s_to_z_t,
             .conf_s_to_z_p1 = conf_s_to_z_p1,
@@ -1806,6 +1970,7 @@ pub const Boltz2 = struct {
         self.token_bonds_lin.deinit();
         self.token_bonds_type.deinit();
         self.contact_unspecified.deinit();
+        self.contact_cond.deinit();
         self.s_norm.deinit();
         self.z_norm.deinit();
         self.s_recycle.deinit();
@@ -1854,6 +2019,7 @@ pub const Boltz2 = struct {
         self.conf_token_bonds_lin.deinit();
         self.conf_token_bonds_type.deinit();
         self.conf_contact_unspecified.deinit();
+        self.conf_contact_cond.deinit();
         self.conf_s_to_z.deinit();
         self.conf_s_to_z_t.deinit();
         self.conf_s_to_z_p1.deinit();
@@ -2082,7 +2248,14 @@ pub const Boltz2 = struct {
             eng.pairOuterAddPair(&enc, z_init, z1, z2, T, token_z);
             eng.gemmNT(&enc, inp.token_bonds_buf, self.token_bonds_lin.w, null, z_init, TT, token_z, 1, true);
             eng.pairAddEmbed(&enc, z_init, self.token_bonds_type, inp.type_bonds_buf, T, token_z);
-            eng.pairAddConst(&enc, z_init, self.contact_unspecified, T, token_z);
+            var cc_buf_opt: ?metal.Buffer = null;
+            defer if (cc_buf_opt) |b| b.deinit();
+            if (inp.contact_cat) |cat| {
+                cc_buf_opt = try self.contact_cond.buildPairTensor(eng, T, cat, inp.contact_thresh.?);
+                eng.addScaled(&enc, z_init, cc_buf_opt.?, TT * token_z, 1.0);
+            } else {
+                eng.pairAddConst(&enc, z_init, self.contact_unspecified, T, token_z);
+            }
 
             enc.end();
             cb.commit();
@@ -2768,7 +2941,14 @@ pub const Boltz2 = struct {
             eng.gemmNT(&enc, inp.rel_pos_feats_buf, self.conf_rel_pos_lin.w, null, z_c, TT, token_z, 139, true);
             eng.gemmNT(&enc, inp.token_bonds_buf, self.conf_token_bonds_lin.w, null, z_c, TT, token_z, 1, true);
             eng.pairAddEmbed(&enc, z_c, self.conf_token_bonds_type, inp.type_bonds_buf, T, token_z);
-            eng.pairAddConst(&enc, z_c, self.conf_contact_unspecified, T, token_z);
+            var conf_cc_opt: ?metal.Buffer = null;
+            defer if (conf_cc_opt) |b| b.deinit();
+            if (inp.contact_cat) |cat| {
+                conf_cc_opt = try self.conf_contact_cond.buildPairTensor(eng, T, cat, inp.contact_thresh.?);
+                eng.addScaled(&enc, z_c, conf_cc_opt.?, TT * token_z, 1.0);
+            } else {
+                eng.pairAddConst(&enc, z_c, self.conf_contact_unspecified, T, token_z);
+            }
 
             eng.linear(&enc, s_in_n, self.conf_s_to_z, s2z_1, T);
             eng.linear(&enc, s_in_n, self.conf_s_to_z_t, s2z_2, T);

@@ -1000,10 +1000,17 @@ pub const Af2Result = struct {
     lis: f32 = 0.0,
     ranking_score: f32,
     has_tm: bool,
+    // Optional captured Evoformer embeddings (`--save-emb` / `--embed-only`)
+    single_emb: ?[]f32 = null, // [L, 384]
+    pair_emb: ?[]f32 = null, // [L, L, 128]
+    msa_first_emb: ?[]f32 = null, // [L, 256]
 
     pub fn deinit(self: *Af2Result) void {
         self.allocator.free(self.pos37);
         self.allocator.free(self.plddt);
+        if (self.single_emb) |e| self.allocator.free(e);
+        if (self.pair_emb) |e| self.allocator.free(e);
+        if (self.msa_first_emb) |e| self.allocator.free(e);
         self.* = undefined;
     }
 };
@@ -1171,6 +1178,19 @@ pub const AlphaFold2 = struct {
         recycles: u32,
         oracle_dir: ?[]const u8,
         io: ?std.Io,
+    ) !Af2Result {
+        return self.predictWithOptions(inp, recycles, oracle_dir, io, false, false, false);
+    }
+
+    pub fn predictWithOptions(
+        self: *const AlphaFold2,
+        inp: *const Af2Input,
+        recycles: u32,
+        oracle_dir: ?[]const u8,
+        io: ?std.Io,
+        capture_embeddings: bool,
+        include_pair: bool,
+        embed_only: bool,
     ) !Af2Result {
         const eng = self.eng;
         const L = inp.L;
@@ -1434,6 +1454,15 @@ pub const AlphaFold2 = struct {
             }
 
             // ---- Stage D: Single projection + Structure Module + Heads ----
+            if (embed_only and pass + 1 == passes) {
+                const cb = try eng.dev.commandBuffer(&eng.diag);
+                const enc = try cb.encoder(&eng.diag);
+                eng.linear(&enc, m_buf, self.single_proj, single_buf, L); // reads first L rows (m[0])
+                enc.end();
+                cb.commit();
+                try cb.wait(&eng.diag);
+                continue;
+            }
             {
                 const cb = try eng.dev.commandBuffer(&eng.diag);
                 const enc = try cb.encoder(&eng.diag);
@@ -1572,7 +1601,7 @@ pub const AlphaFold2 = struct {
         var pdockq_v: f32 = 0.0;
         var pdockq2_v: f32 = 0.0;
         var lis_v: f32 = 0.0;
-        if (self.has_tm and inp.n_chains > 1) {
+        if (!embed_only and self.has_tm and inp.n_chains > 1) {
             const lu: usize = L;
             const pae_mat = try self.allocator.alloc(f32, lu * lu);
             defer self.allocator.free(pae_mat);
@@ -1639,6 +1668,20 @@ pub const AlphaFold2 = struct {
         else
             mean_plddt / 100.0;
 
+        var single_emb_out: ?[]f32 = null;
+        errdefer if (single_emb_out) |e| self.allocator.free(e);
+        var pair_emb_out: ?[]f32 = null;
+        errdefer if (pair_emb_out) |e| self.allocator.free(e);
+        var msa_first_out: ?[]f32 = null;
+        errdefer if (msa_first_out) |e| self.allocator.free(e);
+        if (capture_embeddings or embed_only) {
+            single_emb_out = try self.allocator.dupe(f32, single_buf.slice(f32)[0 .. @as(usize, L) * 384]);
+            msa_first_out = try self.allocator.dupe(f32, m_buf.slice(f32)[0 .. @as(usize, L) * 256]);
+            if (include_pair) {
+                pair_emb_out = try self.allocator.dupe(f32, z_buf.slice(f32)[0 .. @as(usize, LL) * 128]);
+            }
+        }
+
         return .{
             .allocator = self.allocator,
             .L = L,
@@ -1653,6 +1696,9 @@ pub const AlphaFold2 = struct {
             .lis = lis_v,
             .ranking_score = ranking_score,
             .has_tm = self.has_tm,
+            .single_emb = single_emb_out,
+            .pair_emb = pair_emb_out,
+            .msa_first_emb = msa_first_out,
         };
     }
 };

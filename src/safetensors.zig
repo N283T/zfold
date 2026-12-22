@@ -568,6 +568,225 @@ pub const Store = struct {
     }
 };
 
+pub const WriteEntry = struct {
+    name: []const u8,
+    dtype: DType = .f32,
+    shape: []const usize,
+    f32_data: []const f32,
+};
+
+pub const MetaKV = struct {
+    key: []const u8,
+    val: []const u8,
+};
+
+fn f32ToBf16Bits(v: f32) u16 {
+    const bits: u32 = @bitCast(v);
+    // Round-to-nearest-even (preserving NaN)
+    if ((bits & 0x7fffffff) > 0x7f800000) return @truncate((bits >> 16) | 0x0040);
+    const lsb: u32 = (bits >> 16) & 1;
+    const rounded = bits +% (0x7fff + lsb);
+    return @truncate(rounded >> 16);
+}
+
+fn dtypeTag(dt: DType) []const u8 {
+    return switch (dt) {
+        .f32 => "F32",
+        .bf16 => "BF16",
+        .f16 => "F16",
+        .i32 => "I32",
+        .i64 => "I64",
+        .i8 => "I8",
+        .u8 => "U8",
+        .bool_ => "BOOL",
+    };
+}
+
+fn appendJsonEscaped(allocator: Allocator, list: *std.ArrayList(u8), s: []const u8) !void {
+    try list.append(allocator, '"');
+    for (s) |c| {
+        switch (c) {
+            '"' => try list.appendSlice(allocator, "\\\""),
+            '\\' => try list.appendSlice(allocator, "\\\\"),
+            '\n' => try list.appendSlice(allocator, "\\n"),
+            '\r' => try list.appendSlice(allocator, "\\r"),
+            '\t' => try list.appendSlice(allocator, "\\t"),
+            else => try list.append(allocator, c),
+        }
+    }
+    try list.append(allocator, '"');
+}
+
+/// Write a standard SafeTensors file (`.safetensors`) readable by Python `safetensors`, PyTorch,
+/// NumPy, and `zfold.safetensors.Store.open`. Supports `F32`, `BF16`, and `F16` output dtypes.
+pub fn writeFile(
+    allocator: Allocator,
+    io: std.Io,
+    path: []const u8,
+    entries: []const WriteEntry,
+    metadata: []const MetaKV,
+) !void {
+    // Build UTF-8 JSON header
+    var hdr: std.ArrayList(u8) = .empty;
+    defer hdr.deinit(allocator);
+    try hdr.append(allocator, '{');
+
+    var need_comma = false;
+    if (metadata.len > 0) {
+        try hdr.appendSlice(allocator, "\"__metadata__\":{");
+        for (metadata, 0..) |kv, mi| {
+            if (mi > 0) try hdr.append(allocator, ',');
+            try appendJsonEscaped(allocator, &hdr, kv.key);
+            try hdr.append(allocator, ':');
+            try appendJsonEscaped(allocator, &hdr, kv.val);
+        }
+        try hdr.append(allocator, '}');
+        need_comma = true;
+    }
+
+    var cursor: usize = 0;
+    for (entries) |e| {
+        var numel: usize = 1;
+        for (e.shape) |d| numel *= d;
+        if (numel != e.f32_data.len) return error.ShapeMismatch;
+        const elem_bytes = e.dtype.byteSize();
+        const byte_len = numel * elem_bytes;
+        const start_off = cursor;
+        const end_off = cursor + byte_len;
+        cursor = end_off;
+
+        if (need_comma) try hdr.append(allocator, ',');
+        need_comma = true;
+        try appendJsonEscaped(allocator, &hdr, e.name);
+        try hdr.appendSlice(allocator, ":{\"dtype\":\"");
+        try hdr.appendSlice(allocator, dtypeTag(e.dtype));
+        try hdr.appendSlice(allocator, "\",\"shape\":[");
+        var num_buf: [32]u8 = undefined;
+        for (e.shape, 0..) |d, si| {
+            if (si > 0) try hdr.append(allocator, ',');
+            const ds = try std.fmt.bufPrint(&num_buf, "{d}", .{d});
+            try hdr.appendSlice(allocator, ds);
+        }
+        try hdr.appendSlice(allocator, "],\"data_offsets\":[");
+        try hdr.appendSlice(allocator, try std.fmt.bufPrint(&num_buf, "{d}", .{start_off}));
+        try hdr.append(allocator, ',');
+        try hdr.appendSlice(allocator, try std.fmt.bufPrint(&num_buf, "{d}", .{end_off}));
+        try hdr.appendSlice(allocator, "]}");
+    }
+    try hdr.append(allocator, '}');
+
+    // Pad header with trailing spaces to 8-byte alignment (matches official HuggingFace writer)
+    while (hdr.items.len % 8 != 0) try hdr.append(allocator, ' ');
+
+    if (std.fs.path.dirname(path)) |parent| {
+        if (parent.len > 0) std.Io.Dir.cwd().createDirPath(io, parent) catch {};
+    }
+    const file = try std.Io.Dir.cwd().createFile(io, path, .{});
+    defer file.close(io);
+
+    var file_off: u64 = 0;
+    var hdr_len_bytes: [8]u8 = undefined;
+    std.mem.writeInt(u64, &hdr_len_bytes, hdr.items.len, .little);
+    try file.writePositionalAll(io, &hdr_len_bytes, file_off);
+    file_off += 8;
+    try file.writePositionalAll(io, hdr.items, file_off);
+    file_off += hdr.items.len;
+
+    // Stream tensor payloads in chunks using explicit positional offsets
+    var chunk_buf: [64 * 1024]u8 = undefined;
+    for (entries) |e| {
+        switch (e.dtype) {
+            .f32 => {
+                const bytes = std.mem.sliceAsBytes(e.f32_data);
+                try file.writePositionalAll(io, bytes, file_off);
+                file_off += bytes.len;
+            },
+            .bf16 => {
+                var idx: usize = 0;
+                const max_chunk: usize = chunk_buf.len / 2;
+                while (idx < e.f32_data.len) {
+                    const n: usize = @min(e.f32_data.len - idx, max_chunk);
+                    for (0..n) |k| {
+                        std.mem.writeInt(u16, chunk_buf[k * 2 ..][0..2], f32ToBf16Bits(e.f32_data[idx + k]), .little);
+                    }
+                    const slice = chunk_buf[0 .. n * 2];
+                    try file.writePositionalAll(io, slice, file_off);
+                    file_off += slice.len;
+                    idx += n;
+                }
+            },
+            .f16 => {
+                var idx: usize = 0;
+                const max_chunk: usize = chunk_buf.len / 2;
+                while (idx < e.f32_data.len) {
+                    const n: usize = @min(e.f32_data.len - idx, max_chunk);
+                    for (0..n) |k| {
+                        const h: f16 = @floatCast(e.f32_data[idx + k]);
+                        std.mem.writeInt(u16, chunk_buf[k * 2 ..][0..2], @bitCast(h), .little);
+                    }
+                    const slice = chunk_buf[0 .. n * 2];
+                    try file.writePositionalAll(io, slice, file_off);
+                    file_off += slice.len;
+                    idx += n;
+                }
+            },
+            else => return error.UnsupportedWriteDType,
+        }
+    }
+}
+
+test "safetensors writeFile + Store.open round-trip F32, BF16, F16 (multi-chunk)" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
+    defer allocator.free(dir_path);
+    const out_path = try std.fs.path.join(allocator, &.{ dir_path, "emb_out.safetensors" });
+    defer allocator.free(out_path);
+
+    // 70,000 BF16 elements (> 128 KiB, spans multiple 64 KiB chunks!)
+    const big = try allocator.alloc(f32, 70_000);
+    defer allocator.free(big);
+    for (big, 0..) |*v, i| v.* = @as(f32, @floatFromInt(@as(i32, @intCast(i % 100)) - 50)) * 0.25;
+
+    const s_data = [_]f32{ 1.25, -0.5, 3.0, 4.5, -2.0, 0.75 };
+    const h_data = [_]f32{ 0.25, -3.5 };
+    const s_shape = [_]usize{ 2, 3 };
+    const big_shape = [_]usize{ 700, 100 };
+    const h_shape = [_]usize{2};
+
+    try writeFile(
+        allocator,
+        std.testing.io,
+        out_path,
+        &.{
+            .{ .name = "s_trunk", .dtype = .f32, .shape = &s_shape, .f32_data = &s_data },
+            .{ .name = "z_trunk", .dtype = .bf16, .shape = &big_shape, .f32_data = big },
+            .{ .name = "s_pooled", .dtype = .f16, .shape = &h_shape, .f32_data = &h_data },
+        },
+        &.{
+            .{ .key = "model", .val = "af3" },
+            .{ .key = "n_tokens", .val = "2" },
+        },
+    );
+
+    var store = try Store.open(allocator, out_path);
+    defer store.deinit();
+
+    var s_out: [6]f32 = undefined;
+    const big_out = try allocator.alloc(f32, 70_000);
+    defer allocator.free(big_out);
+    var h_out: [2]f32 = undefined;
+    try store.copyAsF32("s_trunk", &s_out);
+    try store.copyAsF32("z_trunk", big_out);
+    try store.copyAsF32("s_pooled", &h_out);
+
+    for (s_data, s_out) |a, b| try std.testing.expectApproxEqAbs(a, b, 1e-6);
+    for (big, big_out) |a, b| try std.testing.expectApproxEqAbs(a, b, 1e-2);
+    for (h_data, h_out) |a, b| try std.testing.expectApproxEqAbs(a, b, 1e-3);
+}
+
 test "safetensors round-trip F32 and BF16" {
     const allocator = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
