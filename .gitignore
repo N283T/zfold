@@ -5,4 +5,6 @@ zig-pkg/
 *.pdb
 *.npy
 *.bin
+__pycache__/
+*.pyc
 .DS_Store
