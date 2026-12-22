@@ -121,7 +121,8 @@ pub const Store = struct {
         }
         var it = dir.iterate();
         while (try it.next(io)) |entry| {
-            if (entry.kind == .file and std.mem.endsWith(u8, entry.name, ".safetensors")) {
+            if ((entry.kind == .file or entry.kind == .sym_link) and std.mem.endsWith(u8, entry.name, ".safetensors")) {
+                if (std.mem.eql(u8, entry.name, "confidence.safetensors")) continue;
                 try shard_names.append(allocator, try allocator.dupe(u8, entry.name));
             }
         }
@@ -219,9 +220,7 @@ pub const Store = struct {
         const raw = self.rawBytes(info);
         switch (info.dtype) {
             .f32 => {
-                const src = std.mem.bytesAsSlice(f32, @as([]align(1) const u8, raw));
-                for (dst, 0..) |*d, i| d.* = @bitCast(std.mem.readInt(u32, raw[i * 4 ..][0..4], .little));
-                _ = src;
+                @memcpy(std.mem.sliceAsBytes(dst), raw);
             },
             .bf16 => {
                 for (dst, 0..) |*d, i| {
@@ -247,15 +246,25 @@ pub const Store = struct {
         const raw = self.rawBytes(info);
         switch (info.dtype) {
             .bf16 => {
-                for (dst, 0..) |*d, i| d.* = std.mem.readInt(u16, raw[i * 2 ..][0..2], .little);
+                @memcpy(std.mem.sliceAsBytes(dst), raw);
             },
             .f32 => {
-                for (dst, 0..) |*d, i| {
+                var i: usize = 0;
+                while (i + 8 <= n) : (i += 8) {
+                    var v: @Vector(8, u32) = undefined;
+                    inline for (0..8) |lane| {
+                        v[lane] = std.mem.readInt(u32, raw[(i + lane) * 4 ..][0..4], .little);
+                    }
+                    const lsb = (v >> @splat(16)) & @as(@Vector(8, u32), @splat(1));
+                    const rounded = v +% @as(@Vector(8, u32), @splat(0x7FFF)) +% lsb;
+                    const out_v: @Vector(8, u16) = @intCast(rounded >> @splat(16));
+                    dst[i..][0..8].* = out_v;
+                }
+                while (i < n) : (i += 1) {
                     const bits = std.mem.readInt(u32, raw[i * 4 ..][0..4], .little);
-                    // Round-to-nearest-even F32 -> BF16
                     const lsb = (bits >> 16) & 1;
                     const rounded = bits +% 0x7FFF +% lsb;
-                    d.* = @intCast(rounded >> 16);
+                    dst[i] = @intCast(rounded >> 16);
                 }
             },
             else => return error.UnsupportedDType,

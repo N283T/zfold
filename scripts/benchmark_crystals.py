@@ -116,6 +116,13 @@ def kabsch_metrics(pred: np.ndarray, ref: np.ndarray):
 
 
 def main():
+    import argparse
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--model", default="155m")
+    ap.add_argument("--confidence", action="store_true")
+    ap.add_argument("--num-samples", type=int, default=1)
+    args = ap.parse_args()
+
     zfold = Path("./zig-out/bin/zfold")
     pdb_root = Path(os.path.expanduser("~/pdb/data/structures/divided/mmCIF"))
     fix_root = Path("/Users/n283t/ghq/github.com/sokrypton/colabfold-cuda/fixtures")
@@ -129,6 +136,7 @@ def main():
         ("1BRS (Barnase-Barstar)", fix_root / "1brs-crystal.pdb", ["C", "F"], "pdb"),
     ]
 
+    print(f"Model: SimpleFold2-{args.model} (samples={args.num_samples}, confidence={args.confidence})")
     print(f"{'Target':<24} {'Len':>5} {'Chains':>6} {'Ca RMSD':>9} {'TM-score':>9} {'Wall (s)':>9}")
     print("-" * 68)
     with tempfile.TemporaryDirectory() as td:
@@ -140,15 +148,19 @@ def main():
             seq_spec, ref_ca = read_cif_ca(path, chains) if fmt == "cif" else read_pdb_ca(path, chains)
             out_cif = td / f"{name.split()[0].lower()}.cif"
             t0 = time.perf_counter()
-            subprocess.run(
-                [str(zfold), "--sequence", seq_spec, "-o", str(out_cif), "--bf16", "--steps", "200", "--seed", "42", "--quiet"],
-                check=True,
-            )
+            cmd = [
+                str(zfold), "--sequence", seq_spec, "-o", str(out_cif),
+                "--model", args.model, "--bf16", "--steps", "200", "--seed", "42",
+                "--num-samples", str(args.num_samples), "--quiet",
+            ]
+            if args.confidence:
+                cmd.append("--confidence")
+            subprocess.run(cmd, check=True)
             dt = time.perf_counter() - t0
             out_chains = [chr(ord("A") + i) for i in range(len(chains))]
             _, pred_ca = read_cif_ca(out_cif, out_chains)
             rmsd, tm = kabsch_metrics(pred_ca, ref_ca)
-            print(f"{name:<24} {len(ref_ca):>5} {len(chains):>6} {rmsd:>8.2f}A {tm:>9.4f} {dt:>8.2f}s")
+            print(f"{name:<24} {len(ref_ca):>5} {len(chains):>6} {rmsd:>8.2f}A {tm:>9.4f} {dt:>8.2f}s", flush=True)
 
 
 if __name__ == "__main__":

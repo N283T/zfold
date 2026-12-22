@@ -68,7 +68,7 @@ pub const Block = struct {
     num_heads: u32,
     head_dim: u32,
 
-    fn load(eng: *gpu.Engine, store: *const st.Store, prefix: []const u8, has_adaln: bool, prefer_bf16: bool) !Block {
+    pub fn load(eng: *gpu.Engine, store: *const st.Store, prefix: []const u8, has_adaln: bool, prefer_bf16: bool) !Block {
         var b1: [256]u8 = undefined;
         var b2: [256]u8 = undefined;
 
@@ -139,7 +139,7 @@ pub const Block = struct {
         };
     }
 
-    fn deinit(self: Block) void {
+    pub fn deinit(self: Block) void {
         self.qkv.deinit();
         self.proj.deinit();
         self.q_norm.deinit();
@@ -401,7 +401,7 @@ pub const Model = struct {
     }
 
     /// Build 4D `NDimRoPE` cos/sin tables `[S, head_dim / 2]` matching `NDimRoPE.rotation`.
-    fn buildNDimRoPE(eng: *gpu.Engine, pos: []const f32, S: u32, head_dim: u32, bases: [4]f32) !struct { cos: metal.Buffer, sin: metal.Buffer } {
+    pub fn buildNDimRoPE(eng: *gpu.Engine, pos: []const f32, S: u32, head_dim: u32, bases: [4]f32) !struct { cos: metal.Buffer, sin: metal.Buffer } {
         const num_axes: usize = 4;
         const dims_per_axis: usize = head_dim / num_axes;
         const pairs_per_axis: usize = dims_per_axis / 2;
@@ -436,8 +436,8 @@ pub const Model = struct {
         return .{ .cos = cos_b, .sin = sin_b };
     }
 
-    /// Encode one TransformerBlock or DiTBlock onto `enc`.
-    fn runBlock(
+    /// Encode one TransformerBlock or DiTBlock onto `enc` (with optional additive pair bias `[L, L, H]`).
+    pub fn runBlockBiased(
         eng: *const gpu.Engine,
         enc: *const metal.Encoder,
         blk: Block,
@@ -445,6 +445,7 @@ pub const Model = struct {
         c_emb: ?metal.Buffer, // [1, D] (for DiTBlock)
         cos_tab: metal.Buffer,
         sin_tab: metal.Buffer,
+        attn_bias: ?metal.Buffer, // optional [L, L, H] additive float bias (ConfidenceHead)
         L: u32,
         n_queries: u32,
         n_keys: u32,
@@ -484,7 +485,11 @@ pub const Model = struct {
         // SimpleFold2 QK-norm: per-head RMSNorm with eps=1e-8 OUTSIDE sqrt!
         eng.rmsNorm(enc, q, blk.q_norm, q, L * H, Dh, qk_rms_eps, true);
         eng.rmsNorm(enc, k, blk.k_norm, k, L * H, Dh, qk_rms_eps, true);
-        eng.sdpa(enc, q, k, v, null, attn_out, L, H, H, Dh, n_queries, n_keys);
+        if (attn_bias) |bias_buf| {
+            eng.sdpaEx(enc, q, k, v, .f32_bias, bias_buf, attn_out, L, H, H, Dh, n_queries, n_keys);
+        } else {
+            eng.sdpa(enc, q, k, v, null, attn_out, L, H, H, Dh, n_queries, n_keys);
+        }
         eng.linear(enc, attn_out, blk.proj, h, L);
 
         if (blk.ada_ln != null) {
@@ -509,6 +514,31 @@ pub const Model = struct {
         } else {
             eng.addScaled(enc, x, h, L * D, 1.0);
         }
+    }
+
+    fn runBlock(
+        eng: *const gpu.Engine,
+        enc: *const metal.Encoder,
+        blk: Block,
+        x: metal.Buffer,
+        c_emb: ?metal.Buffer,
+        cos_tab: metal.Buffer,
+        sin_tab: metal.Buffer,
+        L: u32,
+        n_queries: u32,
+        n_keys: u32,
+        c_silu: metal.Buffer,
+        mod6: metal.Buffer,
+        h: metal.Buffer,
+        qkv: metal.Buffer,
+        q: metal.Buffer,
+        k: metal.Buffer,
+        v: metal.Buffer,
+        attn_out: metal.Buffer,
+        mlp1: metal.Buffer,
+        mlp3: metal.Buffer,
+    ) void {
+        runBlockBiased(eng, enc, blk, x, c_emb, cos_tab, sin_tab, null, L, n_queries, n_keys, c_silu, mod6, h, qkv, q, k, v, attn_out, mlp1, mlp3);
     }
 
     pub const SampleOptions = struct {
@@ -584,10 +614,27 @@ pub const Model = struct {
         allocator: Allocator,
         eng: *gpu.Engine,
         pf: *const feat.ProteinFeatures,
-        e1_raw: []const f32, // [M, 31, 1280]
-        esmc_raw: []const f32, // [M, 81, 2560]
+        e1_raw: []const f32,
+        esmc_raw: []const f32,
         opts: SampleOptions,
     ) ![]f32 {
+        const list = try self.sampleMany(allocator, eng, pf, e1_raw, esmc_raw, 1, opts);
+        defer allocator.free(list);
+        return list[0];
+    }
+
+    /// Generate `num_samples` structures (with seeds `opts.seed + 0 .. opts.seed + num_samples - 1`),
+    /// reusing the one-time `encoding_trunk` latent, RoPE tables, and GPU scratch across all samples.
+    pub fn sampleMany(
+        self: *const Model,
+        allocator: Allocator,
+        eng: *gpu.Engine,
+        pf: *const feat.ProteinFeatures,
+        e1_raw: []const f32, // [M, 31, 1280]
+        esmc_raw: []const f32, // [M, 81, 2560]
+        num_samples: usize,
+        opts: SampleOptions,
+    ) ![][]f32 {
         const pool = metal.AutoreleasePool.push();
         defer pool.pop();
 
@@ -776,14 +823,12 @@ pub const Model = struct {
             try cb.wait(&eng.diag);
         }
 
-        // 2. AF3 / EDM Karras Sampling Loop
+        // 2. AF3 / EDM Karras Sampling Loop (repeated for `num_samples` reusing `enc_latent`!)
         const sigmas = try karrasSigmas(allocator, opts.num_steps, opts.s_max, opts.s_min, opts.rho);
         defer allocator.free(sigmas);
         const gamma_min_r: f32 = opts.gamma_min / opts.sigma_data;
 
         const n3 = @as(usize, N) * 3;
-        const x = try allocator.alloc(f32, n3);
-        errdefer allocator.free(x);
         const x_noisy = try allocator.alloc(f32, n3);
         defer allocator.free(x_noisy);
         const x_denoised = try allocator.alloc(f32, n3);
@@ -791,143 +836,403 @@ pub const Model = struct {
         const eps_buf = try allocator.alloc(f32, n3);
         defer allocator.free(eps_buf);
 
-        var prng = std.Random.DefaultPrng.init(opts.seed);
-        const rng = prng.random();
-        if (opts.external_noise) |ext| {
-            @memcpy(eps_buf, ext[0..n3]);
-        } else {
-            fillGaussian(rng, eps_buf);
+        const results = try allocator.alloc([]f32, num_samples);
+        var done_samples: usize = 0;
+        errdefer {
+            for (results[0..done_samples]) |r| allocator.free(r);
+            allocator.free(results);
         }
-        for (x, eps_buf) |*dst, e| dst.* = sigmas[0] * e;
 
-        var has_self_cond = false;
+        for (0..num_samples) |sample_idx| {
+            const x = try allocator.alloc(f32, n3);
+            errdefer allocator.free(x);
 
-        for (0..opts.num_steps) |step_i| {
-            const step_pool = metal.AutoreleasePool.push();
-            defer step_pool.pop();
+            // Reset self-conditioning buffer for each sample so step 0 sees zeros in sc_emb!
+            @memset(sc_cat.slice(f32), 0.0);
 
-            const s_last = sigmas[step_i];
-            const s_next = sigmas[step_i + 1];
-
-            centerCoords(x);
-
-            const gamma: f32 = if (s_next > gamma_min_r) opts.gamma_0 else 0.0;
-            const s_hat: f32 = s_last * (1.0 + gamma);
-            const dvar: f32 = @max(s_hat * s_hat - s_last * s_last, 0.0);
-            const churn_std: f32 = opts.noise_scale * @sqrt(dvar);
-
-            if (opts.external_noise) |ext| {
-                const off = (step_i + 1) * n3;
-                @memcpy(eps_buf, ext[off .. off + n3]);
+            const sample_seed = opts.seed +% sample_idx;
+            var prng = std.Random.DefaultPrng.init(sample_seed);
+            const rng = prng.random();
+            const ext_for_sample: ?[]const f32 = if (sample_idx == 0) opts.external_noise else null;
+            if (ext_for_sample) |ext| {
+                @memcpy(eps_buf, ext[0..n3]);
             } else {
                 fillGaussian(rng, eps_buf);
             }
-            for (x_noisy, x, eps_buf) |*xn, xi, ei| xn.* = xi + churn_std * ei;
+            for (x, eps_buf) |*dst, e| dst.* = sigmas[0] * e;
 
-            // Exact EDM-to-flow change of variables: t = 1/(1 + s_hat), y = t * x_noisy
-            const t_val: f32 = 1.0 / (1.0 + s_hat);
-            const y_dst = y_pos_buf.slice(f32);
-            for (y_dst[0..n3], x_noisy) |*yd, xn| yd.* = t_val * xn;
+            var has_self_cond = false;
 
-            // Fourier-encode scalar t on CPU [2 * num_freqs]
+            for (0..opts.num_steps) |step_i| {
+                const step_pool = metal.AutoreleasePool.push();
+                defer step_pool.pop();
+
+                const s_last = sigmas[step_i];
+                const s_next = sigmas[step_i + 1];
+
+                centerCoords(x);
+
+                const gamma: f32 = if (s_next > gamma_min_r) opts.gamma_0 else 0.0;
+                const s_hat: f32 = s_last * (1.0 + gamma);
+                const dvar: f32 = @max(s_hat * s_hat - s_last * s_last, 0.0);
+                const churn_std: f32 = opts.noise_scale * @sqrt(dvar);
+
+                if (ext_for_sample) |ext| {
+                    const off = (step_i + 1) * n3;
+                    @memcpy(eps_buf, ext[off .. off + n3]);
+                } else {
+                    fillGaussian(rng, eps_buf);
+                }
+                for (x_noisy, x, eps_buf) |*xn, xi, ei| xn.* = xi + churn_std * ei;
+
+                // Exact EDM-to-flow change of variables: t = 1/(1 + s_hat), y = t * x_noisy
+                const t_val: f32 = 1.0 / (1.0 + s_hat);
+                const y_dst = y_pos_buf.slice(f32);
+                for (y_dst[0..n3], x_noisy) |*yd, xn| yd.* = t_val * xn;
+
+                // Fourier-encode scalar t on CPU [2 * num_freqs]
+                const c_in_s = c_time_in.slice(f32);
+                for (0..self.num_freqs) |fi| {
+                    const ang = t_val * self.time_freqs[fi];
+                    c_in_s[fi] = @sin(ang);
+                    c_in_s[self.num_freqs + fi] = @cos(ang);
+                }
+
+                // Submit the entire denoiser forward pass for this step in ONE single Metal command buffer!
+                const cb = try eng.dev.commandBuffer(&eng.diag);
+                const enc = try cb.encoder(&eng.diag);
+
+                // c_emb = time_embedder(t) + length_embedder(log(M))
+                eng.linear(&enc, c_time_in, self.time_mlp_w, c_emb, 1);
+                eng.layerNorm(&enc, c_emb, self.time_mlp_ln_w, self.time_mlp_ln_b, c_emb, 1, D, ln_proj_eps);
+                eng.addScaled(&enc, c_emb, len_emb, D, 1.0);
+
+                // Atom encoder input: fill noised_pos_emb (cols 768..1536) -> atom_input_proj -> down_proj
+                eng.fourierEncode(&enc, y_pos_buf, self.coord_freqs, atom_in_buf, N, 3, self.num_freqs, atom_in_dim, coord_emb_dim);
+                self.atom_input_proj.forward(eng, &enc, atom_in_buf, atom_d_buf, N);
+                self.atom_encoder_down_proj.forward(eng, &enc, atom_d_buf, atom_lat, N);
+                self.atom_encoder_c_proj.forward(eng, &enc, c_emb, c_atom_enc, 1);
+
+                for (self.atom_encoder) |blk| {
+                    runBlock(eng, &enc, blk, atom_lat, c_atom_enc, atom_enc_rope.cos, atom_enc_rope.sin, N, 32, 128, c_silu_buf, mod6_buf, atom_h, atom_qkv, atom_q, atom_k, atom_v, atom_attn, atom_mlp1, atom_mlp3);
+                }
+                self.atom_encoder_up_proj.forward(eng, &enc, atom_lat, atom_skip_buf, N);
+
+                // Pool atoms -> tokens: flow_lat [M, D]
+                eng.poolTokens(&enc, atom_skip_buf, pool_idx_buf, pool_w_buf, flow_lat, M, pf.max_atoms_per_token, D);
+
+                // Self-conditioning concat [flow_lat (D), sc_emb (768)] -> sc_concat_proj -> flow_lat
+                eng.copyCols(&enc, flow_lat, sc_cat, M, D, D, 0, D + coord_emb_dim, 0);
+                if (has_self_cond) {
+                    eng.gatherRows(&enc, sc_pos_buf, rep_u32, sc_rep_pos, M, 3);
+                    eng.fourierEncode(&enc, sc_rep_pos, self.coord_freqs, sc_cat, M, 3, self.num_freqs, D + coord_emb_dim, D);
+                }
+                eng.linear(&enc, sc_cat, self.sc_concat_proj, flow_lat, M);
+
+                // Residue flow trunk: concat [flow_lat, enc_latent] -> flow_latent_project -> flow_trunk
+                eng.copyCols(&enc, flow_lat, flow_cat, M, D, D, 0, 2 * D, 0);
+                eng.copyCols(&enc, enc_latent, flow_cat, M, D, D, 0, 2 * D, D);
+                self.flow_latent_project.forward(eng, &enc, flow_cat, flow_lat, M);
+                for (self.flow_trunk) |blk| {
+                    runBlock(eng, &enc, blk, flow_lat, c_emb, flow_rope.cos, flow_rope.sin, M, 0, 0, c_silu_buf, mod6_buf, tok_h, tok_qkv, tok_q, tok_k, tok_v, tok_attn, tok_mlp1, tok_mlp3);
+                }
+
+                // Ungroup tokens -> atoms + long skip connection -> atom_decoder_down_proj -> atom_decoder
+                eng.gatherRows(&enc, flow_lat, a2t_u32, atom_d_buf, N, D);
+                eng.addScaled(&enc, atom_d_buf, atom_skip_buf, N * D, 1.0);
+                self.atom_decoder_down_proj.forward(eng, &enc, atom_d_buf, atom_lat, N);
+                self.atom_decoder_c_proj.forward(eng, &enc, c_emb, c_atom_dec, 1);
+
+                for (self.atom_decoder) |blk| {
+                    runBlock(eng, &enc, blk, atom_lat, c_atom_dec, atom_dec_rope.cos, atom_dec_rope.sin, N, 32, 128, c_silu_buf, mod6_buf, atom_h, atom_qkv, atom_q, atom_k, atom_v, atom_attn, atom_mlp1, atom_mlp3);
+                }
+
+                // Velocity output module: AdaLNOutputModule(atom_lat, c_emb)
+                eng.copyCols(&enc, c_emb, c_silu_buf, 1, D, D, 0, D, 0);
+                eng.siluInplace(&enc, c_silu_buf, D);
+                eng.linear(&enc, c_silu_buf, self.vel_adaln, mod6_buf, 1);
+                eng.modulateLN(&enc, atom_lat, mod6_buf, atom_h, N, Dd, ln_block_eps, 0, Dd);
+                eng.linear(&enc, atom_h, self.vel_linear, vel_out, N);
+
+                enc.end();
+                cb.commit();
+                try cb.wait(&eng.diag);
+
+                // EDM denoiser update + eta-scaled Euler step on CPU
+                const v_s = vel_out.slice(f32);
+                if (sample_idx == 0 and step_i == 0) {
+                    if (opts.dump_step0_vel) |dump| {
+                        @memcpy(dump[0..n3], v_s[0..n3]);
+                    }
+                }
+                const one_minus_t: f32 = 1.0 - t_val;
+                const step_mult: f32 = opts.step_scale * (s_next - s_hat) / s_hat;
+                for (0..n3) |k| {
+                    const xd = y_dst[k] + one_minus_t * v_s[k];
+                    x_denoised[k] = xd;
+                    x[k] = x_noisy[k] + step_mult * (x_noisy[k] - xd);
+                }
+
+                // Self-conditioning: center x_denoised and feed into next step!
+                centerCoords(x_denoised);
+                @memcpy(sc_pos_buf.slice(f32)[0..n3], x_denoised);
+                has_self_cond = true;
+
+                if (!opts.quiet and num_samples == 1 and ((step_i + 1) % 50 == 0 or step_i + 1 == opts.num_steps)) {
+                    std.debug.print("  sampling step {d}/{d}\n", .{ step_i + 1, opts.num_steps });
+                }
+            }
+
+            // Postprocess: center and scale by sigma_data (16.0 Angstrom)
+            centerCoords(x);
+            for (x) |*v| v.* *= opts.sigma_data;
+            results[sample_idx] = x;
+            done_samples += 1;
+            if (!opts.quiet and num_samples > 1) {
+                std.debug.print("      sample {d}/{d} (seed={d}) done\n", .{ sample_idx + 1, num_samples, sample_seed });
+            }
+        }
+        return results;
+    }
+
+    pub const ConfidenceLatents = struct {
+        allocator: Allocator,
+        s_trunk: []f32, // [M * D]
+        flow_latents: [][]f32, // [K][M * D]
+
+        pub fn deinit(self: *ConfidenceLatents) void {
+            self.allocator.free(self.s_trunk);
+            for (self.flow_latents) |fl| self.allocator.free(fl);
+            self.allocator.free(self.flow_latents);
+            self.* = undefined;
+        }
+    };
+
+    /// Run this SimpleFold2 trunk (typically `simplefold2_confidence`'s 3B trunk) at `t = 1.0`
+    /// with `self_cond_pos = null` on one or more predicted structures (in Angstrom), skipping
+    /// `atom_decoder` and `velocity_module`. Reuses `encoding_latent` (`s_trunk`) across all samples.
+    pub fn forwardConfidenceLatents(
+        self: *const Model,
+        allocator: Allocator,
+        eng: *gpu.Engine,
+        pf: *const feat.ProteinFeatures,
+        e1_raw: []const f32,
+        esmc_raw: []const f32,
+        coords_list: []const []const f32,
+    ) !ConfidenceLatents {
+        const pool = metal.AutoreleasePool.push();
+        defer pool.pop();
+
+        const M = pf.n_tokens;
+        const N = pf.n_atoms;
+        const D = self.hidden_size;
+        const De = self.atom_enc_dim;
+        const coord_emb_dim: u32 = 3 * 2 * self.num_freqs;
+        const idx_emb_dim: u32 = 2 * self.num_freqs;
+        const atom_in_dim: u32 = self.atom_input_proj.proj.in_dim;
+        const res_in_dim: u32 = self.residue_input_proj.proj.in_dim;
+
+        const e1_mix = try mixAndNormPlm(allocator, e1_raw, self.esm_combine_e1, M, e1.out_layers, e1.hidden_size);
+        defer allocator.free(e1_mix);
+        const esmc_mix = try mixAndNormPlm(allocator, esmc_raw, self.esm_combine_esmc, M, esmc.out_layers, esmc.d_model);
+        defer allocator.free(esmc_mix);
+
+        const res_in_buf = try eng.allocF32(@as(usize, M) * res_in_dim);
+        defer res_in_buf.deinit();
+        {
+            const dst = res_in_buf.slice(f32);
+            for (0..M) |t| {
+                const row = dst[t * res_in_dim ..][0..res_in_dim];
+                @memcpy(row[0..37], pf.res_feat[t * 37 ..][0..37]);
+                @memcpy(row[37 .. 37 + e1.hidden_size], e1_mix[t * e1.hidden_size ..][0..e1.hidden_size]);
+                @memcpy(row[37 + e1.hidden_size .. 37 + e1.hidden_size + esmc.d_model], esmc_mix[t * esmc.d_model ..][0..esmc.d_model]);
+            }
+        }
+
+        const res_rope = try buildNDimRoPE(eng, pf.residue_pe_pos, M, self.encoding_trunk[0].head_dim, self.encoding_trunk[0].rope_bases);
+        defer res_rope.cos.deinit();
+        defer res_rope.sin.deinit();
+        const flow_rope = try buildNDimRoPE(eng, pf.residue_pe_pos, M, self.flow_trunk[0].head_dim, self.flow_trunk[0].rope_bases);
+        defer flow_rope.cos.deinit();
+        defer flow_rope.sin.deinit();
+        const atom_enc_rope = try buildNDimRoPE(eng, pf.atom_pe_pos, N, self.atom_encoder[0].head_dim, self.atom_encoder[0].rope_bases);
+        defer atom_enc_rope.cos.deinit();
+        defer atom_enc_rope.sin.deinit();
+
+        const pool_idx_buf = try eng.allocU32(@as(usize, M) * pf.max_atoms_per_token);
+        defer pool_idx_buf.deinit();
+        @memcpy(pool_idx_buf.slice(u32)[0 .. @as(usize, M) * pf.max_atoms_per_token], pf.pool_idx);
+        const pool_w_buf = try eng.allocF32(@as(usize, M) * pf.max_atoms_per_token);
+        defer pool_w_buf.deinit();
+        @memcpy(pool_w_buf.slice(f32)[0 .. @as(usize, M) * pf.max_atoms_per_token], pf.pool_w);
+        const ref_pos_buf = try eng.allocF32(@as(usize, N) * 3);
+        defer ref_pos_buf.deinit();
+        @memcpy(ref_pos_buf.slice(f32)[0 .. @as(usize, N) * 3], pf.ref_pos_scaled);
+        const a2t_f32_buf = try eng.allocF32(N);
+        defer a2t_f32_buf.deinit();
+        @memcpy(a2t_f32_buf.slice(f32)[0..N], pf.atom_to_token_f32);
+
+        const atom_in_buf = try eng.allocF32(@as(usize, N) * atom_in_dim);
+        defer atom_in_buf.deinit();
+        {
+            const dst = atom_in_buf.slice(f32);
+            for (0..N) |i| {
+                const row = dst[i * atom_in_dim ..][0..atom_in_dim];
+                @memcpy(row[coord_emb_dim * 2 .. coord_emb_dim * 2 + 37], pf.atom_res_feat_37[i * 37 ..][0..37]);
+                @memcpy(row[coord_emb_dim * 2 + 37 + idx_emb_dim ..][0..388], pf.atom_post_index_388[i * 388 ..][0..388]);
+            }
+        }
+
+        const len_in = try eng.allocF32(1);
+        defer len_in.deinit();
+        len_in.slice(f32)[0] = @log(@as(f32, @floatFromInt(M)));
+        const len_emb = try eng.allocF32(D);
+        defer len_emb.deinit();
+        const enc_latent = try eng.allocF32(@as(usize, M) * D);
+        defer enc_latent.deinit();
+
+        const max_tok_mlp = @max(self.encoding_trunk[0].mlp_hidden, self.flow_trunk[0].mlp_hidden);
+        const atom_mlp_h = self.atom_encoder[0].mlp_hidden;
+
+        const c_time_in = try eng.allocF32(2 * self.num_freqs);
+        defer c_time_in.deinit();
+        // t = 1.0 Fourier encoding
+        {
             const c_in_s = c_time_in.slice(f32);
             for (0..self.num_freqs) |fi| {
-                const ang = t_val * self.time_freqs[fi];
+                const ang = self.time_freqs[fi];
                 c_in_s[fi] = @sin(ang);
                 c_in_s[self.num_freqs + fi] = @cos(ang);
             }
+        }
+        const c_emb = try eng.allocF32(D);
+        defer c_emb.deinit();
+        const c_atom_enc = try eng.allocF32(De);
+        defer c_atom_enc.deinit();
+        const c_silu_buf = try eng.allocF32(@max(D, De));
+        defer c_silu_buf.deinit();
+        const mod6_buf = try eng.allocF32(6 * @max(D, De));
+        defer mod6_buf.deinit();
 
-            // Submit the entire denoiser forward pass for this step in ONE single Metal command buffer!
+        const tok_h = try eng.allocF32(@as(usize, M) * D);
+        defer tok_h.deinit();
+        const tok_qkv = try eng.allocF32(@as(usize, M) * 3 * D);
+        defer tok_qkv.deinit();
+        const tok_q = try eng.allocF32(@as(usize, M) * D);
+        defer tok_q.deinit();
+        const tok_k = try eng.allocF32(@as(usize, M) * D);
+        defer tok_k.deinit();
+        const tok_v = try eng.allocF32(@as(usize, M) * D);
+        defer tok_v.deinit();
+        const tok_attn = try eng.allocF32(@as(usize, M) * D);
+        defer tok_attn.deinit();
+        const tok_mlp1 = try eng.allocF32(@as(usize, M) * max_tok_mlp);
+        defer tok_mlp1.deinit();
+        const tok_mlp3 = try eng.allocF32(@as(usize, M) * max_tok_mlp);
+        defer tok_mlp3.deinit();
+
+        const flow_lat = try eng.allocF32(@as(usize, M) * D);
+        defer flow_lat.deinit();
+        const flow_cat = try eng.allocF32(@as(usize, M) * 2 * D);
+        defer flow_cat.deinit();
+        const sc_cat = try eng.allocF32(@as(usize, M) * (D + coord_emb_dim)); // zero-initialized!
+        defer sc_cat.deinit();
+
+        const y_pos_buf = try eng.allocF32(@as(usize, N) * 3);
+        defer y_pos_buf.deinit();
+        const atom_d_buf = try eng.allocF32(@as(usize, N) * D);
+        defer atom_d_buf.deinit();
+        const atom_skip_buf = try eng.allocF32(@as(usize, N) * D);
+        defer atom_skip_buf.deinit();
+        const atom_lat = try eng.allocF32(@as(usize, N) * De);
+        defer atom_lat.deinit();
+        const atom_h = try eng.allocF32(@as(usize, N) * De);
+        defer atom_h.deinit();
+        const atom_qkv = try eng.allocF32(@as(usize, N) * 3 * De);
+        defer atom_qkv.deinit();
+        const atom_q = try eng.allocF32(@as(usize, N) * De);
+        defer atom_q.deinit();
+        const atom_k = try eng.allocF32(@as(usize, N) * De);
+        defer atom_k.deinit();
+        const atom_v = try eng.allocF32(@as(usize, N) * De);
+        defer atom_v.deinit();
+        const atom_attn = try eng.allocF32(@as(usize, N) * De);
+        defer atom_attn.deinit();
+        const atom_mlp1 = try eng.allocF32(@as(usize, N) * atom_mlp_h);
+        defer atom_mlp1.deinit();
+        const atom_mlp3 = try eng.allocF32(@as(usize, N) * atom_mlp_h);
+        defer atom_mlp3.deinit();
+
+        // One-time setup: c_emb(t=1), static atom_in_buf columns, encoding_trunk -> s_trunk!
+        {
             const cb = try eng.dev.commandBuffer(&eng.diag);
             const enc = try cb.encoder(&eng.diag);
-
-            // c_emb = time_embedder(t) + length_embedder(log(M))
+            self.length_embedder.forward(eng, &enc, len_in, len_emb, 1);
             eng.linear(&enc, c_time_in, self.time_mlp_w, c_emb, 1);
             eng.layerNorm(&enc, c_emb, self.time_mlp_ln_w, self.time_mlp_ln_b, c_emb, 1, D, ln_proj_eps);
             eng.addScaled(&enc, c_emb, len_emb, D, 1.0);
+            self.atom_encoder_c_proj.forward(eng, &enc, c_emb, c_atom_enc, 1);
 
-            // Atom encoder input: fill noised_pos_emb (cols 768..1536) -> atom_input_proj -> down_proj
+            eng.fourierEncode(&enc, ref_pos_buf, self.coord_freqs, atom_in_buf, N, 3, self.num_freqs, atom_in_dim, 0);
+            eng.fourierEncode(&enc, a2t_f32_buf, self.index_freqs, atom_in_buf, N, 1, self.num_freqs, atom_in_dim, coord_emb_dim * 2 + 37);
+            self.residue_input_proj.forward(eng, &enc, res_in_buf, enc_latent, M);
+            for (self.encoding_trunk) |blk| {
+                runBlock(eng, &enc, blk, enc_latent, null, res_rope.cos, res_rope.sin, M, 0, 0, c_silu_buf, mod6_buf, tok_h, tok_qkv, tok_q, tok_k, tok_v, tok_attn, tok_mlp1, tok_mlp3);
+            }
+            enc.end();
+            cb.commit();
+            try cb.wait(&eng.diag);
+        }
+
+        const s_trunk = try allocator.alloc(f32, @as(usize, M) * D);
+        errdefer allocator.free(s_trunk);
+        @memcpy(s_trunk, enc_latent.slice(f32)[0 .. @as(usize, M) * D]);
+
+        const flow_latents = try allocator.alloc([]f32, coords_list.len);
+        errdefer allocator.free(flow_latents);
+        var done: usize = 0;
+        errdefer for (flow_latents[0..done]) |fl| allocator.free(fl);
+
+        const n3 = @as(usize, N) * 3;
+        for (coords_list, 0..) |coords, si| {
+            const y_dst = y_pos_buf.slice(f32);
+            for (0..n3) |k| y_dst[k] = coords[k] / feat.coord_scale;
+
+            const cb = try eng.dev.commandBuffer(&eng.diag);
+            const enc = try cb.encoder(&eng.diag);
             eng.fourierEncode(&enc, y_pos_buf, self.coord_freqs, atom_in_buf, N, 3, self.num_freqs, atom_in_dim, coord_emb_dim);
             self.atom_input_proj.forward(eng, &enc, atom_in_buf, atom_d_buf, N);
             self.atom_encoder_down_proj.forward(eng, &enc, atom_d_buf, atom_lat, N);
-            self.atom_encoder_c_proj.forward(eng, &enc, c_emb, c_atom_enc, 1);
-
             for (self.atom_encoder) |blk| {
                 runBlock(eng, &enc, blk, atom_lat, c_atom_enc, atom_enc_rope.cos, atom_enc_rope.sin, N, 32, 128, c_silu_buf, mod6_buf, atom_h, atom_qkv, atom_q, atom_k, atom_v, atom_attn, atom_mlp1, atom_mlp3);
             }
             self.atom_encoder_up_proj.forward(eng, &enc, atom_lat, atom_skip_buf, N);
-
-            // Pool atoms -> tokens: flow_lat [M, D]
             eng.poolTokens(&enc, atom_skip_buf, pool_idx_buf, pool_w_buf, flow_lat, M, pf.max_atoms_per_token, D);
 
-            // Self-conditioning concat [flow_lat (D), sc_emb (768)] -> sc_concat_proj -> flow_lat
+            // self_cond_pos = null -> sc_cat[:, D:] remains all zeros!
             eng.copyCols(&enc, flow_lat, sc_cat, M, D, D, 0, D + coord_emb_dim, 0);
-            if (has_self_cond) {
-                eng.gatherRows(&enc, sc_pos_buf, rep_u32, sc_rep_pos, M, 3);
-                eng.fourierEncode(&enc, sc_rep_pos, self.coord_freqs, sc_cat, M, 3, self.num_freqs, D + coord_emb_dim, D);
-            } else {
-                // Zero-fill sc_emb slice (done cleanly on CPU before commit via unified memory? Better: zero once before step 0!)
-                // Note: sc_cat is zero-initialized by allocF32, and step 0 is the only step with !has_self_cond!
-            }
             eng.linear(&enc, sc_cat, self.sc_concat_proj, flow_lat, M);
 
-            // Residue flow trunk: concat [flow_lat, enc_latent] -> flow_latent_project -> flow_trunk
             eng.copyCols(&enc, flow_lat, flow_cat, M, D, D, 0, 2 * D, 0);
             eng.copyCols(&enc, enc_latent, flow_cat, M, D, D, 0, 2 * D, D);
             self.flow_latent_project.forward(eng, &enc, flow_cat, flow_lat, M);
             for (self.flow_trunk) |blk| {
                 runBlock(eng, &enc, blk, flow_lat, c_emb, flow_rope.cos, flow_rope.sin, M, 0, 0, c_silu_buf, mod6_buf, tok_h, tok_qkv, tok_q, tok_k, tok_v, tok_attn, tok_mlp1, tok_mlp3);
             }
-
-            // Ungroup tokens -> atoms + long skip connection -> atom_decoder_down_proj -> atom_decoder
-            eng.gatherRows(&enc, flow_lat, a2t_u32, atom_d_buf, N, D);
-            eng.addScaled(&enc, atom_d_buf, atom_skip_buf, N * D, 1.0);
-            self.atom_decoder_down_proj.forward(eng, &enc, atom_d_buf, atom_lat, N);
-            self.atom_decoder_c_proj.forward(eng, &enc, c_emb, c_atom_dec, 1);
-
-            for (self.atom_decoder) |blk| {
-                runBlock(eng, &enc, blk, atom_lat, c_atom_dec, atom_dec_rope.cos, atom_dec_rope.sin, N, 32, 128, c_silu_buf, mod6_buf, atom_h, atom_qkv, atom_q, atom_k, atom_v, atom_attn, atom_mlp1, atom_mlp3);
-            }
-
-            // Velocity output module: AdaLNOutputModule(atom_lat, c_emb)
-            eng.copyCols(&enc, c_emb, c_silu_buf, 1, D, D, 0, D, 0);
-            eng.siluInplace(&enc, c_silu_buf, D);
-            eng.linear(&enc, c_silu_buf, self.vel_adaln, mod6_buf, 1);
-            eng.modulateLN(&enc, atom_lat, mod6_buf, atom_h, N, Dd, ln_block_eps, 0, Dd);
-            eng.linear(&enc, atom_h, self.vel_linear, vel_out, N);
-
             enc.end();
             cb.commit();
             try cb.wait(&eng.diag);
 
-            // EDM denoiser update + eta-scaled Euler step on CPU
-            const v_s = vel_out.slice(f32);
-            if (step_i == 0) {
-                if (opts.dump_step0_vel) |dump| {
-                    @memcpy(dump[0..n3], v_s[0..n3]);
-                }
-            }
-            const one_minus_t: f32 = 1.0 - t_val;
-            const step_mult: f32 = opts.step_scale * (s_next - s_hat) / s_hat;
-            for (0..n3) |k| {
-                const xd = y_dst[k] + one_minus_t * v_s[k];
-                x_denoised[k] = xd;
-                x[k] = x_noisy[k] + step_mult * (x_noisy[k] - xd);
-            }
-
-            // Self-conditioning: center x_denoised and feed into next step!
-            centerCoords(x_denoised);
-            @memcpy(sc_pos_buf.slice(f32)[0..n3], x_denoised);
-            has_self_cond = true;
-
-            if (!opts.quiet and ((step_i + 1) % 50 == 0 or step_i + 1 == opts.num_steps)) {
-                std.debug.print("  sampling step {d}/{d}\n", .{ step_i + 1, opts.num_steps });
-            }
+            const fl = try allocator.alloc(f32, @as(usize, M) * D);
+            @memcpy(fl, flow_lat.slice(f32)[0 .. @as(usize, M) * D]);
+            flow_latents[si] = fl;
+            done += 1;
         }
 
-        // Postprocess: center and scale by sigma_data (16.0 Angstrom)
-        centerCoords(x);
-        for (x) |*v| v.* *= opts.sigma_data;
-        return x;
+        return .{
+            .allocator = allocator,
+            .s_trunk = s_trunk,
+            .flow_latents = flow_latents,
+        };
     }
 };

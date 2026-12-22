@@ -28,7 +28,7 @@ pub const SdpaParams = extern struct {
     H_kv: u32,
     D: u32,
     scale: f32,
-    has_mask: u32,
+    mask_mode: u32,
     n_queries: u32,
     n_keys: u32,
 };
@@ -36,6 +36,18 @@ pub const GatherParams = extern struct { n_out: u32, dim: u32 };
 pub const PoolParams = extern struct { n_tokens: u32, max_atoms: u32, dim: u32 };
 pub const FourierParams = extern struct { N: u32, in_dim: u32, num_freqs: u32, out_stride: u32, out_off: u32 };
 pub const CopyColsParams = extern struct { rows: u32, cols: u32, src_stride: u32, src_off: u32, dst_stride: u32, dst_off: u32 };
+pub const PairOuterParams = extern struct { T: u32, C: u32, mode: u32, dist_stride: u32 };
+pub const TriMulParams = extern struct { T: u32, C: u32, outgoing: u32 };
+pub const PairSymParams = extern struct { T: u32, C: u32 };
+pub const PlddtProjParams = extern struct { N: u32, D: u32, n_bins: u32, max_slots: u32 };
+
+pub const SdpaMaskMode = enum(u32) {
+    none = 0,
+    u8_matrix = 1,
+    seq_within = 2,
+    seq_causal = 3,
+    f32_bias = 4,
+};
 
 pub const WeightBuf = struct {
     buf: metal.Buffer,
@@ -83,6 +95,13 @@ pub const Engine = struct {
     p_pool_tokens: metal.Pipeline,
     p_fourier_encode: metal.Pipeline,
     p_copy_cols: metal.Pipeline,
+    p_sigmoid_mul: metal.Pipeline,
+    p_sigmoid_mul_add: metal.Pipeline,
+    p_relu_inplace: metal.Pipeline,
+    p_pair_outer_sum: metal.Pipeline,
+    p_tri_mul_contract: metal.Pipeline,
+    p_pair_sym_add: metal.Pipeline,
+    p_plddt_project: metal.Pipeline,
 
     pub fn init() !Engine {
         var diag: metal.Diag = .{};
@@ -118,6 +137,13 @@ pub const Engine = struct {
             .p_pool_tokens = try dev.pipeline("pool_tokens", &diag),
             .p_fourier_encode = try dev.pipeline("fourier_encode", &diag),
             .p_copy_cols = try dev.pipeline("copy_cols", &diag),
+            .p_sigmoid_mul = try dev.pipeline("sigmoid_mul", &diag),
+            .p_sigmoid_mul_add = try dev.pipeline("sigmoid_mul_add", &diag),
+            .p_relu_inplace = try dev.pipeline("relu_inplace", &diag),
+            .p_pair_outer_sum = try dev.pipeline("pair_outer_sum", &diag),
+            .p_tri_mul_contract = try dev.pipeline("tri_mul_contract", &diag),
+            .p_pair_sym_add = try dev.pipeline("pair_sym_add", &diag),
+            .p_plddt_project = try dev.pipeline("plddt_project", &diag),
         };
     }
 
@@ -141,6 +167,13 @@ pub const Engine = struct {
         self.p_pool_tokens.deinit();
         self.p_fourier_encode.deinit();
         self.p_copy_cols.deinit();
+        self.p_sigmoid_mul.deinit();
+        self.p_sigmoid_mul_add.deinit();
+        self.p_relu_inplace.deinit();
+        self.p_pair_outer_sum.deinit();
+        self.p_tri_mul_contract.deinit();
+        self.p_pair_sym_add.deinit();
+        self.p_plddt_project.deinit();
         self.dummy.deinit();
         self.dev.deinit();
     }
@@ -163,7 +196,7 @@ pub const Engine = struct {
             return error.MissingTensor;
         };
         const n = info.numel();
-        const buf = try self.allocF32(n);
+        const buf = try self.dev.bufferUninit(n * @sizeOf(f32), &self.diag);
         errdefer buf.deinit();
         try store.copyAsF32(name, buf.slice(f32)[0..n]);
         return buf;
@@ -178,12 +211,12 @@ pub const Engine = struct {
         };
         const n = info.numel();
         if (prefer_bf16 or info.dtype == .bf16) {
-            const buf = try self.dev.buffer(n * @sizeOf(u16), &self.diag);
+            const buf = try self.dev.bufferUninit(n * @sizeOf(u16), &self.diag);
             errdefer buf.deinit();
             try store.copyAsBf16(name, buf.slice(u16)[0..n]);
             return .{ .buf = buf, .is_bf16 = true };
         }
-        const buf = try self.allocF32(n);
+        const buf = try self.dev.bufferUninit(n * @sizeOf(f32), &self.diag);
         errdefer buf.deinit();
         try store.copyAsF32(name, buf.slice(f32)[0..n]);
         return .{ .buf = buf, .is_bf16 = false };
@@ -371,11 +404,30 @@ pub const Engine = struct {
         n_queries: u32,
         n_keys: u32,
     ) void {
+        self.sdpaEx(enc, q, k, v, if (mask != null) .u8_matrix else .none, mask, o, L, H_q, H_kv, D, n_queries, n_keys);
+    }
+
+    pub fn sdpaEx(
+        self: *const Engine,
+        enc: *const metal.Encoder,
+        q: metal.Buffer,
+        k: metal.Buffer,
+        v: metal.Buffer,
+        mask_mode: SdpaMaskMode,
+        mask_buf: ?metal.Buffer,
+        o: metal.Buffer,
+        L: u32,
+        H_q: u32,
+        H_kv: u32,
+        D: u32,
+        n_queries: u32,
+        n_keys: u32,
+    ) void {
         enc.setPipeline(self.p_sdpa);
         enc.setBuffer(q, 0, 0);
         enc.setBuffer(k, 0, 1);
         enc.setBuffer(v, 0, 2);
-        enc.setBuffer(mask orelse self.dummy, 0, 3);
+        enc.setBuffer(mask_buf orelse self.dummy, 0, 3);
         enc.setBuffer(o, 0, 4);
         enc.setValue(SdpaParams{
             .L = L,
@@ -383,7 +435,7 @@ pub const Engine = struct {
             .H_kv = H_kv,
             .D = D,
             .scale = 1.0 / @sqrt(@as(f32, @floatFromInt(D))),
-            .has_mask = @intFromBool(mask != null),
+            .mask_mode = @backingInt(mask_mode),
             .n_queries = n_queries,
             .n_keys = n_keys,
         }, 5);
@@ -424,6 +476,80 @@ pub const Engine = struct {
         enc.setBuffer(dst, 0, 1);
         enc.setValue(CopyColsParams{ .rows = rows, .cols = cols, .src_stride = src_stride, .src_off = src_off, .dst_stride = dst_stride, .dst_off = dst_off }, 2);
         enc.dispatchThreads(.{ .width = cols, .height = rows }, .{ .width = @min(cols, 64), .height = @min(rows, 4) });
+    }
+
+    pub fn sigmoidMul(self: *const Engine, enc: *const metal.Encoder, gate: metal.Buffer, val: metal.Buffer, out: metal.Buffer, n: u32) void {
+        enc.setPipeline(self.p_sigmoid_mul);
+        enc.setBuffer(gate, 0, 0);
+        enc.setBuffer(val, 0, 1);
+        enc.setBuffer(out, 0, 2);
+        enc.setValue(n, 3);
+        enc.dispatchThreads(.{ .width = n }, .{ .width = @min(n, 256) });
+    }
+
+    pub fn sigmoidMulAdd(self: *const Engine, enc: *const metal.Encoder, dst: metal.Buffer, gate: metal.Buffer, val: metal.Buffer, n: u32) void {
+        enc.setPipeline(self.p_sigmoid_mul_add);
+        enc.setBuffer(dst, 0, 0);
+        enc.setBuffer(gate, 0, 1);
+        enc.setBuffer(val, 0, 2);
+        enc.setValue(n, 3);
+        enc.dispatchThreads(.{ .width = n }, .{ .width = @min(n, 256) });
+    }
+
+    pub fn reluInplace(self: *const Engine, enc: *const metal.Encoder, x: metal.Buffer, n: u32) void {
+        enc.setPipeline(self.p_relu_inplace);
+        enc.setBuffer(x, 0, 0);
+        enc.setValue(n, 1);
+        enc.dispatchThreads(.{ .width = n }, .{ .width = @min(n, 256) });
+    }
+
+    pub fn pairInit(self: *const Engine, enc: *const metal.Encoder, z: metal.Buffer, a: metal.Buffer, b: metal.Buffer, dist_bin: metal.Buffer, dist_w: metal.Buffer, T: u32, C: u32, n_bins: u32) void {
+        enc.setPipeline(self.p_pair_outer_sum);
+        enc.setBuffer(z, 0, 0);
+        enc.setBuffer(a, 0, 1);
+        enc.setBuffer(b, 0, 2);
+        enc.setBuffer(dist_bin, 0, 3);
+        enc.setBuffer(dist_w, 0, 4);
+        enc.setValue(PairOuterParams{ .T = T, .C = C, .mode = 0, .dist_stride = n_bins }, 5);
+        enc.dispatchThreads(.{ .width = C, .height = T, .depth = T }, .{ .width = @min(C, 32), .height = @min(T, 8), .depth = 1 });
+    }
+
+    pub fn pairOuterAdd(self: *const Engine, enc: *const metal.Encoder, z: metal.Buffer, p12: metal.Buffer, T: u32, C: u32) void {
+        enc.setPipeline(self.p_pair_outer_sum);
+        enc.setBuffer(z, 0, 0);
+        enc.setBuffer(p12, 0, 1);
+        enc.setBuffer(self.dummy, 0, 2);
+        enc.setBuffer(self.dummy, 0, 3);
+        enc.setBuffer(self.dummy, 0, 4);
+        enc.setValue(PairOuterParams{ .T = T, .C = C, .mode = 1, .dist_stride = 0 }, 5);
+        enc.dispatchThreads(.{ .width = C, .height = T, .depth = T }, .{ .width = @min(C, 32), .height = @min(T, 8), .depth = 1 });
+    }
+
+    pub fn triMulContract(self: *const Engine, enc: *const metal.Encoder, a: metal.Buffer, b: metal.Buffer, out: metal.Buffer, T: u32, C: u32, outgoing: bool) void {
+        enc.setPipeline(self.p_tri_mul_contract);
+        enc.setBuffer(a, 0, 0);
+        enc.setBuffer(b, 0, 1);
+        enc.setBuffer(out, 0, 2);
+        enc.setValue(TriMulParams{ .T = T, .C = C, .outgoing = @intFromBool(outgoing) }, 3);
+        enc.dispatchThreads(.{ .width = C, .height = T, .depth = T }, .{ .width = @min(C, 32), .height = @min(T, 8), .depth = 1 });
+    }
+
+    pub fn pairSymAdd(self: *const Engine, enc: *const metal.Encoder, src: metal.Buffer, out: metal.Buffer, T: u32, C: u32) void {
+        enc.setPipeline(self.p_pair_sym_add);
+        enc.setBuffer(src, 0, 0);
+        enc.setBuffer(out, 0, 1);
+        enc.setValue(PairSymParams{ .T = T, .C = C }, 2);
+        enc.dispatchThreads(.{ .width = C, .height = T, .depth = T }, .{ .width = @min(C, 32), .height = @min(T, 8), .depth = 1 });
+    }
+
+    pub fn plddtProject(self: *const Engine, enc: *const metal.Encoder, a: metal.Buffer, w: metal.Buffer, slot_idx: metal.Buffer, out: metal.Buffer, N: u32, D: u32, n_bins: u32, max_slots: u32) void {
+        enc.setPipeline(self.p_plddt_project);
+        enc.setBuffer(a, 0, 0);
+        enc.setBuffer(w, 0, 1);
+        enc.setBuffer(slot_idx, 0, 2);
+        enc.setBuffer(out, 0, 3);
+        enc.setValue(PlddtProjParams{ .N = N, .D = D, .n_bins = n_bins, .max_slots = max_slots }, 4);
+        enc.dispatchGroups(.{ .width = n_bins, .height = N }, .{ .width = 32 });
     }
 };
 
@@ -672,6 +798,161 @@ test "GPU GEMM (F32 & BF16), LayerNorm, RMSNorm, and SDPA match CPU reference" {
                     for (klo..khi) |k| acc += (scores[k] / sum_e) * vs2[(k * H2 + h) * D2 + d];
                     try std.testing.expectApproxEqAbs(acc, os2[(l * H2 + h) * D2 + d], 1e-4);
                 }
+            }
+        }
+    }
+
+    // 5. Test new kernels: sdpaEx (seq_within, seq_causal, f32_bias), triMulContract (out & in),
+    //    pairInit / pairOuterAdd / pairSymAdd, and plddtProject vs exact CPU reference
+    {
+        const T: u32 = 12;
+        const C: u32 = 16;
+        const H3: u32 = 4;
+        const D3: u32 = 64;
+        const q3 = try eng.allocF32(T * H3 * D3);
+        defer q3.deinit();
+        const k3 = try eng.allocF32(T * H3 * D3);
+        defer k3.deinit();
+        const v3 = try eng.allocF32(T * H3 * D3);
+        defer v3.deinit();
+        const o_within = try eng.allocF32(T * H3 * D3);
+        defer o_within.deinit();
+        const o_causal = try eng.allocF32(T * H3 * D3);
+        defer o_causal.deinit();
+        const o_bias = try eng.allocF32(T * H3 * D3);
+        defer o_bias.deinit();
+        const sids = try eng.allocU32(T);
+        defer sids.deinit();
+        const bias = try eng.allocF32(T * T * H3);
+        defer bias.deinit();
+
+        for (q3.slice(f32)[0 .. T * H3 * D3]) |*x| x.* = (rng.float(f32) - 0.5) * 1.2;
+        for (k3.slice(f32)[0 .. T * H3 * D3]) |*x| x.* = (rng.float(f32) - 0.5) * 1.2;
+        for (v3.slice(f32)[0 .. T * H3 * D3]) |*x| x.* = (rng.float(f32) - 0.5) * 1.2;
+        for (bias.slice(f32)[0 .. T * T * H3]) |*x| x.* = (rng.float(f32) - 0.5) * 2.0;
+        for (sids.slice(u32)[0..T], 0..) |*s, idx| s.* = @intCast(idx / 4); // 3 sequences of len 4
+
+        const tm_a = try eng.allocF32(T * T * C);
+        defer tm_a.deinit();
+        const tm_b = try eng.allocF32(T * T * C);
+        defer tm_b.deinit();
+        const tm_out = try eng.allocF32(T * T * C);
+        defer tm_out.deinit();
+        const tm_in = try eng.allocF32(T * T * C);
+        defer tm_in.deinit();
+        for (tm_a.slice(f32)[0 .. T * T * C]) |*x| x.* = (rng.float(f32) - 0.5);
+        for (tm_b.slice(f32)[0 .. T * T * C]) |*x| x.* = (rng.float(f32) - 0.5);
+
+        const N_at: u32 = 9;
+        const D_pl: u32 = 64;
+        const B_pl: u32 = 10;
+        const S_pl: u32 = 4;
+        const pl_a = try eng.allocF32(N_at * D_pl);
+        defer pl_a.deinit();
+        const pl_w = try eng.allocF32(S_pl * D_pl * B_pl);
+        defer pl_w.deinit();
+        const pl_s = try eng.allocU32(N_at);
+        defer pl_s.deinit();
+        const pl_o = try eng.allocF32(N_at * B_pl);
+        defer pl_o.deinit();
+        for (pl_a.slice(f32)[0 .. N_at * D_pl]) |*x| x.* = (rng.float(f32) - 0.5);
+        for (pl_w.slice(f32)[0 .. S_pl * D_pl * B_pl]) |*x| x.* = (rng.float(f32) - 0.5);
+        for (pl_s.slice(u32)[0..N_at], 0..) |*x, idx| x.* = @intCast(idx % S_pl);
+
+        const cb5 = try eng.dev.commandBuffer(&eng.diag);
+        const enc5 = try cb5.encoder(&eng.diag);
+        eng.sdpaEx(&enc5, q3, k3, v3, .seq_within, sids, o_within, T, H3, H3, D3, 0, 0);
+        eng.sdpaEx(&enc5, q3, k3, v3, .seq_causal, sids, o_causal, T, H3, H3, D3, 0, 0);
+        eng.sdpaEx(&enc5, q3, k3, v3, .f32_bias, bias, o_bias, T, H3, H3, D3, 0, 0);
+        eng.triMulContract(&enc5, tm_a, tm_b, tm_out, T, C, true);
+        eng.triMulContract(&enc5, tm_a, tm_b, tm_in, T, C, false);
+        eng.plddtProject(&enc5, pl_a, pl_w, pl_s, pl_o, N_at, D_pl, B_pl, S_pl);
+        enc5.end();
+        cb5.commit();
+        try cb5.wait(&eng.diag);
+
+        // Verify sdpaEx modes
+        const sc3: f32 = 1.0 / @sqrt(@as(f32, D3));
+        const qs3 = q3.slice(f32);
+        const ks3 = k3.slice(f32);
+        const vs3 = v3.slice(f32);
+        const bs3 = bias.slice(f32);
+        const ss3 = sids.slice(u32);
+        for ([_]SdpaMaskMode{ .seq_within, .seq_causal, .f32_bias }) |mode| {
+            const got = switch (mode) {
+                .seq_within => o_within.slice(f32),
+                .seq_causal => o_causal.slice(f32),
+                .f32_bias => o_bias.slice(f32),
+                else => unreachable,
+            };
+            for (0..T) |l| {
+                for (0..H3) |h| {
+                    var scores: [T]f32 = undefined;
+                    var valid_k: [T]bool = undefined;
+                    var max_s: f32 = -std.math.inf(f32);
+                    for (0..T) |k| {
+                        const ok = switch (mode) {
+                            .seq_within => ss3[k] == ss3[l],
+                            .seq_causal => ss3[k] <= ss3[l],
+                            .f32_bias => true,
+                            else => unreachable,
+                        };
+                        valid_k[k] = ok;
+                        if (!ok) continue;
+                        var dot: f32 = 0;
+                        for (0..D3) |d| dot += qs3[(l * H3 + h) * D3 + d] * ks3[(k * H3 + h) * D3 + d];
+                        var sc = dot * sc3;
+                        if (mode == .f32_bias) sc += bs3[(l * T + k) * H3 + h];
+                        scores[k] = sc;
+                        max_s = @max(max_s, sc);
+                    }
+                    var sum_e: f32 = 0;
+                    for (0..T) |k| if (valid_k[k]) {
+                        scores[k] = @exp(scores[k] - max_s);
+                        sum_e += scores[k];
+                    };
+                    for (0..D3) |d| {
+                        var acc: f32 = 0;
+                        for (0..T) |k| if (valid_k[k]) {
+                            acc += (scores[k] / sum_e) * vs3[(k * H3 + h) * D3 + d];
+                        };
+                        try std.testing.expectApproxEqAbs(acc, got[(l * H3 + h) * D3 + d], 1e-4);
+                    }
+                }
+            }
+        }
+
+        // Verify triMulContract (outgoing & incoming)
+        const tma_s = tm_a.slice(f32);
+        const tmb_s = tm_b.slice(f32);
+        const os_out = tm_out.slice(f32);
+        const os_in = tm_in.slice(f32);
+        for (0..T) |i| {
+            for (0..T) |j| {
+                for (0..C) |c| {
+                    var ref_out: f32 = 0;
+                    var ref_in: f32 = 0;
+                    for (0..T) |k| {
+                        ref_out += tma_s[(i * T + k) * C + c] * tmb_s[(j * T + k) * C + c];
+                        ref_in += tma_s[(k * T + i) * C + c] * tmb_s[(k * T + j) * C + c];
+                    }
+                    try std.testing.expectApproxEqAbs(ref_out, os_out[(i * T + j) * C + c], 1e-5);
+                    try std.testing.expectApproxEqAbs(ref_in, os_in[(i * T + j) * C + c], 1e-5);
+                }
+            }
+        }
+
+        // Verify plddtProject
+        const pas = pl_a.slice(f32);
+        const pws = pl_w.slice(f32);
+        const pss = pl_s.slice(u32);
+        const pos = pl_o.slice(f32);
+        for (0..N_at) |n| {
+            const slot = pss[n];
+            for (0..B_pl) |b| {
+                var acc: f32 = 0;
+                for (0..D_pl) |d| acc += pas[n * D_pl + d] * pws[(slot * D_pl + d) * B_pl + b];
+                try std.testing.expectApproxEqAbs(acc, pos[n * B_pl + b], 1e-5);
             }
         }
     }

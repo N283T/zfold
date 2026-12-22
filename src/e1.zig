@@ -13,6 +13,21 @@ const metal = gpu.metal;
 const st = @import("safetensors.zig");
 const feat = @import("featurize.zig");
 
+/// Map any ASCII amino acid character (including ambiguous codes X/B/Z/U/O/J in MSAs)
+/// to its exact Profluent-Bio E1 vocabulary token ID.
+pub fn tokenId(ch: u8) u32 {
+    const up = std.ascii.toUpper(ch);
+    if (feat.aa.lookup(up)) |tpl| return tpl.e1_id;
+    return switch (up) {
+        'B' => 9,
+        'J' => 17,
+        'O' => 22,
+        'U' => 28,
+        'Z' => 33,
+        else => 31, // 'X'
+    };
+}
+
 pub const hidden_size: u32 = 1280;
 pub const intermediate_size: u32 = 3840;
 pub const num_layers: u32 = 30;
@@ -147,10 +162,11 @@ pub const Model = struct {
         self.* = undefined;
     }
 
-    fn buildRotary(eng: *gpu.Engine, L: u32, base: f32) !struct { cos: metal.Buffer, sin: metal.Buffer } {
-        const cos_b = try eng.allocF32(@as(usize, L) * head_dim);
+    fn buildRotaryForPositions(eng: *gpu.Engine, pos_ids: []const u32, base: f32) !struct { cos: metal.Buffer, sin: metal.Buffer } {
+        const L: usize = pos_ids.len;
+        const cos_b = try eng.allocF32(L * head_dim);
         errdefer cos_b.deinit();
-        const sin_b = try eng.allocF32(@as(usize, L) * head_dim);
+        const sin_b = try eng.allocF32(L * head_dim);
         errdefer sin_b.deinit();
 
         const cs = cos_b.slice(f32);
@@ -161,60 +177,112 @@ pub const Model = struct {
             const exp_v: f32 = -@as(f32, @floatFromInt(2 * j)) / @as(f32, @floatFromInt(head_dim));
             inv_freq[j] = std.math.pow(f32, base, exp_v);
         }
-        for (0..L) |pos| {
+        for (pos_ids, 0..) |pos, idx| {
             const pf: f32 = @floatFromInt(pos);
             for (0..half) |j| {
                 const ang = pf * inv_freq[j];
                 const c = @cos(ang);
                 const s = @sin(ang);
-                cs[pos * head_dim + j] = c;
-                cs[pos * head_dim + half + j] = c;
-                ss[pos * head_dim + j] = s;
-                ss[pos * head_dim + half + j] = s;
+                cs[idx * head_dim + j] = c;
+                cs[idx * head_dim + half + j] = c;
+                ss[idx * head_dim + j] = s;
+                ss[idx * head_dim + half + j] = s;
             }
         }
         return .{ .cos = cos_b, .sin = sin_b };
     }
 
     /// Run E1-600M on a single protein sequence (single-sequence mode, no MSA).
-    /// Returns owned float32 slice of shape `[seq.len, 31, 1280]` (matching SimpleFold2's E1 raw states).
     pub fn embedSequence(self: *const Model, allocator: Allocator, eng: *gpu.Engine, sequence: []const u8) ![]f32 {
+        return self.embedSequenceWithContext(allocator, eng, sequence, &.{});
+    }
+
+    /// Run E1-600M on `context_seqs` (homologous MSA rows) followed by `sequence` (query).
+    /// Matches `E1BatchPreparer.prepare_multiseq` and `simplefold2/model/mlx/plm/e1.py`.
+    /// Returns owned float32 slice of shape `[sequence.len, 31, 1280]`.
+    pub fn embedSequenceWithContext(
+        self: *const Model,
+        allocator: Allocator,
+        eng: *gpu.Engine,
+        sequence: []const u8,
+        context_seqs: []const []const u8,
+    ) ![]f32 {
         const pool = metal.AutoreleasePool.push();
         defer pool.pop();
 
-        // E1 single-sequence tokenization: [1 (<bos>), 6 ('1'), ...aa_ids..., 7 ('2'), 2 (<eos>)]
         const seq_len: usize = sequence.len;
-        const L: u32 = @intCast(seq_len + 4);
-        const x_buf = try eng.allocF32(@as(usize, L) * hidden_size);
+        const n_ctx: usize = context_seqs.len;
+        const max_seqs: usize = self.embed_seq_id.len / hidden_size;
+        if (n_ctx + 1 > max_seqs) return error.TooManyMsaSequences;
+
+        var total_tokens: usize = seq_len + 4;
+        for (context_seqs) |cs| total_tokens += cs.len + 4;
+        const L: u32 = @intCast(total_tokens);
+
+        const within_pos = try allocator.alloc(u32, total_tokens);
+        defer allocator.free(within_pos);
+        const global_pos = try allocator.alloc(u32, total_tokens);
+        defer allocator.free(global_pos);
+
+        const seq_ids_buf = try eng.allocU32(total_tokens);
+        defer seq_ids_buf.deinit();
+        const seq_ids = seq_ids_buf.slice(u32);
+
+        const x_buf = try eng.allocF32(total_tokens * hidden_size);
         defer x_buf.deinit();
-
         const xs = x_buf.slice(f32);
-        const seq0 = self.embed_seq_id[0..hidden_size];
-        const special_ids = [_]u32{ 1, 6, 7, 2 };
-        // Position 0: <bos> (1), Position 1: '1' (6)
-        for (0..2) |p| {
-            const tok_row = self.embed_tokens[@as(usize, special_ids[p]) * hidden_size ..][0..hidden_size];
-            const dst = xs[p * hidden_size ..][0..hidden_size];
-            for (dst, tok_row, seq0) |*d, t, s| d.* = t + s;
-        }
-        // Positions 2 .. 2 + seq_len - 1: query amino acids
-        for (sequence, 0..) |c, i| {
-            const tpl = feat.aa.lookup(c) orelse return error.UnsupportedAminoAcid;
-            const tok_row = self.embed_tokens[@as(usize, tpl.e1_id) * hidden_size ..][0..hidden_size];
-            const dst = xs[(2 + i) * hidden_size ..][0..hidden_size];
-            for (dst, tok_row, seq0) |*d, t, s| d.* = t + s;
-        }
-        // Last 2 positions: '2' (7), <eos> (2)
-        for (0..2) |p| {
-            const tok_row = self.embed_tokens[@as(usize, special_ids[2 + p]) * hidden_size ..][0..hidden_size];
-            const dst = xs[(2 + seq_len + p) * hidden_size ..][0..hidden_size];
-            for (dst, tok_row, seq0) |*d, t, s| d.* = t + s;
-        }
 
-        const rot_within = try buildRotary(eng, L, rope_theta_within);
+        const appendSeq = struct {
+            fn write(
+                model: *const Model,
+                dst_x: []f32,
+                dst_wpos: []u32,
+                dst_gpos: []u32,
+                dst_sids: []u32,
+                cursor: *usize,
+                sid: u32,
+                seq: []const u8,
+            ) void {
+                const s_emb = model.embed_seq_id[@as(usize, sid) * hidden_size ..][0..hidden_size];
+                const writeTok = struct {
+                    fn one(m: *const Model, x_all: []f32, wp: []u32, gp: []u32, si: []u32, cur: *usize, local_p: u32, s_id: u32, s_vec: []const f32, tid: u32) void {
+                        const pos = cur.*;
+                        const tok_row = m.embed_tokens[@as(usize, tid) * hidden_size ..][0..hidden_size];
+                        const dst = x_all[pos * hidden_size ..][0..hidden_size];
+                        for (dst, tok_row, s_vec) |*d, t, s| d.* = t + s;
+                        wp[pos] = local_p;
+                        gp[pos] = @intCast(pos);
+                        si[pos] = s_id;
+                        cur.* = pos + 1;
+                    }
+                }.one;
+                var lp: u32 = 0;
+                writeTok(model, dst_x, dst_wpos, dst_gpos, dst_sids, cursor, lp, sid, s_emb, 1); // <bos>
+                lp += 1;
+                writeTok(model, dst_x, dst_wpos, dst_gpos, dst_sids, cursor, lp, sid, s_emb, 6); // '1'
+                lp += 1;
+                for (seq) |ch| {
+                    writeTok(model, dst_x, dst_wpos, dst_gpos, dst_sids, cursor, lp, sid, s_emb, tokenId(ch));
+                    lp += 1;
+                }
+                writeTok(model, dst_x, dst_wpos, dst_gpos, dst_sids, cursor, lp, sid, s_emb, 7); // '2'
+                lp += 1;
+                writeTok(model, dst_x, dst_wpos, dst_gpos, dst_sids, cursor, lp, sid, s_emb, 2); // <eos>
+            }
+        }.write;
+
+        var cursor: usize = 0;
+        for (context_seqs, 0..) |cseq, ci| {
+            appendSeq(self, xs, within_pos, global_pos, seq_ids, &cursor, @intCast(ci), cseq);
+        }
+        const query_start = cursor;
+        appendSeq(self, xs, within_pos, global_pos, seq_ids, &cursor, @intCast(n_ctx), sequence);
+        std.debug.assert(cursor == total_tokens);
+
+        const rot_within = try buildRotaryForPositions(eng, within_pos, rope_theta_within);
         defer rot_within.cos.deinit();
         defer rot_within.sin.deinit();
-        const rot_global = try buildRotary(eng, L, rope_theta_global);
+        const rot_global = try buildRotaryForPositions(eng, global_pos, rope_theta_global);
         defer rot_global.cos.deinit();
         defer rot_global.sin.deinit();
 
@@ -239,9 +307,9 @@ pub const Model = struct {
         errdefer allocator.free(out);
 
         const copyQuerySlice = struct {
-            fn store(dst: []f32, src_x: []const f32, layer_idx: usize, slen: usize) void {
+            fn store(dst: []f32, src_x: []const f32, layer_idx: usize, q_start: usize, slen: usize) void {
                 for (0..slen) |pos| {
-                    const s_row = src_x[(2 + pos) * hidden_size ..][0..hidden_size];
+                    const s_row = src_x[(q_start + 2 + pos) * hidden_size ..][0..hidden_size];
                     const d_row = dst[(pos * out_layers + layer_idx) * hidden_size ..][0..hidden_size];
                     @memcpy(d_row, s_row);
                 }
@@ -249,8 +317,9 @@ pub const Model = struct {
         }.store;
 
         // Layer 0 state = input embedding before layer 0
-        copyQuerySlice(out, xs, 0, seq_len);
+        copyQuerySlice(out, xs, 0, query_start, seq_len);
 
+        const has_msa = n_ctx > 0;
         // Run each layer (commit per layer so we can snapshot hidden_states[layer_idx+1] from unified memory)
         for (self.layers, 0..) |layer, li| {
             const cb = try eng.dev.commandBuffer(&eng.diag);
@@ -270,8 +339,13 @@ pub const Model = struct {
             eng.rope1D(&enc, q_buf, rot.cos, rot.sin, L, num_heads, head_dim);
             eng.rope1D(&enc, k_buf, rot.cos, rot.sin, L, num_heads, head_dim);
 
-            // Single sequence has no padding: all positions attend to all positions!
-            eng.sdpa(&enc, q_buf, k_buf, v_buf, null, attn_out, L, num_heads, num_heads, head_dim, 0, 0);
+            const mask_mode: gpu.SdpaMaskMode = if (!has_msa)
+                .none
+            else if (layer.is_global)
+                .seq_causal
+            else
+                .seq_within;
+            eng.sdpaEx(&enc, q_buf, k_buf, v_buf, mask_mode, if (has_msa) seq_ids_buf else null, attn_out, L, num_heads, num_heads, head_dim, 0, 0);
             eng.linear(&enc, attn_out, layer.o_proj, h_buf, L);
             eng.addScaled(&enc, x_buf, h_buf, L * hidden_size, 1.0);
 
@@ -293,38 +367,52 @@ pub const Model = struct {
             try cb.wait(&eng.diag);
 
             if (li + 1 < num_layers) {
-                copyQuerySlice(out, xs, li + 1, seq_len);
+                copyQuerySlice(out, xs, li + 1, query_start, seq_len);
             } else {
-                copyQuerySlice(out, h_buf.slice(f32), num_layers, seq_len);
+                copyQuerySlice(out, h_buf.slice(f32), num_layers, query_start, seq_len);
             }
         }
 
         return out;
     }
 
-    /// Embed every chain in `pf` (deduplicating identical chains for homomers)
-    /// and return `[pf.n_tokens, 31, 1280]`.
-    pub fn embedProtein(self: *const Model, allocator: Allocator, eng: *gpu.Engine, pf: *const feat.ProteinFeatures) ![]f32 {
+    /// Embed every chain in `pf` (with optional per-chain MSA context slices, deduplicating identical
+    /// single-sequence chains for homomers) and return `[pf.n_tokens, 31, 1280]`.
+    pub fn embedProtein(
+        self: *const Model,
+        allocator: Allocator,
+        eng: *gpu.Engine,
+        pf: *const feat.ProteinFeatures,
+        chain_contexts: ?[]const []const []const u8,
+    ) ![]f32 {
         const out = try allocator.alloc(f32, @as(usize, pf.n_tokens) * out_layers * hidden_size);
         errdefer allocator.free(out);
         var tok_off: usize = 0;
         for (pf.chains, 0..) |ch, ci| {
+            const ctx: []const []const u8 = if (chain_contexts) |cc|
+                (if (ci < cc.len) cc[ci] else &.{})
+            else
+                &.{};
+
             var reused = false;
-            var prev_off: usize = 0;
-            for (pf.chains[0..ci]) |prev| {
-                if (std.mem.eql(u8, prev.sequence, ch.sequence)) {
-                    const count = ch.sequence.len * out_layers * hidden_size;
-                    @memcpy(
-                        out[tok_off * out_layers * hidden_size ..][0..count],
-                        out[prev_off * out_layers * hidden_size ..][0..count],
-                    );
-                    reused = true;
-                    break;
+            if (ctx.len == 0) {
+                var prev_off: usize = 0;
+                for (pf.chains[0..ci], 0..) |prev, pi| {
+                    const prev_has_ctx = if (chain_contexts) |cc| (pi < cc.len and cc[pi].len > 0) else false;
+                    if (!prev_has_ctx and std.mem.eql(u8, prev.sequence, ch.sequence)) {
+                        const count = ch.sequence.len * out_layers * hidden_size;
+                        @memcpy(
+                            out[tok_off * out_layers * hidden_size ..][0..count],
+                            out[prev_off * out_layers * hidden_size ..][0..count],
+                        );
+                        reused = true;
+                        break;
+                    }
+                    prev_off += prev.sequence.len;
                 }
-                prev_off += prev.sequence.len;
             }
             if (!reused) {
-                const c_emb = try self.embedSequence(allocator, eng, ch.sequence);
+                const c_emb = try self.embedSequenceWithContext(allocator, eng, ch.sequence, ctx);
                 defer allocator.free(c_emb);
                 const count = ch.sequence.len * out_layers * hidden_size;
                 @memcpy(out[tok_off * out_layers * hidden_size ..][0..count], c_emb);

@@ -469,7 +469,7 @@ struct SdpaParams {
     uint H_kv;
     uint D;
     float scale;
-    uint has_mask;   // 1 = u8 mask[L * L] (1 = keep, 0 = mask out)
+    uint mask_mode;  // 0=none, 1=u8 mask[L*L], 2=u32 seq_ids within (==), 3=u32 seq_ids causal (>=), 4=f32 bias[L, L, H_q]
     uint n_queries;  // >0 enables SimpleFold2 block-local windowing
     uint n_keys;
 };
@@ -478,7 +478,7 @@ kernel void sdpa(
     device const float *Q [[buffer(0)]],
     device const float *K [[buffer(1)]],
     device const float *V [[buffer(2)]],
-    device const uchar *mask [[buffer(3)]],
+    device const uchar *mask_buf [[buffer(3)]],
     device float *O [[buffer(4)]],
     constant SdpaParams &p [[buffer(5)]],
     uint2 tg [[threadgroup_position_in_grid]],
@@ -511,18 +511,27 @@ kernel void sdpa(
         k_hi = uint(min(int(p.L), block_start + off_hi));
     }
 
+    device const uint *seq_ids = (device const uint *)mask_buf;
+    device const float *attn_bias = (device const float *)mask_buf;
+    const uint q_sid = (p.mask_mode == 2 || p.mask_mode == 3) ? seq_ids[l] : 0;
+
     float m_i = -INFINITY;
     float l_i = 0.0f;
 
     for (uint k = k_lo; k < k_hi; k++) {
-        if (p.has_mask && mask[(ulong)l * p.L + k] == 0) continue;
+        if (p.mask_mode == 1 && mask_buf[(ulong)l * p.L + k] == 0) continue;
+        if (p.mask_mode == 2 && seq_ids[k] != q_sid) continue;
+        if (p.mask_mode == 3 && seq_ids[k] > q_sid) continue;
         const ulong kv_base = ((ulong)k * p.H_kv + h_kv) * p.D;
         float partial = 0.0f;
         for (uint c = 0; c < chunks; c++) {
             const uint d = lane + c * 32;
             if (d < p.D) partial += q_reg[c] * K[kv_base + d];
         }
-        const float score = simd_sum(partial) * p.scale;
+        float score = simd_sum(partial) * p.scale;
+        if (p.mask_mode == 4) {
+            score += attn_bias[((ulong)l * p.L + k) * p.H_q + h];
+        }
         const float m_new = max(m_i, score);
         const float alpha = (m_i == -INFINITY) ? 0.0f : exp(m_i - m_new);
         const float prob = exp(score - m_new);
@@ -612,4 +621,144 @@ kernel void copy_cols(
     const uint c = gid.x, r = gid.y;
     if (r >= p.rows || c >= p.cols) return;
     dst[(ulong)r * p.dst_stride + p.dst_off + c] = src[(ulong)r * p.src_stride + p.src_off + c];
+}
+
+// ============================================================================
+// 7. Confidence Head kernels: Pair outer sum, Triangle Mul, Sigmoid/ReLU, Sym, pLDDT
+// ============================================================================
+
+inline float sigmoid_f(float x) {
+    return 1.0f / (1.0f + exp(-x));
+}
+
+// out[i] = sigmoid(gate[i]) * val[i]
+kernel void sigmoid_mul(
+    device const float *gate [[buffer(0)]],
+    device const float *val [[buffer(1)]],
+    device float *out [[buffer(2)]],
+    constant uint &n [[buffer(3)]],
+    uint i [[thread_position_in_grid]]
+) {
+    if (i < n) out[i] = sigmoid_f(gate[i]) * val[i];
+}
+
+// dst[i] += sigmoid(gate[i]) * val[i]
+kernel void sigmoid_mul_add(
+    device float *dst [[buffer(0)]],
+    device const float *gate [[buffer(1)]],
+    device const float *val [[buffer(2)]],
+    constant uint &n [[buffer(3)]],
+    uint i [[thread_position_in_grid]]
+) {
+    if (i < n) dst[i] += sigmoid_f(gate[i]) * val[i];
+}
+
+kernel void relu_inplace(
+    device float *X [[buffer(0)]],
+    constant uint &n [[buffer(1)]],
+    uint i [[thread_position_in_grid]]
+) {
+    if (i < n) X[i] = max(X[i], 0.0f);
+}
+
+// Pair outer sum:
+//   mode 0 (init): z[i, j, c]  = a[i, c] + b[j, c] + dist_w[dist_bin[i, j], c]
+//   mode 1 (add):  z[i, j, c] += p[i, c] + p[j, C + c]  (where p is [T, 2*C])
+struct PairOuterParams { uint T; uint C; uint mode; uint dist_stride; };
+kernel void pair_outer_sum(
+    device float *Z [[buffer(0)]],
+    device const float *A [[buffer(1)]],
+    device const float *B [[buffer(2)]],
+    device const uint *dist_bin [[buffer(3)]],
+    device const float *dist_w [[buffer(4)]], // [C, n_bins] (linear weight layout: weight[c, bin])
+    constant PairOuterParams &p [[buffer(5)]],
+    uint3 gid [[thread_position_in_grid]]
+) {
+    const uint c = gid.x;
+    const uint j = gid.y;
+    const uint i = gid.z;
+    if (c >= p.C || j >= p.T || i >= p.T) return;
+    const ulong z_idx = ((ulong)i * p.T + j) * p.C + c;
+    if (p.mode == 0) {
+        const uint bin = dist_bin[(ulong)i * p.T + j];
+        Z[z_idx] = A[(ulong)i * p.C + c] + B[(ulong)j * p.C + c] + dist_w[(ulong)c * p.dist_stride + bin];
+    } else {
+        Z[z_idx] += A[(ulong)i * (2 * p.C) + c] + A[(ulong)j * (2 * p.C) + p.C + c];
+    }
+}
+
+// Triangle multiplicative contraction per channel:
+//   outgoing (outgoing == 1): out[i, j, c] = sum_k A[i, k, c] * B[j, k, c]
+//   incoming (outgoing == 0): out[i, j, c] = sum_k A[k, i, c] * B[k, j, c]
+struct TriMulParams { uint T; uint C; uint outgoing; };
+kernel void tri_mul_contract(
+    device const float *A [[buffer(0)]],
+    device const float *B [[buffer(1)]],
+    device float *O [[buffer(2)]],
+    constant TriMulParams &p [[buffer(3)]],
+    uint3 gid [[thread_position_in_grid]]
+) {
+    const uint c = gid.x;
+    const uint j = gid.y;
+    const uint i = gid.z;
+    if (c >= p.C || j >= p.T || i >= p.T) return;
+    float sum = 0.0f;
+    if (p.outgoing != 0) {
+        const ulong row_i = (ulong)i * p.T * p.C + c;
+        const ulong row_j = (ulong)j * p.T * p.C + c;
+        for (uint k = 0; k < p.T; k++) {
+            sum += A[row_i + (ulong)k * p.C] * B[row_j + (ulong)k * p.C];
+        }
+    } else {
+        const ulong col_i = (ulong)i * p.C + c;
+        const ulong col_j = (ulong)j * p.C + c;
+        const ulong stride = (ulong)p.T * p.C;
+        for (uint k = 0; k < p.T; k++) {
+            sum += A[(ulong)k * stride + col_i] * B[(ulong)k * stride + col_j];
+        }
+    }
+    O[((ulong)i * p.T + j) * p.C + c] = sum;
+}
+
+// Pair symmetrize: out[i, j, c] = src[i, j, c] + src[j, i, c]
+struct PairSymParams { uint T; uint C; };
+kernel void pair_sym_add(
+    device const float *src [[buffer(0)]],
+    device float *out [[buffer(1)]],
+    constant PairSymParams &p [[buffer(2)]],
+    uint3 gid [[thread_position_in_grid]]
+) {
+    const uint c = gid.x;
+    const uint j = gid.y;
+    const uint i = gid.z;
+    if (c >= p.C || j >= p.T || i >= p.T) return;
+    out[((ulong)i * p.T + j) * p.C + c] =
+        src[((ulong)i * p.T + j) * p.C + c] + src[((ulong)j * p.T + i) * p.C + c];
+}
+
+// Per-atom pLDDT projection:
+//   A: [N, D], W: [max_slots, D, n_bins], slot_idx: [N] -> out[n, b] = sum_d A[n, d] * W[slot, d, b]
+//   1 simdgroup (32 threads) per (atom n, bin b).
+struct PlddtProjParams { uint N; uint D; uint n_bins; uint max_slots; };
+kernel void plddt_project(
+    device const float *A [[buffer(0)]],
+    device const float *W [[buffer(1)]],
+    device const uint *slot_idx [[buffer(2)]],
+    device float *out [[buffer(3)]],
+    constant PlddtProjParams &p [[buffer(4)]],
+    uint2 tg [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_threadgroup]]
+) {
+    const uint b = tg.x;
+    const uint n = tg.y;
+    if (b >= p.n_bins || n >= p.N) return;
+    const uint slot = min(slot_idx[n], p.max_slots - 1);
+    device const float *ar = A + (ulong)n * p.D;
+    device const float *wr = W + ((ulong)slot * p.D) * p.n_bins + b;
+    float sum = 0.0f;
+    for (uint d = lane; d < p.D; d += 32) {
+        sum += ar[d] * wr[(ulong)d * p.n_bins];
+    }
+    sum = simd_sum(sum);
+    if (lane == 0) out[(ulong)n * p.n_bins + b] = sum;
 }

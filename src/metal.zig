@@ -281,8 +281,9 @@ pub const Device = struct {
         };
     }
 
-    /// Allocate a shared (CPU+GPU unified memory) buffer of `len` bytes, zero-initialized.
-    pub fn buffer(self: *Device, len: usize, diag: *Diag) Error!Buffer {
+    /// Allocate a shared (CPU+GPU unified memory) buffer of `len` bytes without zero-initializing
+    /// (for weight tensors overwritten immediately after allocation).
+    pub fn bufferUninit(self: *Device, len: usize, diag: *Diag) Error!Buffer {
         if (comptime !enabled) return error.MetalUnavailable;
         const n = @max(len, 16);
         if (n > self.max_buffer) {
@@ -297,8 +298,14 @@ pub const Device = struct {
             release(obj);
             return error.GpuOutOfMemory;
         };
-        @memset(p[0..n], 0);
         return .{ .obj = obj, .ptr = p, .len = n };
+    }
+
+    /// Allocate a shared (CPU+GPU unified memory) buffer of `len` bytes, zero-initialized.
+    pub fn buffer(self: *Device, len: usize, diag: *Diag) Error!Buffer {
+        const b = try self.bufferUninit(len, diag);
+        @memset(b.ptr[0..b.len], 0);
+        return b;
     }
 
     /// Allocate a shared buffer initialized from `src` bytes.

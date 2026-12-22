@@ -40,6 +40,8 @@ pub const ProteinFeatures = struct {
 
     // Atom-level features
     atom_to_token_map: []u32, // [N]
+    atom_to_tokatom_idx: []u32, // [N]: local atom index within residue (0..n_res_atoms-1)
+    token_asym_id: []u32, // [M]: chain index (0..n_chains-1)
     ref_pos_scaled: []f32, // [N, 3] (Angstrom / 5.0)
     atom_pe_pos: []f32, // [N, 4]: [ref_space_uid, ref_pos_scaled]
     /// Static atom feature block of width 425 = 37 (res_feat) + 1 (charge) + 1 (ref_mask) +
@@ -64,6 +66,8 @@ pub const ProteinFeatures = struct {
         a.free(self.pool_idx);
         a.free(self.pool_w);
         a.free(self.atom_to_token_map);
+        a.free(self.atom_to_tokatom_idx);
+        a.free(self.token_asym_id);
         a.free(self.ref_pos_scaled);
         a.free(self.atom_pe_pos);
         a.free(self.atom_tail_425);
@@ -160,6 +164,10 @@ pub fn buildProtein(allocator: Allocator, seq_spec: []const u8) !ProteinFeatures
 
     const atom_to_token_map = try allocator.alloc(u32, n_atoms);
     errdefer allocator.free(atom_to_token_map);
+    const atom_to_tokatom_idx = try allocator.alloc(u32, n_atoms);
+    errdefer allocator.free(atom_to_tokatom_idx);
+    const token_asym_id = try allocator.alloc(u32, n_tokens);
+    errdefer allocator.free(token_asym_id);
     const atom_to_token_f32 = try allocator.alloc(f32, n_atoms);
     errdefer allocator.free(atom_to_token_f32);
     const ref_pos_scaled = try allocator.alloc(f32, @as(usize, n_atoms) * 3);
@@ -191,6 +199,7 @@ pub fn buildProtein(allocator: Allocator, seq_spec: []const u8) !ProteinFeatures
             rp[1] = @floatFromInt(chain_entity[ci]);
             rp[2] = @floatFromInt(ci);
             rp[3] = @floatFromInt(chain_sym[ci]);
+            token_asym_id[tok] = @intCast(ci);
 
             const start_atom = aidx;
             token_rep_atom_idxs[tok] = start_atom + tpl.rep_atom_local;
@@ -207,6 +216,7 @@ pub fn buildProtein(allocator: Allocator, seq_spec: []const u8) !ProteinFeatures
                     .token_idx = tok,
                 };
                 atom_to_token_map[aidx] = tok;
+                atom_to_tokatom_idx[aidx] = @intCast(slot);
                 atom_to_token_f32[aidx] = @floatFromInt(tok);
                 pool_idx[@as(usize, tok) * max_atoms + slot] = aidx;
                 pool_w[@as(usize, tok) * max_atoms + slot] = w;
@@ -263,6 +273,8 @@ pub fn buildProtein(allocator: Allocator, seq_spec: []const u8) !ProteinFeatures
         .pool_idx = pool_idx,
         .pool_w = pool_w,
         .atom_to_token_map = atom_to_token_map,
+        .atom_to_tokatom_idx = atom_to_tokatom_idx,
+        .token_asym_id = token_asym_id,
         .ref_pos_scaled = ref_pos_scaled,
         .atom_pe_pos = atom_pe_pos,
         .atom_tail_425 = atom_tail_425,
