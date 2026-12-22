@@ -86,6 +86,12 @@ pub const Ef2SwaPrepParams = extern struct { A: u32, H: u32, D: u32, eps: f32, r
 pub const Ef2SwaAttnParams = extern struct { A: u32, H: u32, D: u32, hw: u32, scale: f32 };
 pub const Ef2RowPoolParams = extern struct { T: u32, C: u32 };
 pub const Ef2PlddtAtomParams = extern struct { A: u32, D: u32, n_bins: u32 };
+pub const ChaiAtomPairInitParams = extern struct { N_pad: u32, T: u32, atom_z: u32, has_z: u32 };
+pub const ChaiAdalnParams = extern struct { rows: u32, dim: u32, eps: f32 };
+pub const ChaiOpmParams = extern struct { S: u32, T: u32 };
+pub const ChaiPairTransParams = extern struct { T: u32, C: u32 };
+pub const ChaiAddConstParams = extern struct { n: u32, val: f32 };
+pub const ChaiMaskRowsParams = extern struct { rows: u32, dim: u32 };
 
 pub const SdpaMaskMode = enum(u32) {
     none = 0,
@@ -183,6 +189,13 @@ pub const Engine = struct {
     p_ef2_row_attn_pool: metal.Pipeline,
     p_ef2_plddt_atom: metal.Pipeline,
     p_px2_atom_pair_init: metal.Pipeline,
+    p_chai_atom_pair_init: metal.Pipeline,
+    p_chai_adaln_raw: metal.Pipeline,
+    p_chai_atom_window_sdpa: metal.Pipeline,
+    p_chai_opm_8head: metal.Pipeline,
+    p_chai_pair_transpose: metal.Pipeline,
+    p_chai_add_const: metal.Pipeline,
+    p_chai_mask_rows: metal.Pipeline,
 
     pub fn init() !Engine {
         var diag: metal.Diag = .{};
@@ -260,6 +273,13 @@ pub const Engine = struct {
             .p_ef2_row_attn_pool = try dev.pipeline("ef2_row_attn_pool", &diag),
             .p_ef2_plddt_atom = try dev.pipeline("ef2_plddt_atom", &diag),
             .p_px2_atom_pair_init = try dev.pipeline("px2_atom_pair_init", &diag),
+            .p_chai_atom_pair_init = try dev.pipeline("chai_atom_pair_init", &diag),
+            .p_chai_adaln_raw = try dev.pipeline("chai_adaln_raw", &diag),
+            .p_chai_atom_window_sdpa = try dev.pipeline("chai_atom_window_sdpa", &diag),
+            .p_chai_opm_8head = try dev.pipeline("chai_opm_8head", &diag),
+            .p_chai_pair_transpose = try dev.pipeline("chai_pair_transpose", &diag),
+            .p_chai_add_const = try dev.pipeline("chai_add_const", &diag),
+            .p_chai_mask_rows = try dev.pipeline("chai_mask_rows", &diag),
         };
     }
 
@@ -325,6 +345,13 @@ pub const Engine = struct {
         self.p_ef2_row_attn_pool.deinit();
         self.p_ef2_plddt_atom.deinit();
         self.p_px2_atom_pair_init.deinit();
+        self.p_chai_atom_pair_init.deinit();
+        self.p_chai_adaln_raw.deinit();
+        self.p_chai_atom_window_sdpa.deinit();
+        self.p_chai_opm_8head.deinit();
+        self.p_chai_pair_transpose.deinit();
+        self.p_chai_add_const.deinit();
+        self.p_chai_mask_rows.deinit();
         self.dummy.deinit();
         self.dev.deinit();
     }
@@ -850,6 +877,79 @@ pub const Engine = struct {
         enc.setBuffer(out_p, 0, 6);
         enc.setValue(AtomPairInitParams{ .N_pad = N_pad, .atom_z = atom_z }, 7);
         enc.dispatchThreads(.{ .width = atom_z, .height = 128, .depth = N_pad }, .{ .width = @min(atom_z, 16), .height = 16, .depth = 1 });
+    }
+
+    pub fn chaiAtomPairInit(self: *const Engine, enc: *const metal.Encoder, ref_pos: metal.Buffer, atom_mask: metal.Buffer, atom_uid: metal.Buffer, w_ap: metal.Buffer, b_ap: metal.Buffer, c_q: metal.Buffer, c_k: metal.Buffer, z_p: ?metal.Buffer, atom_tok: metal.Buffer, out_p: metal.Buffer, N_pad: u32, T: u32, atom_z: u32) void {
+        enc.setPipeline(self.p_chai_atom_pair_init);
+        enc.setBuffer(ref_pos, 0, 0);
+        enc.setBuffer(atom_mask, 0, 1);
+        enc.setBuffer(atom_uid, 0, 2);
+        enc.setBuffer(w_ap, 0, 3);
+        enc.setBuffer(b_ap, 0, 4);
+        enc.setBuffer(c_q, 0, 5);
+        enc.setBuffer(c_k, 0, 6);
+        enc.setBuffer(z_p orelse self.dummy, 0, 7);
+        enc.setBuffer(atom_tok, 0, 8);
+        enc.setBuffer(out_p, 0, 9);
+        enc.setValue(ChaiAtomPairInitParams{ .N_pad = N_pad, .T = T, .atom_z = atom_z, .has_z = @intFromBool(z_p != null) }, 10);
+        enc.dispatchThreads(.{ .width = atom_z, .height = 128, .depth = N_pad }, .{ .width = @min(atom_z, 16), .height = 16, .depth = 1 });
+    }
+
+    pub fn chaiAdalnRaw(self: *const Engine, enc: *const metal.Encoder, x: metal.Buffer, ss: metal.Buffer, y: metal.Buffer, rows: u32, dim: u32, eps: f32) void {
+        enc.setPipeline(self.p_chai_adaln_raw);
+        enc.setBuffer(x, 0, 0);
+        enc.setBuffer(ss, 0, 1);
+        enc.setBuffer(y, 0, 2);
+        enc.setValue(ChaiAdalnParams{ .rows = rows, .dim = dim, .eps = eps }, 3);
+        const tpg: u32 = if (dim >= 256) 256 else if (dim >= 128) 128 else 64;
+        enc.dispatchGroups(.{ .width = rows }, .{ .width = tpg });
+    }
+
+    pub fn chaiAtomWindowSdpa(self: *const Engine, enc: *const metal.Encoder, q: metal.Buffer, k: metal.Buffer, v: metal.Buffer, g: metal.Buffer, bias: metal.Buffer, atom_mask: metal.Buffer, atom_uid: metal.Buffer, out: metal.Buffer, N_pad: u32, H: u32, D: u32, bias_stride: u32, bias_off: u32) void {
+        enc.setPipeline(self.p_chai_atom_window_sdpa);
+        enc.setBuffer(q, 0, 0);
+        enc.setBuffer(k, 0, 1);
+        enc.setBuffer(v, 0, 2);
+        enc.setBuffer(g, 0, 3);
+        enc.setBuffer(bias, 0, 4);
+        enc.setBuffer(atom_mask, 0, 5);
+        enc.setBuffer(atom_uid, 0, 6);
+        enc.setBuffer(out, 0, 7);
+        const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(D)));
+        enc.setValue(AtomWindowSdpaParams{ .N_pad = N_pad, .H = H, .D = D, .scale = scale, .bias_stride = bias_stride, .bias_off = bias_off }, 8);
+        enc.dispatchGroups(.{ .width = N_pad, .height = H }, .{ .width = 32 });
+    }
+
+    pub fn chaiOpm8Head(self: *const Engine, enc: *const metal.Encoder, a: metal.Buffer, b: metal.Buffer, out: metal.Buffer, S: u32, T: u32) void {
+        enc.setPipeline(self.p_chai_opm_8head);
+        enc.setBuffer(a, 0, 0);
+        enc.setBuffer(b, 0, 1);
+        enc.setBuffer(out, 0, 2);
+        enc.setValue(ChaiOpmParams{ .S = S, .T = T }, 3);
+        enc.dispatchThreads(.{ .width = 512, .height = T, .depth = T }, .{ .width = 64, .height = @min(T, 4), .depth = 1 });
+    }
+
+    pub fn chaiPairTranspose(self: *const Engine, enc: *const metal.Encoder, src: metal.Buffer, dst: metal.Buffer, T: u32, C: u32) void {
+        enc.setPipeline(self.p_chai_pair_transpose);
+        enc.setBuffer(src, 0, 0);
+        enc.setBuffer(dst, 0, 1);
+        enc.setValue(ChaiPairTransParams{ .T = T, .C = C }, 2);
+        enc.dispatchThreads(.{ .width = C, .height = T, .depth = T }, .{ .width = @min(C, 32), .height = @min(T, 8), .depth = 1 });
+    }
+
+    pub fn chaiAddConst(self: *const Engine, enc: *const metal.Encoder, x: metal.Buffer, n: u32, val: f32) void {
+        enc.setPipeline(self.p_chai_add_const);
+        enc.setBuffer(x, 0, 0);
+        enc.setValue(ChaiAddConstParams{ .n = n, .val = val }, 1);
+        enc.dispatchThreads(.{ .width = n }, .{ .width = @min(n, 256) });
+    }
+
+    pub fn chaiMaskRows(self: *const Engine, enc: *const metal.Encoder, x: metal.Buffer, mask: metal.Buffer, rows: u32, dim: u32) void {
+        enc.setPipeline(self.p_chai_mask_rows);
+        enc.setBuffer(x, 0, 0);
+        enc.setBuffer(mask, 0, 1);
+        enc.setValue(ChaiMaskRowsParams{ .rows = rows, .dim = dim }, 2);
+        enc.dispatchThreads(.{ .width = dim, .height = rows }, .{ .width = @min(dim, 64), .height = @min(rows, 4) });
     }
 
     pub fn atomPairAdd(self: *const Engine, enc: *const metal.Encoder, p_buf: metal.Buffer, c_q: metal.Buffer, c_k: metal.Buffer, z_p: ?metal.Buffer, atom_tok: metal.Buffer, atom_mask: metal.Buffer, N_pad: u32, T: u32, atom_z: u32) void {

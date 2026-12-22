@@ -12,6 +12,7 @@ Standalone multi-model biomolecular structure prediction & equilibrium ensemble 
 | **DeepMind AlphaFold 2** (`model_1_ptm`, `model_1_multimer_v3`) | `--model af2\|af2-multimer` | **93M** | **Fast single-pass Evoformer + Invariant Point Attention (IPA) Structure Module** (monomer & multimer v3 auto-detected from `.safetensors`), A3M MSA + ExtraMSA stack, rigid-body torsion all-atom (`atom14 -> atom37`) reconstruction, `pLDDT`, `pTM`, `ipTM` |
 | **Biohub ESMFold2** (`ESMFold2-Experimental-Fast` + `ESMC-6B`) | `--model esmfold2\|ef2` | **6.2B** | **Ultra-fast zero-MSA all-atom folding** (proteins, multimers, DNA/RNA, SMILES/CCD ligands via `zchem`); `ESMC-6B` + `LanguageModelShim` + 3-block SWA 3D-RoPE atom encoder + 24-block pair-only trunk (×4 passes) + 10-step Karras EDM diffusion + 4-block `ConfidenceHead` (`pLDDT`, `pTM`, `ipTM`) |
 | **ByteDance Protenix-2** (`protenix_base_default_v2.0.0`) | `--model protenix2\|px2` | **464M** | **Scaled AlphaFold 3 (`c_z=256`, `c_m=128`) all-atom complex predictor** (proteins, multimers, DNA/RNA, SMILES/CCD ligands via `zchem`, A3M MSA); 4-block `MSAModule` + 48-block `PairformerStack` + 24-block `DiffusionModule` (Karras EDM) + 4-block `ConfidenceHead` (`pLDDT`, `pTM`, `ipTM`) |
+| **Chai Discovery Chai-1** (`models_v2` + `ESM2-3B`) | `--model chai1` | **3.1B** | **ESM2-3B-augmented all-atom biomolecular predictor** (proteins, multimers, DNA/RNA, SMILES/CCD ligands via `zchem`, A3M MSA); `ESM2-3B` + `FeatureEmbedding` + `TokenEmbedder` + 4-block `MSAModule` + 48-block parallel `PairformerStack` + 16-block `DiffusionModule` (2nd-order Heun EDM) + 4-block `ConfidenceHead` (`pLDDT`, `pTM`, `ipTM`) |
 
 ## Architecture
 
@@ -33,19 +34,21 @@ Everything runs inside a single native Zig binary (`~1.5 MB`), with `zchem` as i
    - Biohub `ESMC-6B` (`embedSequenceWithEmbed`: slot 0 = raw embed, 1..79 = block 0..78, 80 = final_norm) + `LanguageModelShim` (`SingleToPair([a*b | a-b])` + GELU MLP), 3-block SWA 3D+UID RoPE atom transformer, 4-pass × 24-block pair-only `FoldingTrunk` (`TriMulOut + TriMulIn + PairTransition`), 12-block pair-biased `DiffusionModule` (10-step Karras EDM capped at `σ ≤ 256`), and 4-block `ConfidenceHead` (row attention pooling + per-atom 50-bin `pLDDT` + `PAE`/`pTM`/`ipTM`).
 7. **Protenix-2 Engine** (`src/protenix2.zig`)
    - Scaled AF3 (`c_s=384, c_z=256, c_m=128, c_token=768`): `InputFeatureEmbedder` (chained cross-attention `AtomAttentionEncoder`, `W_q=32/W_k=128`), 4-block `MSAModule` (`OuterProductMean` + `MSAPairWeightedAveraging` + pair stack), 48-block `PairformerStack` (`H_tri=8, D_tri=32, H_apb=16, D_apb=24`), invariant-precomputed `DiffusionConditioning` + 24-block `DiffusionTransformer` + `AtomAttentionDecoder` (Karras EDM), and 4-block `ConfidenceHead` (`pLDDT`, `PAE`, `pTM`, `ipTM`).
-7. **SimpleFold2 Stack** (`src/e1.zig`, `src/esmc.zig`, `src/sf2.zig`, `src/confidence.zig`)
+8. **Chai-1 Engine** (`src/esm2.zig`, `src/chai1.zig`)
+   - Standalone 36-layer `ESM2-3B` (`C=2560, H=40, D=64`, split-half RoPE, exact GELU) + `FeatureEmbedding` (`ATOM`, `ATOM_PAIR`, `TOKEN`, `TOKEN_PAIR`, `MSA` + ligand bond projection) + `TokenEmbedder` (3-block parallel `AtomTransformer` with same-ref-space mask) + recycled Trunk (4-block `MSAModule` with 8-head 8×8 OPM & outer residual + 48-block parallel `PairformerStack`) + 16-block `DiffusionModule` (2nd-order Heun EDM sampler) + 4-block `ConfidenceHead` (ATOM37 per-atom `pLDDT`, `PAE`, `pTM`, `ipTM`).
+9. **SimpleFold2 Stack** (`src/e1.zig`, `src/esmc.zig`, `src/sf2.zig`, `src/confidence.zig`)
    - Profluent-Bio `E1-600M` (30 layers), Biohub `ESMC-6B` (80 layers, 6-shard `mmap`), `BioMoleculeFlowTransformer` (`155m..3b`), and `SimpleFold2-Confidence`.
-8. **Native Apple Metal Compute Engine** (`src/metal.zig`, `src/gpu.zig`, `src/shaders/ops.metal`)
-   - Runtime `dlopen` of `Metal.framework` + embedded MSL 3.1 kernels (`fastMathEnabled = false`, native `bfloat`).
-   - Custom `simdgroup_float8x8` F32/BF16 GEMM (with fused bias + accumulation), O(1)-memory online-softmax SDPA (global, block-local, sequence-ID, pair-biased gated, MSA row/col/global, SWA 3D+UID RoPE, and `W=32, H=128` windowed atom SDPA), packed `TriMul`, `TriAttn`, MSA `PairWeightedAveraging` & `OuterProductMean`, IPA & `QuatRigid`, mapped `AdaLN-Zero` & `GatedAdd`, race-free `LayerNorm` / `RMSNorm`, 1D/4D RoPE, row-attention pooling, and token pooling.
-9. **Biomolecular Structure Output** (`src/cif_writer.zig`, `src/af2.zig`)
+10. **Native Apple Metal Compute Engine** (`src/metal.zig`, `src/gpu.zig`, `src/shaders/ops.metal`)
+    - Runtime `dlopen` of `Metal.framework` + embedded MSL 3.1 kernels (`fastMathEnabled = false`, native `bfloat`).
+    - Custom `simdgroup_float8x8` F32/BF16 GEMM (with fused bias + accumulation), O(1)-memory online-softmax SDPA (global, block-local, sequence-ID, pair-biased gated, MSA row/col/global, SWA 3D+UID RoPE, and `W=32, H=128` windowed atom SDPA), packed `TriMul`, `TriAttn`, MSA `PairWeightedAveraging` & `OuterProductMean`, IPA & `QuatRigid`, mapped `AdaLN-Zero` & `GatedAdd`, race-free `LayerNorm` / `RMSNorm`, 1D/4D RoPE, row-attention pooling, and token pooling.
+11. **Biomolecular Structure Output** (`src/cif_writer.zig`, `src/af2.zig`)
    - Writes standard mmCIF (`.cif`) or PDB (`.pdb`) all-atom coordinates for proteins (`ATOM`), DNA/RNA (`ATOM` with `DA/DG/DC/DT/A/G/C/U`), and small-molecule ligands (`HETATM` with element symbols and per-atom pLDDT B-factors).
 
 ## Verification & Benchmarks (Apple M5 Ultra, 96 GiB)
 
 ### 1. Stage-by-Stage FP32 Numerical Parity vs Official PyTorch CPU
 
-All six model families achieve exact numerical parity against upstream FP32 CPU references, with bitwise `0.0` determinism across repeated runs:
+All seven model families achieve exact numerical parity against upstream FP32 CPU references, with bitwise `0.0` determinism across repeated runs:
 
 | Model / Target | `s_inputs` `rel_L2` | `s_trunk` `rel_L2` | `z_trunk` `rel_L2` | `step0_denoised` `rel_L2` (RMSE) | Confidence / Notes |
 |---|---:|---:|---:|---:|---|
@@ -56,6 +59,7 @@ All six model families achieve exact numerical parity against upstream FP32 CPU 
 | **AlphaFold 2 Multimer** (`model_1_multimer_v3`, `1L2Y`, 4 passes) | `3.21e-8` (`m_init`) | `4.27e-7` (`single`) | `5.42e-7` (`pair`) | **`6.26e-7`** (`pos37`, `0.000001 Å`) | `pLDDT 66.96 vs 66.96`, `pTM 0.0656 vs 0.0656` (`0.63 s`) |
 | **ESMFold2** (`Experimental-Fast`, `1L2Y`, 4 passes) | `4.67e-5` (RMSE) | `8.31e-6` (`lm_z`) | `2.00e-3` (RMSE) | **`0.0018 Å`** (`t=20`) | **`pLDDT 89.97 vs 89.97`**, **`pTM 0.3278 vs 0.3278`**, `plddt_atom RMSE 5.05e-6`, `pae RMSE 1.14e-4` |
 | **Protenix-2** (`v2.0.0`, `1L2Y`, 2 cycles) | **`1.37e-8`** | **`2.39e-7`** | **`7.18e-7`** | **`1.41e-6`** (`0.000007 Å`) | **`pLDDT 91.24 vs 91.24`**, **`pTM 0.3348 vs 0.3348`**, `plddt_atom rel 1.03e-7` |
+| **Chai-1** (`models_v2` + `ESM2-3B`, `1L2Y`, 3 recycles) | **`9.08e-7`** (`esm`) / **`1.38e-6`** (`s_init`) | **`6.28e-7`** | **`6.40e-7`** | **`3.35e-7`** (`0.000008 Å`) | **`pLDDT 91.90 vs 91.90`**, **`pTM 0.5576 vs 0.5576`**, `plddt_atom rel 1.14e-7`, `pae rel 4.69e-7` |
 | **SimpleFold2-155M** (`1L2Y` vs IEEE FP32) | — | — | — | `6.33e-6` (vel0) | 20-step Kabsch RMSD **`0.00053 Å`**, `pLDDT` RMSE `0.0030` |
 
 ### 2. Biomolecular Complexes (DNA, RNA, SMILES Ligands — Boltz-2 `--bf16 --steps 200`)
@@ -89,6 +93,7 @@ zig build test --summary all
 
 ### Model Weights
 
+- **Chai-1** (`~/.cache/zfold/chai1/{model,esm2_3b}.safetensors`, or `--chai1-dir`): exported from Chai-1 `models_v2/*.pt` + `traced_sdpa_esm2_t36_3B_UR50D_fp16.pt` via `scripts/export_chai1_safetensors.py`
 - **Protenix-2** (`~/.cache/zfold/protenix2/model.safetensors`, or `--protenix2-dir`): exported from `protenix_base_default_v2.0.0.pt` via `scripts/export_protenix2_safetensors.py`
 - **ESMFold2** (`~/.cache/zfold/esmfold2/model.safetensors`, or `--esmfold2-dir`): directly from [`biohub/ESMFold2-Experimental-Fast`](https://huggingface.co/biohub/ESMFold2-Experimental-Fast) + `biohub/ESMC-6B` (`~/.cache/simplefold2/esmc-6b`)
 - **AlphaFold 2** (`~/.cache/zfold/af2/model_1_ptm.safetensors`, `model_1_multimer_v3.safetensors`, or `--af2-weights`): standard `.safetensors` directly from [`biofold-jl/alphafold2`](https://huggingface.co/biofold-jl/alphafold2) (DeepMind CC BY 4.0 weights)
@@ -99,6 +104,11 @@ zig build test --summary all
 ### Examples
 
 ```bash
+# Chai-1 (ESM2-3B + all-atom complex folding: proteins, DNA/RNA, SMILES/CCD, A3M MSA)
+./zig-out/bin/zfold --model chai1 --bf16 --sequence NLYIQWLKDGGPSSGRPPPS -o 1l2y_chai1.cif
+./zig-out/bin/zfold --model chai1 --bf16 --dna CGCGAATTCGCG:CGCGAATTCGCG -o dna_chai1.cif
+./zig-out/bin/zfold --model chai1 --bf16 --sequence NLYIQWLKDGGPSSGRPPPS --smiles "CC(=O)Oc1ccccc1C(=O)O" -o aspirin_chai1.cif
+
 # Protenix-2 all-atom complex folding (protein, DNA/RNA, SMILES/CCD, A3M MSA)
 ./zig-out/bin/zfold --model protenix2 --bf16 --sequence GWSTELEKHREELKEFLKKEGITNVEIRIDNGRLEVRVEGGTERLKRFLEELRQKLEKKGYTVDIKIE -o 6mrr_px2.cif
 ./zig-out/bin/zfold --model protenix2 --bf16 --dna CGCGAATTCGCG:CGCGAATTCGCG -o dna_px2.cif
@@ -134,4 +144,4 @@ zig build test --summary all
 
 ## License
 
-MIT (see [LICENSE](LICENSE)). Reference architectures and pretrained model weights are copyright their respective authors (Google DeepMind AlphaFold 2 CC BY 4.0, MIT Boltz team, Microsoft Research BioEmu team, ByteDance Protenix team, Apple Inc., Profluent Bio, Chan Zuckerberg Biohub).
+MIT (see [LICENSE](LICENSE)). Reference architectures and pretrained model weights are copyright their respective authors (Google DeepMind AlphaFold 2 CC BY 4.0, MIT Boltz team, Microsoft Research BioEmu team, ByteDance Protenix team, Chai Discovery Inc., Apple Inc., Profluent Bio, Chan Zuckerberg Biohub).

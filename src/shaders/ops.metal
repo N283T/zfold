@@ -2152,3 +2152,238 @@ kernel void px2_atom_pair_init(
     }
     P[((ulong)q * 128 + t) * p.atom_z + c] = val;
 }
+
+// ============================================================================
+// Chai-1 Specialized Kernels
+// ============================================================================
+
+// Chai-1 fused atom pair init + pair_update_block outer sum:
+// P[q, t, c] = b_ap[c] + W_ap[c, dist_bin] + W_ap[c, 12]/(1+sq) + (valid ? W_ap[c, 13] : 0)
+//            + c_q[q, c] + c_k[k_wrap, c] + (has_z ? z_p[tok[q], tok[k_wrap], c] : 0)
+struct ChaiAtomPairInitParams { uint N_pad; uint T; uint atom_z; uint has_z; };
+kernel void chai_atom_pair_init(
+    device const float *ref_pos [[buffer(0)]],
+    device const float *atom_mask [[buffer(1)]],
+    device const uint *atom_uid [[buffer(2)]],
+    device const float *w_ap [[buffer(3)]],
+    device const float *b_ap [[buffer(4)]],
+    device const float *c_q [[buffer(5)]],
+    device const float *c_k [[buffer(6)]],
+    device const float *z_p [[buffer(7)]],
+    device const uint *atom_tok [[buffer(8)]],
+    device float *P [[buffer(9)]],
+    constant ChaiAtomPairInitParams &p [[buffer(10)]],
+    uint3 gid [[thread_position_in_grid]]
+) {
+    const uint c = gid.x;
+    const uint t = gid.y;
+    const uint q = gid.z;
+    if (c >= p.atom_z || t >= 128 || q >= p.N_pad) return;
+
+    const int n_i = int(p.N_pad);
+    const int k_raw = int(q / 32) * 32 - 48 + int(t);
+    const bool in_bounds = (k_raw >= 0 && k_raw < n_i);
+    const uint kw = uint(((k_raw % n_i) + n_i) % n_i);
+
+    const float dx = ref_pos[(ulong)q * 3 + 0] - ref_pos[(ulong)kw * 3 + 0];
+    const float dy = ref_pos[(ulong)q * 3 + 1] - ref_pos[(ulong)kw * 3 + 1];
+    const float dz = ref_pos[(ulong)q * 3 + 2] - ref_pos[(ulong)kw * 3 + 2];
+    const float sq = dx * dx + dy * dy + dz * dz;
+
+    const bool valid = in_bounds && (atom_mask[q] > 0.5f) && (atom_mask[kw] > 0.5f) && (atom_uid[q] == atom_uid[kw]);
+    const float edges[10] = { 0.0f, 1.0f, 4.0f, 9.0f, 16.0f, 25.0f, 36.0f, 64.0f, 144.0f, 256.0f };
+    uint idx = 0;
+    for (uint e = 0; e < 10; e++) {
+        if (sq > edges[e]) idx += 1;
+    }
+    if (!valid) idx = 11;
+
+    device const float *wc = w_ap + (ulong)c * 14;
+    float val = b_ap[c] + wc[idx] + wc[12] / (1.0f + sq) + (valid ? wc[13] : 0.0f);
+    val += c_q[(ulong)q * p.atom_z + c] + c_k[(ulong)kw * p.atom_z + c];
+    if (p.has_z != 0) {
+        val += z_p[((ulong)atom_tok[q] * p.T + atom_tok[kw]) * p.atom_z + c];
+    }
+    P[((ulong)q * 128 + t) * p.atom_z + c] = val;
+}
+
+// Chai-1 AdaLN (no affine LN with eps=0.1, raw scale+1 and shift from ss[rows, 2*dim]):
+// Y[r, c] = ((X[r, c] - mean) * inv_std) * (SS[r, c] + 1.0f) + SS[r, dim + c]
+struct ChaiAdalnParams { uint rows; uint dim; float eps; };
+kernel void chai_adaln_raw(
+    device const float *X [[buffer(0)]],
+    device const float *SS [[buffer(1)]],
+    device float *Y [[buffer(2)]],
+    constant ChaiAdalnParams &p [[buffer(3)]],
+    uint r [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint tpg [[threads_per_threadgroup]]
+) {
+    if (r >= p.rows) return;
+    threadgroup float red[256];
+    device const float *xr = X + (ulong)r * p.dim;
+    device const float *ssr = SS + (ulong)r * (2 * p.dim);
+    device float *yr = Y + (ulong)r * p.dim;
+
+    float s = 0.0f;
+    for (uint c = tid; c < p.dim; c += tpg) s += xr[c];
+    red[tid] = s;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint step = tpg >> 1; step > 0; step >>= 1) {
+        if (tid < step) red[tid] += red[tid + step];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    const float mean = red[0] / float(p.dim);
+
+    float v = 0.0f;
+    for (uint c = tid; c < p.dim; c += tpg) {
+        const float d = xr[c] - mean;
+        v += d * d;
+    }
+    red[tid] = v;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint step = tpg >> 1; step > 0; step >>= 1) {
+        if (tid < step) red[tid] += red[tid + step];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    const float inv_std = rsqrt(red[0] / float(p.dim) + p.eps);
+
+    for (uint c = tid; c < p.dim; c += tpg) {
+        yr[c] = (xr[c] - mean) * inv_std * (ssr[c] + 1.0f) + ssr[p.dim + c];
+    }
+}
+
+// Chai-1 Windowed Atom Pair-Biased SDPA with same-ref-space mask (q_uid == k_uid) and fused sigmoid gate G.
+// 1 simdgroup (32 threads) per (q, h).
+kernel void chai_atom_window_sdpa(
+    device const float *Q [[buffer(0)]],
+    device const float *K [[buffer(1)]],
+    device const float *V [[buffer(2)]],
+    device const float *G [[buffer(3)]],
+    device const float *bias [[buffer(4)]],
+    device const float *atom_mask [[buffer(5)]],
+    device const uint *atom_uid [[buffer(6)]],
+    device float *O [[buffer(7)]],
+    constant AtomWindowSdpaParams &p [[buffer(8)]],
+    uint2 tg [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_threadgroup]]
+) {
+    const uint q = tg.x;
+    const uint h = tg.y;
+    if (q >= p.N_pad || h >= p.H) return;
+
+    const ulong hd = (ulong)p.H * p.D;
+    const ulong q_base = (ulong)q * hd + (ulong)h * p.D;
+    const int k_base_idx = int(q / 32) * 32 - 48;
+    const bool q_ok = (atom_mask[q] > 0.5f);
+    const uint q_u = atom_uid[q];
+
+    float q_reg[8];
+    float acc[8];
+    const uint chunks = (p.D + 31) / 32;
+    for (uint c = 0; c < chunks; c++) {
+        const uint d = lane + c * 32;
+        q_reg[c] = (d < p.D) ? Q[q_base + d] : 0.0f;
+        acc[c] = 0.0f;
+    }
+
+    float m_i = -INFINITY;
+    float l_i = 0.0f;
+    if (q_ok) {
+        for (uint t = 0; t < 128; t++) {
+            const int k = k_base_idx + int(t);
+            if (k < 0 || k >= int(p.N_pad) || atom_mask[k] <= 0.5f || atom_uid[k] != q_u) continue;
+            const ulong kv_base = (ulong)k * hd + (ulong)h * p.D;
+            float partial = 0.0f;
+            for (uint c = 0; c < chunks; c++) {
+                const uint d = lane + c * 32;
+                if (d < p.D) partial += q_reg[c] * K[kv_base + d];
+            }
+            const float score = simd_sum(partial) * p.scale
+                + bias[((ulong)q * 128 + t) * p.bias_stride + p.bias_off + h];
+            const float m_new = max(m_i, score);
+            const float alpha = (m_i == -INFINITY) ? 0.0f : exp(m_i - m_new);
+            const float prob = exp(score - m_new);
+            l_i = l_i * alpha + prob;
+            for (uint c = 0; c < chunks; c++) {
+                const uint d = lane + c * 32;
+                if (d < p.D) acc[c] = acc[c] * alpha + prob * V[kv_base + d];
+            }
+            m_i = m_new;
+        }
+    }
+
+    const float inv_l = (l_i > 0.0f) ? (1.0f / l_i) : 0.0f;
+    for (uint c = 0; c < chunks; c++) {
+        const uint d = lane + c * 32;
+        if (d < p.D) {
+            O[q_base + d] = sigmoid_f(G[q_base + d]) * (acc[c] * inv_l);
+        }
+    }
+}
+
+// Chai-1 8-head 8x8 Outer Product Mean: A, B [S, T, 64] -> O [T, T, 512]
+// O[(i*T + j)*512 + h*64 + a*8 + b] = sum_s A[(s*T + i)*64 + h*8 + a] * B[(s*T + j)*64 + h*8 + b]
+struct ChaiOpmParams { uint S; uint T; };
+kernel void chai_opm_8head(
+    device const float *A [[buffer(0)]],
+    device const float *B [[buffer(1)]],
+    device float *O [[buffer(2)]],
+    constant ChaiOpmParams &p [[buffer(3)]],
+    uint3 gid [[thread_position_in_grid]]
+) {
+    const uint idx = gid.x;
+    const uint j = gid.y;
+    const uint i = gid.z;
+    if (idx >= 512 || j >= p.T || i >= p.T) return;
+    const uint h = idx >> 6;
+    const uint ab = idx & 63;
+    const uint a = ab >> 3;
+    const uint b = ab & 7;
+    const uint ca = h * 8 + a;
+    const uint cb = h * 8 + b;
+    float acc = 0.0f;
+    for (uint s = 0; s < p.S; s++) {
+        acc += A[((ulong)s * p.T + i) * 64 + ca] * B[((ulong)s * p.T + j) * 64 + cb];
+    }
+    O[((ulong)i * p.T + j) * 512 + idx] = acc;
+}
+
+// Pair transpose: dst[j, i, c] = src[i, j, c]
+struct ChaiPairTransParams { uint T; uint C; };
+kernel void chai_pair_transpose(
+    device const float *src [[buffer(0)]],
+    device float *dst [[buffer(1)]],
+    constant ChaiPairTransParams &p [[buffer(2)]],
+    uint3 gid [[thread_position_in_grid]]
+) {
+    const uint c = gid.x;
+    const uint j = gid.y;
+    const uint i = gid.z;
+    if (c >= p.C || j >= p.T || i >= p.T) return;
+    dst[((ulong)j * p.T + i) * p.C + c] = src[((ulong)i * p.T + j) * p.C + c];
+}
+
+// Add scalar constant in-place: X[i] += val
+struct ChaiAddConstParams { uint n; float val; };
+kernel void chai_add_const(
+    device float *X [[buffer(0)]],
+    constant ChaiAddConstParams &p [[buffer(1)]],
+    uint i [[thread_position_in_grid]]
+) {
+    if (i < p.n) X[i] += p.val;
+}
+
+// Zero rows where mask[r] <= 0.5
+struct ChaiMaskRowsParams { uint rows; uint dim; };
+kernel void chai_mask_rows(
+    device float *X [[buffer(0)]],
+    device const float *mask [[buffer(1)]],
+    constant ChaiMaskRowsParams &p [[buffer(2)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    const uint c = gid.x;
+    const uint r = gid.y;
+    if (c >= p.dim || r >= p.rows) return;
+    if (mask[r] <= 0.5f) X[(ulong)r * p.dim + c] = 0.0f;
+}

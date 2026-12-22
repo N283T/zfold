@@ -20,6 +20,8 @@ pub const af2 = @import("af2.zig");
 pub const esmfold2_constants = @import("esmfold2_constants.zig");
 pub const esmfold2 = @import("esmfold2.zig");
 pub const protenix2 = @import("protenix2.zig");
+pub const esm2 = @import("esm2.zig");
+pub const chai1 = @import("chai1.zig");
 pub const cif_writer = @import("cif_writer.zig");
 
 test {
@@ -34,4 +36,6 @@ test {
     _ = af2;
     _ = esmfold2;
     _ = protenix2;
+    _ = esm2;
+    _ = chai1;
 }

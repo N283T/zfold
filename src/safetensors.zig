@@ -267,6 +267,16 @@ pub const Store = struct {
                     dst[i] = @intCast(rounded >> 16);
                 }
             },
+            .f16 => {
+                for (dst, 0..) |*d, i| {
+                    const h: f16 = @bitCast(std.mem.readInt(u16, raw[i * 2 ..][0..2], .little));
+                    const f: f32 = @floatCast(h);
+                    const bits: u32 = @bitCast(f);
+                    const lsb = (bits >> 16) & 1;
+                    const rounded = bits +% 0x7FFF +% lsb;
+                    d.* = @intCast(rounded >> 16);
+                }
+            },
             else => return error.UnsupportedDType,
         }
     }
