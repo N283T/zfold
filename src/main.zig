@@ -57,6 +57,13 @@ const usage_text =
     \\      --affinity           Predict protein-ligand binding affinity using Boltz-2 affinity head (works with any ligand-capable model)
     \\      --affinity-pose MODE Affinity 3D pose: input (default, score primary model pose) or rediffuse (Boltz-2 pocket diffusion)
     \\      --affinity-mw-correction Apply Boltz-2 molecular-weight IC50 calibration correction
+    \\      --input-structure P  Existing complex structure (.pdb/.cif) for direct --affinity scoring (skips de novo folding)
+    \\      --restraints JSON    RGI (Restraint-Guided Inference) JSON config (distance/angle/dihedral/RMSD/conformer; boltz2/protenix2/chai1/esmfold2/bioemu2)
+    \\      --inpaint PATH       PATCHR++ partial structure (.pdb/.cif) to complete via Template-Constrained Diffusion + LRD + junction relax
+    \\      --inpaint-window N   Stage-2 LRD boundary residue window around each template<->gap edge (default: 3)
+    \\      --inpaint-lrd-steps N Stage-2 LRD diffusion steps from sigma=1.5 A (default: 25)
+    \\      --inpaint-no-lrd     Disable Stage-2 Local Refinement Diffusion (run Stage-1 TCD only)
+    \\      --inpaint-no-relax   Disable PATCHR++ pure-Zig local junction peptide geometry relaxer
     \\      --bioemu2-dir DIR    Override BioEmu2 safetensors directory (default: ~/.cache/zfold/bioemu2)
     \\      --bioemu2-oracle DIR Run stage-by-stage BioEmu2 oracle verification dump into DIR
     \\      --af2-weights PATH   Override AF2 .safetensors file (default: ~/.cache/zfold/af2/model_1_ptm.safetensors)
@@ -116,6 +123,13 @@ const Config = struct {
     affinity: bool = false,
     affinity_pose: AffinityPoseMode = .input,
     affinity_mw_correction: bool = false,
+    input_structure: ?[]const u8 = null,
+    restraints: ?[]const u8 = null,
+    inpaint: ?[]const u8 = null,
+    inpaint_window: u32 = 3,
+    inpaint_lrd_steps: u32 = 25,
+    inpaint_no_lrd: bool = false,
+    inpaint_no_relax: bool = false,
     bioemu2_dir: ?[]const u8 = null,
     bioemu2_oracle: ?[]const u8 = null,
     bioemu2_mode: zfold.bioemu2.Mode = .equilibrium,
@@ -210,6 +224,22 @@ fn parseArgs(arena: std.mem.Allocator, args: []const []const u8) !Config {
             } else fail("invalid --affinity-pose '{s}' (want input or rediffuse)", .{v});
         } else if (std.mem.eql(u8, a, "--affinity-mw-correction")) {
             c.affinity_mw_correction = true;
+        } else if (std.mem.eql(u8, a, "--input-structure")) {
+            c.input_structure = nextVal(args, &i, a);
+        } else if (std.mem.eql(u8, a, "--restraints")) {
+            c.restraints = nextVal(args, &i, a);
+        } else if (std.mem.eql(u8, a, "--inpaint")) {
+            c.inpaint = nextVal(args, &i, a);
+        } else if (std.mem.eql(u8, a, "--inpaint-window")) {
+            const v = nextVal(args, &i, a);
+            c.inpaint_window = std.fmt.parseInt(u32, v, 10) catch fail("invalid --inpaint-window '{s}'", .{v});
+        } else if (std.mem.eql(u8, a, "--inpaint-lrd-steps")) {
+            const v = nextVal(args, &i, a);
+            c.inpaint_lrd_steps = std.fmt.parseInt(u32, v, 10) catch fail("invalid --inpaint-lrd-steps '{s}'", .{v});
+        } else if (std.mem.eql(u8, a, "--inpaint-no-lrd")) {
+            c.inpaint_no_lrd = true;
+        } else if (std.mem.eql(u8, a, "--inpaint-no-relax")) {
+            c.inpaint_no_relax = true;
         } else if (std.mem.eql(u8, a, "--bioemu2-dir")) {
             c.bioemu2_dir = nextVal(args, &i, a);
         } else if (std.mem.eql(u8, a, "--bioemu2-oracle")) {
@@ -306,8 +336,8 @@ fn parseArgs(arena: std.mem.Allocator, args: []const []const u8) !Config {
     }
     c.smiles_list = try smiles_arr.toOwnedSlice(arena);
     c.ccd_list = try ccd_arr.toOwnedSlice(arena);
-    const has_any = (c.sequence != null or c.fasta != null or c.dna != null or c.rna != null or c.smiles_list.len > 0 or c.ccd_list.len > 0);
-    if (!has_any) fail("provide --sequence, --fasta, --dna, --rna, --smiles, or --ccd (see --help)", .{});
+    const has_any = (c.sequence != null or c.fasta != null or c.dna != null or c.rna != null or c.smiles_list.len > 0 or c.ccd_list.len > 0 or c.input_structure != null);
+    if (!has_any) fail("provide --sequence, --fasta, --dna, --rna, --smiles, --ccd, or --input-structure (see --help)", .{});
     return c;
 }
 
@@ -399,6 +429,11 @@ pub fn main(init: std.process.Init) !void {
     }
 
     const t_start = std.Io.Clock.awake.now(io);
+    if (cfg.input_structure != null) {
+        if (!cfg.affinity) fail("--input-structure currently requires --affinity (for structure completion use --inpaint)", .{});
+        try runDirectAffinity(arena, gpa, io, &eng, &cfg, home, t_start);
+        return;
+    }
     if (std.mem.eql(u8, cfg.model, "boltz2")) {
         try runBoltz2(arena, gpa, io, &eng, &cfg, home, t_start);
         return;
@@ -424,8 +459,8 @@ pub fn main(init: std.process.Init) !void {
         return;
     }
 
-    if (cfg.dna != null or cfg.rna != null or cfg.smiles_list.len > 0 or cfg.ccd_list.len > 0 or cfg.affinity) {
-        fail("--dna, --rna, --smiles, --ccd, and --affinity are supported with --model boltz2, protenix2, chai1, esmfold2, or bioemu2", .{});
+    if (cfg.dna != null or cfg.rna != null or cfg.smiles_list.len > 0 or cfg.ccd_list.len > 0 or cfg.affinity or cfg.restraints != null or cfg.inpaint != null) {
+        fail("--dna, --rna, --smiles, --ccd, --affinity, --restraints, and --inpaint are supported with --model boltz2, protenix2, chai1, esmfold2, or bioemu2", .{});
     }
 
     const seq_spec: []const u8 = if (cfg.sequence) |s|
@@ -943,6 +978,265 @@ fn runUniversalAffinity(
     return res;
 }
 
+const LoadedGuidance = struct {
+    rgi_eng: ?zfold.rgi.RestraintEngine = null,
+    inpaint_plan: ?zfold.inpaint.InpaintPlan = null,
+
+    fn load(
+        gpa: std.mem.Allocator,
+        io: std.Io,
+        cfg: *const Config,
+        atoms: []const zfold.boltz2.AtomRecord,
+        chains: []const zfold.boltz2.ChainInput,
+    ) !LoadedGuidance {
+        var out: LoadedGuidance = .{};
+        errdefer out.deinit();
+
+        if (cfg.restraints) |rpath| {
+            const r_eng = zfold.rgi.RestraintEngine.loadJsonFile(gpa, io, rpath, atoms, chains) catch |err|
+                fail("RGI restraints load ({s}): {s}", .{ rpath, @errorName(err) });
+            if (!cfg.quiet) {
+                std.debug.print("[rgi] Loaded {s}: {d} dist, {d} angle, {d} dihedral, {d} rmsd, {d} conformer ({d} active atoms)\n", .{
+                    rpath,
+                    r_eng.distances.items.len,
+                    r_eng.angles.items.len,
+                    r_eng.dihedrals.items.len,
+                    r_eng.rmsds.items.len,
+                    r_eng.conformers.items.len,
+                    r_eng.active_atoms.len,
+                });
+            }
+            out.rgi_eng = r_eng;
+        }
+
+        if (cfg.inpaint) |ipath| {
+            const opts = zfold.inpaint.InpaintOptions{
+                .lrd_enabled = !cfg.inpaint_no_lrd,
+                .lrd_window = cfg.inpaint_window,
+                .lrd_steps = cfg.inpaint_lrd_steps,
+                .relax_junctions = !cfg.inpaint_no_relax,
+            };
+            const plan = zfold.inpaint.InpaintPlan.fromFile(gpa, io, ipath, atoms, opts) catch |err|
+                fail("PATCHR++ inpaint load ({s}): {s}", .{ ipath, @errorName(err) });
+            if (!cfg.quiet) {
+                std.debug.print("[inpaint] Template {s}: matched {d}/{d} residues ({d}/{d} atoms), boundary={d} atoms (LRD={any}, win=+/-{d}, steps={d}, relax={any})\n", .{
+                    ipath,
+                    plan.n_matched_residues,
+                    plan.n_total_residues,
+                    plan.n_matched_atoms,
+                    atoms.len,
+                    plan.n_boundary_atoms,
+                    opts.lrd_enabled,
+                    opts.lrd_window,
+                    opts.lrd_steps,
+                    opts.relax_junctions,
+                });
+            }
+            out.inpaint_plan = plan;
+        }
+
+        return out;
+    }
+
+    fn asGuidance(self: *const LoadedGuidance) zfold.inpaint.DiffusionGuidance {
+        return .{
+            .rgi = if (self.rgi_eng) |*r| r else null,
+            .inpaint = if (self.inpaint_plan) |*p| p else null,
+        };
+    }
+
+    fn relaxIfNeeded(
+        self: *const LoadedGuidance,
+        gpa: std.mem.Allocator,
+        cfg: *const Config,
+        atoms: []const zfold.boltz2.AtomRecord,
+        coords: []f32,
+    ) !void {
+        if (self.inpaint_plan) |*plan| {
+            if (plan.opts.relax_junctions) {
+                const rep = try zfold.inpaint.relaxJunctions(gpa, atoms, plan, coords);
+                if (!cfg.quiet and rep.n_junctions > 0) {
+                    std.debug.print("[inpaint] Relaxed {d} junction(s): max C-N bond error {d:.3} A -> {d:.3} A\n", .{
+                        rep.n_junctions,
+                        rep.max_bond_err_before,
+                        rep.max_bond_err_after,
+                    });
+                }
+            }
+        }
+    }
+
+    fn deinit(self: *LoadedGuidance) void {
+        if (self.rgi_eng) |*r| r.deinit();
+        if (self.inpaint_plan) |*p| p.deinit();
+        self.* = undefined;
+    }
+};
+
+/// Direct Boltz-2 binding affinity scoring on an existing crystal/docked `.pdb`/`.cif` complex
+/// (zero de novo folding!). Auto-extracts polymer sequences if `--sequence`/`--fasta` are omitted.
+fn runDirectAffinity(
+    arena: std.mem.Allocator,
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    eng: *zfold.gpu.Engine,
+    cfg: *const Config,
+    home: []const u8,
+    t_start: std.Io.Timestamp,
+) !void {
+    const struct_path = cfg.input_structure.?;
+    var parsed = zfold.structure_io.readStructureFile(gpa, io, struct_path) catch |err|
+        fail("read --input-structure ({s}): {s}", .{ struct_path, @errorName(err) });
+    defer parsed.deinit();
+
+    var extracted_chains: []zfold.structure_io.ExtractedChain = &.{};
+    defer {
+        for (extracted_chains) |c| gpa.free(c.seq);
+        if (extracted_chains.len > 0) gpa.free(extracted_chains);
+    }
+
+    var chain_inputs: std.ArrayList(zfold.boltz2.ChainInput) = .empty;
+    defer chain_inputs.deinit(gpa);
+
+    const has_explicit_poly = (cfg.sequence != null or cfg.fasta != null or cfg.dna != null or cfg.rna != null);
+    if (has_explicit_poly) {
+        const prot_spec_opt: ?[]const u8 = if (cfg.sequence) |s|
+            s
+        else if (cfg.fasta) |fp|
+            try readFasta(arena, io, fp)
+        else
+            null;
+        if (prot_spec_opt) |pspec| {
+            var it = std.mem.splitScalar(u8, pspec, ':');
+            while (it.next()) |raw| {
+                const s = std.mem.trim(u8, raw, " \t\r\n");
+                if (s.len > 0) try chain_inputs.append(gpa, .{ .protein = s });
+            }
+        }
+        if (cfg.dna) |dspec| {
+            var it = std.mem.splitScalar(u8, dspec, ':');
+            while (it.next()) |raw| {
+                const s = std.mem.trim(u8, raw, " \t\r\n");
+                if (s.len > 0) try chain_inputs.append(gpa, .{ .dna = s });
+            }
+        }
+        if (cfg.rna) |rspec| {
+            var it = std.mem.splitScalar(u8, rspec, ':');
+            while (it.next()) |raw| {
+                const s = std.mem.trim(u8, raw, " \t\r\n");
+                if (s.len > 0) try chain_inputs.append(gpa, .{ .rna = s });
+            }
+        }
+    } else {
+        extracted_chains = try zfold.structure_io.extractPolymerChains(gpa, &parsed);
+        for (extracted_chains) |ch| {
+            switch (ch.kind) {
+                .protein => try chain_inputs.append(gpa, .{ .protein = ch.seq }),
+                .dna => try chain_inputs.append(gpa, .{ .dna = ch.seq }),
+                .rna => try chain_inputs.append(gpa, .{ .rna = ch.seq }),
+                .nonpolymer => {},
+            }
+        }
+    }
+
+    var ligands: std.ArrayList(zfold.ligand.Ligand) = .empty;
+    defer {
+        for (ligands.items) |*l| l.deinit();
+        ligands.deinit(gpa);
+    }
+    try ligands.ensureTotalCapacity(gpa, cfg.smiles_list.len + cfg.ccd_list.len);
+    for (cfg.smiles_list, 0..) |smi, idx| {
+        var cid_buf: [16]u8 = undefined;
+        const cid = try std.fmt.bufPrint(&cid_buf, "LIG{d}", .{idx + 1});
+        const lig = zfold.ligand.fromSmiles(gpa, smi, cid, cfg.seed +% idx) catch |err|
+            fail("SMILES parse/embed ({s}): {s}", .{ smi, @errorName(err) });
+        ligands.appendAssumeCapacity(lig);
+        try chain_inputs.append(gpa, .{ .ligand = &ligands.items[ligands.items.len - 1] });
+    }
+    for (cfg.ccd_list, 0..) |code_or_path, idx| {
+        const lig = zfold.ligand.loadCcd(gpa, io, code_or_path, cfg.ccd_dir, home, cfg.seed +% 1000 +% idx) catch |err|
+            fail("CCD load ({s}): {s}", .{ code_or_path, @errorName(err) });
+        ligands.appendAssumeCapacity(lig);
+        try chain_inputs.append(gpa, .{ .ligand = &ligands.items[ligands.items.len - 1] });
+    }
+    if (ligands.items.len == 0) {
+        fail("--input-structure --affinity requires --smiles or --ccd to define the target ligand chemistry", .{});
+    }
+
+    var msa_parsed: ?zfold.msa.Msa = null;
+    defer if (msa_parsed) |*m| m.deinit();
+    const max_msa: u32 = if (cfg.n_msa_set) cfg.n_msa else 1024;
+    if (cfg.msa_spec) |spec| {
+        const path = std.mem.trim(u8, spec, " \t\r\n");
+        if (path.len > 0) {
+            msa_parsed = zfold.msa.Msa.readA3mFile(gpa, io, path, max_msa) catch |err|
+                fail("MSA load ({s}): {s}", .{ path, @errorName(err) });
+        }
+    }
+
+    // Build canonical AtomRecord table and align crystal/docked coordinates onto it
+    var full_inp = zfold.boltz2.Boltz2Input.buildComplex(gpa, eng, chain_inputs.items, null, 1, null) catch |err|
+        fail("direct affinity featurize: {s}", .{@errorName(err)});
+    const canonical_atoms = try gpa.dupe(zfold.boltz2.AtomRecord, full_inp.atoms);
+    defer gpa.free(canonical_atoms);
+    const n_tokens_full = full_inp.n_tokens;
+    full_inp.deinit();
+
+    const mapped = try zfold.structure_io.alignTemplateToTarget(gpa, &parsed, canonical_atoms);
+    defer gpa.free(mapped.coords);
+    defer gpa.free(mapped.mask);
+
+    if (!cfg.quiet) {
+        std.debug.print("[input-structure] {s}: matched {d}/{d} residues ({d}/{d} atoms), {d} chain(s), {d} tokens\n", .{
+            struct_path,
+            mapped.n_matched_residues,
+            mapped.n_total_residues,
+            mapped.n_matched_atoms,
+            canonical_atoms.len,
+            chain_inputs.items.len,
+            n_tokens_full,
+        });
+    }
+
+    const aff_res = try runUniversalAffinity(
+        arena,
+        gpa,
+        io,
+        eng,
+        cfg,
+        home,
+        chain_inputs.items,
+        if (msa_parsed) |*m| m else null,
+        max_msa,
+        canonical_atoms,
+        mapped.coords,
+        null,
+        null,
+        null,
+    );
+
+    if (cfg.json_summary) |jpath| {
+        const jfile = try std.Io.Dir.cwd().createFile(io, jpath, .{});
+        defer jfile.close(io);
+        var jbuf: [16 * 1024]u8 = undefined;
+        var jfw = jfile.writerStreaming(io, &jbuf);
+        const jw = &jfw.interface;
+        const total_s = elapsedMs(t_start, std.Io.Clock.awake.now(io)) / 1000.0;
+        try jw.print(
+            "{{\n  \"version\": \"{s}\",\n  \"mode\": \"direct_affinity\",\n  \"input_structure\": \"{s}\",\n  \"matched_atoms\": {d},\n  \"total_atoms\": {d},\n  \"elapsed_s\": {d:.3},\n",
+            .{ build_options.version, struct_path, mapped.n_matched_atoms, canonical_atoms.len, total_s },
+        );
+        try writeAffinityJsonFields(jw, aff_res, cfg.affinity_pose);
+        try jw.writeAll("}\n");
+        try jw.flush();
+    }
+
+    const t_end = std.Io.Clock.awake.now(io);
+    if (!cfg.quiet) {
+        std.debug.print("Direct affinity scoring done in {d:.2} s total.\n", .{elapsedMs(t_start, t_end) / 1000.0});
+    }
+}
+
 fn runBoltz2(
     arena: std.mem.Allocator,
     gpa: std.mem.Allocator,
@@ -1176,6 +1470,9 @@ fn runBoltz2(
         } else |_| {}
     }
 
+    var guided = try LoadedGuidance.load(gpa, io, cfg, inp.atoms, chain_inputs.items);
+    defer guided.deinit();
+
     const K: usize = cfg.num_samples;
     if (!cfg.quiet) std.debug.print("[3/4] Sampling Boltz-2 diffusion ({d} sample(s) x {d} steps, seed={d})...\n", .{ K, cfg.steps, cfg.seed });
     const samples = try gpa.alloc([]f32, K);
@@ -1184,8 +1481,9 @@ fn runBoltz2(
         for (samples[0..samples_done]) |s| gpa.free(s);
         gpa.free(samples);
     }
+    const nr3_relax: usize = @as(usize, inp.n_atoms_real) * 3;
     for (0..K) |si| {
-        samples[si] = try model.sample(
+        samples[si] = try model.sampleGuided(
             eng,
             &inp,
             &trunk,
@@ -1194,8 +1492,10 @@ fn runBoltz2(
             cfg.seed +% si,
             zfold.boltz2.default_noise_scale,
             zfold.boltz2.default_step_scale,
+            guided.asGuidance(),
         );
         samples_done += 1;
+        try guided.relaxIfNeeded(gpa, cfg, inp.atoms, samples[si][0..nr3_relax]);
     }
     const t3 = std.Io.Clock.awake.now(io);
     if (!cfg.quiet) std.debug.print("      Diffusion done in {d:.0} ms\n", .{elapsedMs(t2b, t3)});
@@ -1474,9 +1774,12 @@ fn runBioEmu2(
             } else |_| {}
         }
 
+        var guided = try LoadedGuidance.load(gpa, io, cfg, inp.atoms, chain_inputs.items);
+        defer guided.deinit();
+
         if (!cfg.quiet) std.debug.print("[3/3] Sampling BioEmu2 EDM ({d} sample(s) x {d} steps, seed={d})...\n", .{ K, cfg.steps, cfg.seed });
         for (0..K) |si| {
-            const coords = try model.sample(
+            const coords = try model.sampleGuided(
                 eng,
                 &inp,
                 &ctx,
@@ -1484,8 +1787,10 @@ fn runBioEmu2(
                 cfg.seed +% si,
                 zfold.bioemu2.default_noise_scale,
                 step_scale,
+                guided.asGuidance(),
             );
             errdefer gpa.free(coords);
+            try guided.relaxIfNeeded(gpa, cfg, inp.atoms, coords[0..nr3]);
             if (si == 0) {
                 try zfold.cif_writer.writeBoltz2Structure(io, cfg.out_path, &inp, coords[0..nr3], null);
             }
@@ -1558,8 +1863,8 @@ fn runAf2(
     home: []const u8,
     t_start: std.Io.Timestamp,
 ) !void {
-    if (cfg.dna != null or cfg.rna != null or cfg.smiles_list.len > 0 or cfg.ccd_list.len > 0 or cfg.affinity) {
-        fail("AlphaFold 2 supports protein chains only (use --model boltz2, protenix2, chai1, esmfold2, or bioemu2 for ligands/affinity)", .{});
+    if (cfg.dna != null or cfg.rna != null or cfg.smiles_list.len > 0 or cfg.ccd_list.len > 0 or cfg.affinity or cfg.restraints != null or cfg.inpaint != null) {
+        fail("AlphaFold 2 supports protein chains only (use --model boltz2, protenix2, chai1, esmfold2, or bioemu2 for ligands/affinity/restraints/inpaint)", .{});
     }
     const seq_spec: []const u8 = if (cfg.sequence) |s|
         s
@@ -1750,13 +2055,17 @@ fn runEsmfold2(
         var prep = try model.prepareDiffusion(eng, &inp, &trunk);
         defer prep.deinit();
 
+        var guided = try LoadedGuidance.load(gpa, io, cfg, inp.atom_records, chain_inputs.items);
+        defer guided.deinit();
+
         const steps = if (cfg.steps_set) cfg.steps else zfold.esmfold2.default_steps;
         const step_scale = cfg.step_scale orelse zfold.esmfold2.default_step_scale;
         if (!cfg.quiet) std.debug.print("[3/4] Sampling ESMFold2 Karras EDM ({d} sample(s), schedule={d}, seed={d})...\n", .{ K, steps, cfg.seed });
 
         for (0..K) |si| {
-            const coords = try model.sample(eng, &inp, &prep, steps, cfg.seed +% si, step_scale);
+            const coords = try model.sampleGuided(eng, &inp, &prep, steps, cfg.seed +% si, step_scale, guided.asGuidance());
             errdefer gpa.free(coords);
+            try guided.relaxIfNeeded(gpa, cfg, inp.atom_records, coords[0..nr3]);
             var conf = try model.runConfidence(eng, &inp, &trunk, coords);
             errdefer conf.deinit();
             const is_multi = chain_inputs.items.len > 1;
@@ -1975,13 +2284,17 @@ fn runProtenix2(
         var prep = try model.prepareDiffusion(eng, &inp, &trunk);
         defer prep.deinit();
 
+        var guided = try LoadedGuidance.load(gpa, io, cfg, inp.atom_records, chain_inputs.items);
+        defer guided.deinit();
+
         const steps = if (cfg.steps_set) cfg.steps else zfold.protenix2.default_steps;
         const step_scale = cfg.step_scale orelse zfold.protenix2.default_step_scale;
         if (!cfg.quiet) std.debug.print("[3/4] Sampling Protenix-2 Karras EDM ({d} sample(s), {d} steps, seed={d})...\n", .{ K, steps, cfg.seed });
 
         for (0..K) |si| {
-            const coords = try model.sample(eng, &inp, &prep, steps, cfg.seed +% si, step_scale);
+            const coords = try model.sampleGuided(eng, &inp, &prep, steps, cfg.seed +% si, step_scale, guided.asGuidance());
             errdefer gpa.free(coords);
+            try guided.relaxIfNeeded(gpa, cfg, inp.atom_records, coords[0..nr3]);
             var conf = try model.runConfidence(eng, &inp, &trunk, coords);
             errdefer conf.deinit();
             const is_multi = chain_inputs.items.len > 1;
@@ -2224,13 +2537,17 @@ fn runChai1(
         var prep = try model.prepareDiffusion(eng, &inp, &trunk);
         defer prep.deinit();
 
+        var guided = try LoadedGuidance.load(gpa, io, cfg, inp.atom_records, chain_inputs.items);
+        defer guided.deinit();
+
         const steps = if (cfg.steps_set) cfg.steps else zfold.chai1.default_steps;
         if (!cfg.quiet) std.debug.print("[3/4] Sampling Chai-1 Heun EDM ({d} sample(s), {d} steps, seed={d})...\n", .{ K, steps, cfg.seed });
 
         const nr3: usize = @as(usize, inp.n_atoms_real) * 3;
         for (0..K) |si| {
-            const coords = try model.sample(eng, &inp, &prep, steps, cfg.seed +% si);
+            const coords = try model.sampleGuided(eng, &inp, &prep, steps, cfg.seed +% si, guided.asGuidance());
             errdefer gpa.free(coords);
+            try guided.relaxIfNeeded(gpa, cfg, inp.atom_records, coords[0..nr3]);
             var conf = try model.runConfidence(eng, &inp, &trunk, coords);
             errdefer conf.deinit();
             const is_multi = chain_inputs.items.len > 1;

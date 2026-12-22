@@ -24,6 +24,7 @@ const aa = @import("aa_templates.zig");
 const nuc = @import("nucleic_templates.zig");
 const ligand = @import("ligand.zig");
 const boltz2 = @import("boltz2.zig");
+const inpaint_mod = @import("inpaint.zig");
 const msa_mod = @import("msa.zig");
 const cif_writer = @import("cif_writer.zig");
 
@@ -2456,15 +2457,29 @@ pub const Model = struct {
         seed: u64,
         step_scale: f32,
     ) ![]f32 {
+        return self.sampleGuided(eng, inp, prep, n_steps, seed, step_scale, .{});
+    }
+
+    pub fn sampleGuided(
+        self: *const Model,
+        eng: *gpu.Engine,
+        inp: *const Px2Input,
+        prep: *const DiffPrep,
+        n_steps: u32,
+        seed: u64,
+        step_scale: f32,
+        guidance: inpaint_mod.DiffusionGuidance,
+    ) ![]f32 {
         const N_real: usize = inp.n_atoms_real;
+        const N3 = N_real * 3;
         var dsc = try DiffScratch.init(eng, inp.n_tokens, inp.n_atoms_pad);
         defer dsc.deinit();
 
-        const x = try self.allocator.alloc(f32, N_real * 3);
+        const x = try self.allocator.alloc(f32, N3);
         errdefer self.allocator.free(x);
-        const x_noisy = try self.allocator.alloc(f32, N_real * 3);
+        const x_noisy = try self.allocator.alloc(f32, N3);
         defer self.allocator.free(x_noisy);
-        const x_den = try self.allocator.alloc(f32, N_real * 3);
+        const x_den = try self.allocator.alloc(f32, N3);
         defer self.allocator.free(x_den);
 
         const sched = try self.allocator.alloc(f32, n_steps + 1);
@@ -2479,27 +2494,85 @@ pub const Model = struct {
 
         var prng = std.Random.DefaultPrng.init(seed);
         const rng = prng.random();
-        for (0..N_real * 3) |i| x[i] = sched[0] * rng.floatNorm(f32);
+        var inp_state: ?inpaint_mod.InpaintState = if (guidance.inpaint) |plan|
+            try inpaint_mod.InpaintState.initFromPlan(self.allocator, plan)
+        else
+            null;
+        defer if (inp_state) |*s| s.deinit();
+
+        for (0..N3) |i| x[i] = sched[0] * rng.floatNorm(f32);
 
         for (0..n_steps) |si| {
             const c_last = sched[si];
             const c_cur = sched[si + 1];
-            // Center + random SO(3) rotation + translation (Alg. 19)
-            centreRandomAugment(x, N_real, rng);
+            if (inp_state == null) {
+                centreRandomAugment(x, N_real, rng);
+            }
 
             const gamma: f32 = if (c_cur > 1.0) 0.8 else 0.0;
             const t_hat = c_last * (gamma + 1.0);
             const delta_s = @sqrt(@max(t_hat * t_hat - c_last * c_last, 0.0));
-            for (0..N_real * 3) |i| {
+            for (0..N3) |i| {
                 x_noisy[i] = x[i] + 1.003 * delta_s * rng.floatNorm(f32);
             }
+            if (inp_state) |*st_i| {
+                st_i.injectNoise(x_noisy, t_hat, rng);
+            }
             try self.denoiseStep(eng, inp, prep, x_noisy, t_hat, x_den, &dsc);
+            if (guidance.rgi) |re| {
+                try re.minimize(x_den, t_hat);
+            }
+            if (inp_state) |*st_i| {
+                st_i.syncRigidAlign(x_noisy, x_den);
+            }
             const dt = c_cur - t_hat;
             const coeff = step_scale * dt / t_hat;
-            for (0..N_real * 3) |i| {
+            for (0..N3) |i| {
                 x[i] = x_noisy[i] + coeff * (x_noisy[i] - x_den[i]);
             }
+            if (inp_state) |*st_i| {
+                st_i.resetFixed(x);
+            }
         }
+
+        if (guidance.inpaint) |plan| {
+            if (plan.opts.lrd_enabled and plan.n_boundary_atoms > 0 and plan.opts.lrd_steps > 0) {
+                const lrd_sigmas = try inpaint_mod.buildLrdSchedule(
+                    self.allocator,
+                    plan.opts.lrd_sigma_start,
+                    16.0 * 4e-4,
+                    7.0,
+                    plan.opts.lrd_steps,
+                );
+                defer self.allocator.free(lrd_sigmas);
+                var lrd_state = try inpaint_mod.InpaintState.initForLrd(self.allocator, plan, x);
+                defer lrd_state.deinit();
+
+                for (0..N3) |i| x[i] += lrd_sigmas[0] * rng.floatNorm(f32);
+                lrd_state.resetFixed(x);
+
+                for (0..plan.opts.lrd_steps) |si| {
+                    const c_last = lrd_sigmas[si];
+                    const c_cur = lrd_sigmas[si + 1];
+                    const gamma: f32 = if (c_cur > 1.0) 0.8 else 0.0;
+                    const t_hat = c_last * (gamma + 1.0);
+                    const delta_s = @sqrt(@max(t_hat * t_hat - c_last * c_last, 0.0));
+                    for (0..N3) |i| x_noisy[i] = x[i] + 1.003 * delta_s * rng.floatNorm(f32);
+                    lrd_state.injectNoise(x_noisy, t_hat, rng);
+
+                    try self.denoiseStep(eng, inp, prep, x_noisy, t_hat, x_den, &dsc);
+                    if (guidance.rgi) |re| {
+                        try re.minimize(x_den, t_hat);
+                    }
+                    lrd_state.syncRigidAlign(x_noisy, x_den);
+                    const coeff = step_scale * (c_cur - t_hat) / t_hat;
+                    for (0..N3) |i| x[i] = x_noisy[i] + coeff * (x_noisy[i] - x_den[i]);
+                    lrd_state.resetFixed(x);
+                }
+            }
+            inpaint_mod.alignBackToOriginal(plan, x);
+        }
+
         return x;
     }
 

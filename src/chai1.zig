@@ -30,6 +30,7 @@ const aa = @import("aa_templates.zig");
 const nuc = @import("nucleic_templates.zig");
 const ligand = @import("ligand.zig");
 const boltz2 = @import("boltz2.zig");
+const inpaint_mod = @import("inpaint.zig");
 const msa_mod = @import("msa.zig");
 
 pub const c_s: u32 = 384;
@@ -2939,6 +2940,55 @@ pub const Model = struct {
         return @sqrt(-2.0 * @log(r1)) * @cos(2.0 * std.math.pi * r2);
     }
 
+    fn centerAndRotateJoint(coords: []f32, tmpl: []f32, fixed_mask: []const bool, n_real: usize, rng: *std.Random.DefaultPrng) void {
+        var mean: [3]f32 = .{ 0, 0, 0 };
+        var cnt: f32 = 0;
+        for (0..n_real) |i| {
+            if (!fixed_mask[i]) continue;
+            mean[0] += tmpl[i * 3 + 0];
+            mean[1] += tmpl[i * 3 + 1];
+            mean[2] += tmpl[i * 3 + 2];
+            cnt += 1;
+        }
+        const inv: f32 = 1.0 / @max(cnt, 1.0);
+        mean[0] *= inv;
+        mean[1] *= inv;
+        mean[2] *= inv;
+
+        var q: [4]f32 = .{ randn(rng), randn(rng), randn(rng), randn(rng) };
+        const qn = @sqrt(q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]);
+        if (qn > 1e-8) {
+            for (&q) |*v| v.* /= qn;
+        } else {
+            q = .{ 1, 0, 0, 0 };
+        }
+        const w = q[0];
+        const xq = q[1];
+        const yq = q[2];
+        const zq = q[3];
+        const R: [3][3]f32 = .{
+            .{ 1 - 2 * (yq * yq + zq * zq), 2 * (xq * yq - zq * w), 2 * (xq * zq + yq * w) },
+            .{ 2 * (xq * yq + zq * w), 1 - 2 * (xq * xq + zq * zq), 2 * (yq * zq - xq * w) },
+            .{ 2 * (xq * zq - yq * w), 2 * (yq * zq + xq * w), 1 - 2 * (xq * xq + yq * yq) },
+        };
+        for (0..n_real) |i| {
+            const px = coords[i * 3 + 0] - mean[0];
+            const py = coords[i * 3 + 1] - mean[1];
+            const pz = coords[i * 3 + 2] - mean[2];
+            coords[i * 3 + 0] = R[0][0] * px + R[0][1] * py + R[0][2] * pz;
+            coords[i * 3 + 1] = R[1][0] * px + R[1][1] * py + R[1][2] * pz;
+            coords[i * 3 + 2] = R[2][0] * px + R[2][1] * py + R[2][2] * pz;
+
+            const tx = tmpl[i * 3 + 0] - mean[0];
+            const ty = tmpl[i * 3 + 1] - mean[1];
+            const tz = tmpl[i * 3 + 2] - mean[2];
+            tmpl[i * 3 + 0] = R[0][0] * tx + R[0][1] * ty + R[0][2] * tz;
+            tmpl[i * 3 + 1] = R[1][0] * tx + R[1][1] * ty + R[1][2] * tz;
+            tmpl[i * 3 + 2] = R[2][0] * tx + R[2][1] * ty + R[2][2] * tz;
+        }
+        @memset(coords[n_real * 3 ..], 0);
+    }
+
     fn centerAndRotate(coords: []f32, n_real: usize, rng: *std.Random.DefaultPrng) void {
         var mean: [3]f32 = .{ 0, 0, 0 };
         for (0..n_real) |i| {
@@ -2988,9 +3038,23 @@ pub const Model = struct {
         n_steps: u32,
         seed: u64,
     ) ![]f32 {
+        return self.sampleGuided(eng, inp, prep, n_steps, seed, .{});
+    }
+
+    /// Guided Chai-1 diffusion sampling with optional RGI restraints and PATCHR++ inpainting.
+    pub fn sampleGuided(
+        self: *const Model,
+        eng: *gpu.Engine,
+        inp: *const ChaiInput,
+        prep: *const DiffPrep,
+        n_steps: u32,
+        seed: u64,
+        guidance: inpaint_mod.DiffusionGuidance,
+    ) ![]f32 {
         const T = inp.n_tokens;
         const N_pad = inp.n_atoms_pad;
         const N_real = inp.n_atoms_real;
+        const N_real3: usize = @as(usize, N_real) * 3;
         const N = @max(n_steps, 2);
 
         var sc = try DiffScratch.init(eng, T, N_pad);
@@ -3019,40 +3083,108 @@ pub const Model = struct {
         }
 
         var rng = std.Random.DefaultPrng.init(seed);
-        for (0..@as(usize, N_real) * 3) |i| x[i] = randn(&rng) * sigmas[0];
-        @memset(x[@as(usize, N_real) * 3 ..], 0);
+        var inp_state: ?inpaint_mod.InpaintState = if (guidance.inpaint) |plan|
+            try inpaint_mod.InpaintState.initFromPlan(self.allocator, plan)
+        else
+            null;
+        defer if (inp_state) |*s| s.deinit();
+
+        for (0..N_real3) |i| x[i] = randn(&rng) * sigmas[0];
+        @memset(x[N_real3..], 0);
 
         const gamma_val: f32 = @min(80.0 / @as(f32, @floatFromInt(N)), @sqrt(@as(f32, 2.0)) - 1.0);
         for (0..N - 1) |step| {
             const sc_t = sigmas[step];
-            const sn_t = sigmas[step + 1];
-            centerAndRotate(x, N_real, &rng);
+            const sn_t = if (inp_state != null and step + 1 == N - 1) @as(f32, 0.0) else sigmas[step + 1];
+            if (inp_state) |*st_i| {
+                // Keep Chai-1's native center+SO(3) augmentation on BOTH x and tmpl_coords identically!
+                centerAndRotateJoint(x, st_i.tmpl_coords, st_i.fixed_mask, N_real, &rng);
+            } else {
+                centerAndRotate(x, N_real, &rng);
+            }
 
             const gamma: f32 = if (sc_t >= 4e-4 and sc_t <= 80.0) gamma_val else 0.0;
             const sh: f32 = sc_t * (1.0 + gamma);
             const noise_sd: f32 = 1.003 * @sqrt(@max(sh * sh - sc_t * sc_t, 1e-6));
-            for (0..@as(usize, N_real) * 3) |i| x_hat[i] = x[i] + noise_sd * randn(&rng);
-            @memset(x_hat[@as(usize, N_real) * 3 ..], 0);
+            for (0..N_real3) |i| x_hat[i] = x[i] + noise_sd * randn(&rng);
+            if (inp_state) |*st_i| {
+                st_i.injectNoise(x_hat[0..N_real3], sh, rng.random());
+            }
+            @memset(x_hat[N_real3..], 0);
 
             try self.denoiseStep(eng, inp, prep, &sc, x_hat, sh, x_den);
+            if (guidance.rgi) |re| {
+                try re.minimize(x_den[0..N_real3], sh);
+            }
+            if (inp_state) |*st_i| {
+                st_i.syncRigidAlign(x_hat[0..N_real3], x_den[0..N_real3]);
+            }
             const dt = sn_t - sh;
-            for (0..@as(usize, N_real) * 3) |i| {
+            for (0..N_real3) |i| {
                 d_i[i] = (x_hat[i] - x_den[i]) / sh;
                 x_euler[i] = x_hat[i] + dt * d_i[i];
             }
-            @memset(x_euler[@as(usize, N_real) * 3 ..], 0);
+            @memset(x_euler[N_real3..], 0);
 
-            if (sn_t > 0.0) {
+            if (sn_t > 0.0 and inp_state == null) {
                 try self.denoiseStep(eng, inp, prep, &sc, x_euler, sn_t, x_den);
-                for (0..@as(usize, N_real) * 3) |i| {
+                if (guidance.rgi) |re| {
+                    try re.minimize(x_den[0..N_real3], sn_t);
+                }
+                for (0..N_real3) |i| {
                     const d_ip = (x_euler[i] - x_den[i]) / sn_t;
                     x[i] = x_hat[i] + dt * 0.5 * (d_i[i] + d_ip);
                 }
             } else {
                 @memcpy(x, x_euler);
             }
-            @memset(x[@as(usize, N_real) * 3 ..], 0);
+            if (inp_state) |*st_i| {
+                st_i.resetFixed(x[0..N_real3]);
+            }
+            @memset(x[N_real3..], 0);
         }
+
+        if (guidance.inpaint) |plan| {
+            if (plan.opts.lrd_enabled and plan.n_boundary_atoms > 0 and plan.opts.lrd_steps > 0) {
+                const lrd_sigmas = try inpaint_mod.buildLrdSchedule(
+                    self.allocator,
+                    plan.opts.lrd_sigma_start,
+                    16.0 * 4e-4,
+                    7.0,
+                    plan.opts.lrd_steps,
+                );
+                defer self.allocator.free(lrd_sigmas);
+                var lrd_state = try inpaint_mod.InpaintState.initForLrd(self.allocator, plan, x[0..N_real3]);
+                defer lrd_state.deinit();
+
+                for (0..N_real3) |i| x[i] += lrd_sigmas[0] * randn(&rng);
+                lrd_state.resetFixed(x[0..N_real3]);
+
+                for (0..plan.opts.lrd_steps) |step| {
+                    const sc_t = lrd_sigmas[step];
+                    const sn_t = lrd_sigmas[step + 1];
+                    centerAndRotateJoint(x, lrd_state.tmpl_coords, lrd_state.fixed_mask, N_real, &rng);
+                    const sh = sc_t;
+                    @memcpy(x_hat[0..N_real3], x[0..N_real3]);
+                    lrd_state.injectNoise(x_hat[0..N_real3], sh, rng.random());
+                    @memset(x_hat[N_real3..], 0);
+
+                    try self.denoiseStep(eng, inp, prep, &sc, x_hat, sh, x_den);
+                    if (guidance.rgi) |re| {
+                        try re.minimize(x_den[0..N_real3], sh);
+                    }
+                    lrd_state.syncRigidAlign(x_hat[0..N_real3], x_den[0..N_real3]);
+                    const dt = sn_t - sh;
+                    for (0..N_real3) |i| {
+                        x[i] = x_hat[i] + dt * (x_hat[i] - x_den[i]) / sh;
+                    }
+                    lrd_state.resetFixed(x[0..N_real3]);
+                    @memset(x[N_real3..], 0);
+                }
+            }
+            inpaint_mod.alignBackToOriginal(plan, x[0..N_real3]);
+        }
+
         return x;
     }
 

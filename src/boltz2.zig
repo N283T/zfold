@@ -23,6 +23,7 @@ const lig_mod = @import("ligand.zig");
 const feat = @import("featurize.zig");
 const msa_mod = @import("msa.zig");
 const conf_mod = @import("confidence.zig");
+const inpaint_mod = @import("inpaint.zig");
 const zchem = @import("zchem");
 
 pub const ChainKind = enum(u32) {
@@ -2389,9 +2390,27 @@ pub const Boltz2 = struct {
         noise_scale: f32,
         step_scale: f32,
     ) ![]f32 {
+        return self.sampleGuided(eng, inp, trunk, dc, num_steps, seed, noise_scale, step_scale, .{});
+    }
+
+    /// Guided Boltz-2 EDM reverse diffusion with optional RGI restraints and PATCHR++ inpainting (TCD + LRD).
+    pub fn sampleGuided(
+        self: *const Boltz2,
+        eng: *gpu.Engine,
+        inp: *const Boltz2Input,
+        trunk: *const TrunkOutput,
+        dc: *const DiffCond,
+        num_steps: u32,
+        seed: u64,
+        noise_scale: f32,
+        step_scale: f32,
+        guidance: inpaint_mod.DiffusionGuidance,
+    ) ![]f32 {
         const T = inp.n_tokens;
         const N_pad = inp.n_atoms_pad;
+        const N_real = inp.n_atoms_real;
         const N3: usize = @as(usize, N_pad) * 3;
+        const N_real3: usize = @as(usize, N_real) * 3;
 
         var dsc = try DiffusionScratch.init(eng, T, N_pad);
         defer dsc.deinit();
@@ -2422,6 +2441,12 @@ pub const Boltz2 = struct {
         const aligned = try self.allocator.alloc(f32, N3);
         defer self.allocator.free(aligned);
 
+        var inp_state: ?inpaint_mod.InpaintState = if (guidance.inpaint) |plan|
+            try inpaint_mod.InpaintState.initFromPlan(self.allocator, plan)
+        else
+            null;
+        defer if (inp_state) |*s| s.deinit();
+
         for (coords) |*c| c.* = sigmas[0] * rng.floatNorm(f32);
         const atom_mask = inp.atom_mask_buf.slice(f32)[0..N_pad];
 
@@ -2430,8 +2455,10 @@ pub const Boltz2 = struct {
             const sigma_t = sigmas[step + 1];
             const gamma: f32 = if (sigma_t > gamma_min) gamma_0 else 0.0;
 
-            // Center over all N_pad coords (matching diffusionv2.py line 354) + random SO(3) rotation + translation
-            centerAndAugment(coords, N_pad, rng);
+            // Center over all N_pad coords + random SO(3) rotation + translation (skipped during TCD inpainting)
+            if (inp_state == null) {
+                centerAndAugment(coords, N_pad, rng);
+            }
 
             const t_hat = sigma_tm * (1.0 + gamma);
             const noise_var = noise_scale * noise_scale * @max(t_hat * t_hat - sigma_tm * sigma_tm, 0.0);
@@ -2439,16 +2466,72 @@ pub const Boltz2 = struct {
             for (0..N3) |i| {
                 noisy[i] = coords[i] + noise_std * rng.floatNorm(f32);
             }
+            if (inp_state) |*st_i| {
+                st_i.injectNoise(noisy[0..N_real3], t_hat, rng);
+            }
 
             try self.denoiseStep(eng, inp, dc, &dsc, noisy, t_hat, denoised);
 
-            // alignment_reverse_diff = true: align `noisy` onto `denoised` over real atoms
-            weightedRigidAlign(noisy, denoised, atom_mask, N_pad, aligned);
+            if (guidance.rgi) |re| {
+                try re.minimize(denoised[0..N_real3], t_hat);
+            }
+
+            if (inp_state) |*st_i| {
+                st_i.syncRigidAlign(noisy[0..N_real3], denoised[0..N_real3]);
+                @memcpy(aligned[0..N3], noisy[0..N3]);
+            } else {
+                // alignment_reverse_diff = true: align `noisy` onto `denoised` over real atoms
+                weightedRigidAlign(noisy, denoised, atom_mask, N_pad, aligned);
+            }
 
             const dt_scale = step_scale * (sigma_t - t_hat) / t_hat;
             for (0..N3) |i| {
                 coords[i] = aligned[i] + dt_scale * (aligned[i] - denoised[i]);
             }
+            if (inp_state) |*st_i| {
+                st_i.resetFixed(coords[0..N_real3]);
+            }
+        }
+
+        // Stage 2: PATCHR LRD (Local Refinement Diffusion on ±window boundary protein residues)
+        if (guidance.inpaint) |plan| {
+            if (plan.opts.lrd_enabled and plan.n_boundary_atoms > 0 and plan.opts.lrd_steps > 0) {
+                const lrd_sigmas = try inpaint_mod.buildLrdSchedule(
+                    self.allocator,
+                    plan.opts.lrd_sigma_start,
+                    sigma_data * sigma_min,
+                    rho_sched,
+                    plan.opts.lrd_steps,
+                );
+                defer self.allocator.free(lrd_sigmas);
+                var lrd_state = try inpaint_mod.InpaintState.initForLrd(self.allocator, plan, coords[0..N_real3]);
+                defer lrd_state.deinit();
+
+                for (0..N_real3) |i| coords[i] += lrd_sigmas[0] * rng.floatNorm(f32);
+                lrd_state.resetFixed(coords[0..N_real3]);
+
+                for (0..plan.opts.lrd_steps) |step| {
+                    const sigma_tm = lrd_sigmas[step];
+                    const sigma_t = lrd_sigmas[step + 1];
+                    const gamma: f32 = if (sigma_t > gamma_min) gamma_0 else 0.0;
+                    const t_hat = sigma_tm * (1.0 + gamma);
+                    const noise_std = @sqrt(noise_scale * noise_scale * @max(t_hat * t_hat - sigma_tm * sigma_tm, 0.0));
+                    for (0..N3) |i| noisy[i] = coords[i] + noise_std * rng.floatNorm(f32);
+                    lrd_state.injectNoise(noisy[0..N_real3], t_hat, rng);
+
+                    try self.denoiseStep(eng, inp, dc, &dsc, noisy, t_hat, denoised);
+                    if (guidance.rgi) |re| {
+                        try re.minimize(denoised[0..N_real3], t_hat);
+                    }
+                    lrd_state.syncRigidAlign(noisy[0..N_real3], denoised[0..N_real3]);
+
+                    const dt_scale = step_scale * (sigma_t - t_hat) / t_hat;
+                    for (0..N3) |i| coords[i] = noisy[i] + dt_scale * (noisy[i] - denoised[i]);
+                    lrd_state.resetFixed(coords[0..N_real3]);
+                }
+            }
+            inpaint_mod.alignBackToOriginal(plan, coords[0..N_real3]);
+            return coords;
         }
 
         // Center final output on real atoms
