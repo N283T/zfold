@@ -66,11 +66,11 @@ pub const Msa = struct {
                 in_record = true;
             } else if (in_record) {
                 for (line) |ch| {
+                    if (ch == 0 or ch == ' ' or ch == '\t' or ch == '\r' or ch == '.') continue;
                     if (ch >= 'a' and ch <= 'z') {
                         pending_del +|= 1;
                         continue;
                     }
-                    if (ch == '.') continue;
                     try cur.append(allocator, ch);
                     try cur_del.append(allocator, pending_del);
                     pending_del = 0;

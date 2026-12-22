@@ -1132,6 +1132,125 @@ fn loadAf3Templates(
     return hits.toOwnedSlice(gpa);
 }
 
+fn ensureParentDir(io: std.Io, path: []const u8) !void {
+    if (std.fs.path.dirname(path)) |dir| {
+        if (dir.len > 0) try std.Io.Dir.cwd().createDirPath(io, dir);
+    }
+}
+
+/// Load structural templates from `--template` and `JobSpec.templates` for Boltz-2 `TemplateV2Module`.
+fn loadBoltz2Templates(
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    cfg: *const Config,
+    inp: *const zfold.boltz2.Boltz2Input,
+) ![]zfold.boltz2.Boltz2Template {
+    var hits: std.ArrayList(zfold.boltz2.Boltz2Template) = .empty;
+    errdefer {
+        for (hits.items) |*h| h.deinit();
+        hits.deinit(gpa);
+    }
+    for (cfg.template_paths) |tpath| {
+        var parsed = zfold.structure_io.readStructureFile(gpa, io, tpath) catch |err|
+            fail("template load ({s}): {s}", .{ tpath, @errorName(err) });
+        defer parsed.deinit();
+        const hit = try zfold.boltz2.buildTemplateFromParsed(gpa, inp, &parsed, null, null, &.{}, &.{});
+        if (!cfg.quiet) {
+            std.debug.print("[template] Loaded {s}: mapped {d}/{d} tokens to Boltz-2 TemplateV2Module\n", .{
+                tpath, hit.n_mapped_residues, inp.n_tokens,
+            });
+        }
+        try hits.append(gpa, hit);
+    }
+    if (cfg.job_spec) |spec| {
+        for (spec.templates, 0..) |ts, ti| {
+            var parsed = if (ts.mmcif_inline) |mc|
+                zfold.structure_io.parseCif(gpa, mc) catch |err|
+                    fail("inline template[{d}] mmCIF parse: {s}", .{ ti, @errorName(err) })
+            else if (ts.path) |tp|
+                zfold.structure_io.readStructureFile(gpa, io, tp) catch |err|
+                    fail("template load ({s}): {s}", .{ tp, @errorName(err) })
+            else
+                continue;
+            defer parsed.deinit();
+            var remapped_ci: ?usize = null;
+            if (ts.target_chain_idx) |raw_ei| {
+                if (raw_ei < spec.entities.len) {
+                    const target_cid = spec.entities[raw_ei].chain_id;
+                    if (resolveSpecChainChar(cfg, target_cid)) |cc| {
+                        remapped_ci = @intCast(cc - 'A');
+                    }
+                }
+            }
+            const hit = try zfold.boltz2.buildTemplateFromParsed(
+                gpa,
+                inp,
+                &parsed,
+                remapped_ci,
+                ts.template_chain_id,
+                ts.query_indices,
+                ts.template_indices,
+            );
+            if (!cfg.quiet) {
+                const label = ts.path orelse "<inline-mmcif>";
+                std.debug.print("[template] Loaded {s}: mapped {d}/{d} tokens to Boltz-2 TemplateV2Module\n", .{
+                    label, hit.n_mapped_residues, inp.n_tokens,
+                });
+            }
+            try hits.append(gpa, hit);
+        }
+    }
+    return hits.toOwnedSlice(gpa);
+}
+
+/// Load structural templates from `--template` and `JobSpec.templates` for AF2 `TemplateEmbedding`.
+fn loadAf2Templates(
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    cfg: *const Config,
+    inp: *const zfold.af2.Af2Input,
+) ![]zfold.af2.Af2Template {
+    var hits: std.ArrayList(zfold.af2.Af2Template) = .empty;
+    errdefer {
+        for (hits.items) |*h| h.deinit();
+        hits.deinit(gpa);
+    }
+    for (cfg.template_paths) |tpath| {
+        var parsed = zfold.structure_io.readStructureFile(gpa, io, tpath) catch |err|
+            fail("template load ({s}): {s}", .{ tpath, @errorName(err) });
+        defer parsed.deinit();
+        const hit = try zfold.af2.buildTemplateFromParsed(gpa, inp, &parsed, null);
+        if (!cfg.quiet) {
+            std.debug.print("[template] Loaded {s}: mapped {d}/{d} residues to AF2 TemplateEmbedding\n", .{
+                tpath, hit.n_mapped, inp.L,
+            });
+        }
+        try hits.append(gpa, hit);
+    }
+    if (cfg.job_spec) |spec| {
+        for (spec.templates, 0..) |ts, ti| {
+            var parsed = if (ts.mmcif_inline) |mc|
+                zfold.structure_io.parseCif(gpa, mc) catch |err|
+                    fail("inline template[{d}] mmCIF parse: {s}", .{ ti, @errorName(err) })
+            else if (ts.path) |tp|
+                zfold.structure_io.readStructureFile(gpa, io, tp) catch |err|
+                    fail("template load ({s}): {s}", .{ tp, @errorName(err) })
+            else
+                continue;
+            defer parsed.deinit();
+            const hit = try zfold.af2.buildTemplateFromParsed(gpa, inp, &parsed, ts.template_chain_id);
+            if (!cfg.quiet) {
+                const label = ts.path orelse "<inline-mmcif>";
+                std.debug.print("[template] Loaded {s}: mapped {d}/{d} residues to AF2 TemplateEmbedding\n", .{
+                    label, hit.n_mapped, inp.L,
+                });
+            }
+            try hits.append(gpa, hit);
+        }
+    }
+    return hits.toOwnedSlice(gpa);
+}
+
 fn readFasta(allocator: std.mem.Allocator, io: std.Io, path: []const u8) ![]u8 {
     const raw = try std.Io.Dir.cwd().readFileAlloc(io, path, allocator, .unlimited);
     defer allocator.free(raw);
@@ -2427,6 +2546,38 @@ fn runBoltz2(
         inp.addTokenBonds(extra_b2_bonds, 6);
     }
 
+    // Native Boltz-2 `cyclic_period` / `cyclic_conditioning_init`
+    {
+        var cyc_chains: std.ArrayList(u32) = .empty;
+        defer cyc_chains.deinit(gpa);
+        for (chain_inputs.items, 0..) |ch_in, ci| {
+            if (ch_in != .protein) continue;
+            var is_cyc = cfg.cyclic;
+            if (!is_cyc) {
+                if (cfg.job_spec) |spec| {
+                    var pi: usize = 0;
+                    for (spec.entities) |e| {
+                        if (e.kind == .protein) {
+                            if (pi == ci) is_cyc = e.cyclic;
+                            pi += 1;
+                        }
+                    }
+                }
+            }
+            if (is_cyc) try cyc_chains.append(gpa, @intCast(ci));
+        }
+        if (cyc_chains.items.len > 0) {
+            try inp.setCyclicChains(cyc_chains.items);
+        }
+    }
+
+    // Load structural templates for Boltz-2 TemplateV2Module
+    const b2_templates = try loadBoltz2Templates(gpa, io, cfg, &inp);
+    defer {
+        for (b2_templates) |*th| th.deinit();
+        gpa.free(b2_templates);
+    }
+
     // Native Boltz-2 ContactConditioning (`--pocket`, `--contact`, or YAML `constraints:`)
     try applyBoltz2ContactConditioning(arena, gpa, cfg, &inp, chain_inputs.items);
 
@@ -2484,8 +2635,8 @@ fn runBoltz2(
                 .pdistogram = pdist_dummy,
             };
         } else {
-            if (!cfg.quiet) std.debug.print("[2/4] Running Boltz-2 trunk ({d} recycles, S={d} MSA rows, L={d} tokens)...\n", .{ cfg.recycles, inp.n_msa, inp.n_tokens });
-            break :blk try model.runTrunk(eng, &inp, cfg.recycles);
+            if (!cfg.quiet) std.debug.print("[2/4] Running Boltz-2 trunk ({d} recycles, S={d} MSA rows, L={d} tokens, {d} template(s))...\n", .{ cfg.recycles, inp.n_msa, inp.n_tokens, b2_templates.len });
+            break :blk try model.runTrunkWithTemplates(eng, &inp, cfg.recycles, b2_templates);
         }
     };
     defer trunk.deinit();
@@ -3097,25 +3248,31 @@ fn runAf2(
     var loaded_msas = try LoadedMsas.load(gpa, io, cfg, chain_list.items.len, @intCast(max_msa));
     defer loaded_msas.deinit();
 
-    var inp = try zfold.af2.Af2Input.build(
+    var inp = try zfold.af2.Af2Input.buildMultiMsa(
         gpa,
         eng,
         chain_list.items,
-        loaded_msas.firstOrNull(),
+        if (loaded_msas.any_loaded) loaded_msas.ptrs else null,
         model.is_multimer,
-        max_msa,
+        @intCast(max_msa),
         1024,
     );
     defer inp.deinit();
 
+    const af2_templates = try loadAf2Templates(gpa, io, cfg, &inp);
+    defer {
+        for (af2_templates) |*th| th.deinit();
+        gpa.free(af2_templates);
+    }
+
     if (!cfg.quiet) {
-        std.debug.print("[2/2] Folding L={d} ({d} chain(s), MSA={d}, extra={d}, recycles={d})...\n", .{
-            inp.L, inp.n_chains, inp.S, inp.E, cfg.recycles,
+        std.debug.print("[2/2] Folding L={d} ({d} chain(s), MSA={d}, extra={d}, recycles={d}, {d} template(s))...\n", .{
+            inp.L, inp.n_chains, inp.S, inp.E, cfg.recycles, af2_templates.len,
         });
     }
 
     const want_emb = (cfg.save_emb != null or cfg.embed_only);
-    var res = try model.predictWithOptions(&inp, cfg.recycles, cfg.af2_oracle, io, want_emb, !cfg.no_pair_emb, cfg.embed_only);
+    var res = try model.predictWithTemplates(&inp, cfg.recycles, cfg.af2_oracle, io, want_emb, !cfg.no_pair_emb, cfg.embed_only, af2_templates);
     defer res.deinit();
 
     if (want_emb) {
@@ -4029,7 +4186,7 @@ fn runChai1(
 
         var esm_opt: ?zfold.esm2.Esm2Model = null;
         defer if (esm_opt) |*em| em.deinit();
-        if (has_protein) {
+        if (has_protein and cfg.load_emb == null) {
             if (!cfg.quiet) std.debug.print("      Loading ESM2-3B ({s})...\n", .{esm_path});
             esm_opt = try zfold.esm2.Esm2Model.load(gpa, eng, esm_path, cfg.bf16);
         }
@@ -4173,8 +4330,8 @@ fn runChai1(
         const t3 = std.Io.Clock.awake.now(io);
         if (!cfg.quiet) {
             if (chain_inputs.items.len > 1) {
-                std.debug.print("[4/4] Done in {d:.0} ms | pLDDT={d:.2}  pTM={d:.4}  ipTM={d:.4}\n", .{
-                    elapsedMs(t2, t3), bconf.mean_plddt, bconf.ptm, bconf.iptm,
+                std.debug.print("[4/4] Done in {d:.0} ms | pLDDT={d:.2}  pTM={d:.4}  ipTM={d:.4}  ipSAE={d:.4}  pDockQ2={d:.4}  LIS={d:.4}\n", .{
+                    elapsedMs(t2, t3), bconf.mean_plddt, bconf.ptm, bconf.iptm, bconf.ipsae, bconf.pdockq2, bconf.lis,
                 });
             } else {
                 std.debug.print("[4/4] Done in {d:.0} ms | pLDDT={d:.2}  pTM={d:.4}\n", .{
@@ -4917,12 +5074,13 @@ fn runShellFold(
                 ref_rep.total_contacts * 2 >= best_rep.total_contacts and
                 ref_conf.mean_plddt >= best_conf.mean_plddt - 2.0));
         if (better) {
+            const new_crop_ops = try gpa.dupe(u32, nbr_ops);
             gpa.free(best_asu.?);
             gpa.free(best_crop_ops.?);
             gpa.free(best_crop_coords.?);
             if (best_conf.plddt_atom) |p| gpa.free(p);
             best_asu = ref_asu;
-            best_crop_ops = try gpa.dupe(u32, nbr_ops);
+            best_crop_ops = new_crop_ops;
             best_crop_coords = ref_coords;
             best_rep = ref_rep;
             best_conf = ref_conf;
@@ -5958,6 +6116,18 @@ fn runMultiModelEnsemble(
                 if (jsonFloat(jroot, "affinity_prob_binary")) |v| outcome.affinity_prob_binary = @floatCast(v);
                 if (jsonFloat(jroot, "ic50_uM")) |v| outcome.ic50_uM = v;
                 if (jsonFloat(jroot, "delta_g_kcal_mol")) |v| outcome.delta_g_kcal_mol = v;
+                // Also support nested {"affinity": {"pred_value": ..., "prob_binary": ..., ...}}
+                if (jroot.get("affinity")) |aff_obj| {
+                    if (aff_obj == .object) {
+                        if (jsonFloat(aff_obj, "pred_value")) |v| {
+                            outcome.has_affinity = true;
+                            outcome.affinity_pred_value = @floatCast(v);
+                        }
+                        if (jsonFloat(aff_obj, "prob_binary")) |v| outcome.affinity_prob_binary = @floatCast(v);
+                        if (jsonFloat(aff_obj, "ic50_uM")) |v| outcome.ic50_uM = v;
+                        if (jsonFloat(aff_obj, "delta_g_kcal_mol")) |v| outcome.delta_g_kcal_mol = v;
+                    }
+                }
             } else |_| {}
         } else |_| {}
 
@@ -5990,9 +6160,19 @@ fn runMultiModelEnsemble(
             try bf.writeStreamingAll(io, raw_best);
 
             if (cfg.out_set and (std.mem.endsWith(u8, cfg.out_path, ".cif") or std.mem.endsWith(u8, cfg.out_path, ".pdb"))) {
-                const of = try std.Io.Dir.cwd().createFile(io, cfg.out_path, .{});
-                defer of.close(io);
-                try of.writeStreamingAll(io, raw_best);
+                try ensureParentDir(io, cfg.out_path);
+                if (std.mem.endsWith(u8, cfg.out_path, ".pdb")) {
+                    var parsed_best = try zfold.structure_io.readStructureFile(gpa, io, best_src);
+                    defer parsed_best.deinit();
+                    const rc_best = try parsed_best.toRecordsAndCoords(gpa);
+                    defer gpa.free(rc_best.records);
+                    defer gpa.free(rc_best.coords);
+                    try zfold.cif_writer.writeAtomRecordsStructure(io, cfg.out_path, rc_best.records, rc_best.coords, null);
+                } else {
+                    const of = try std.Io.Dir.cwd().createFile(io, cfg.out_path, .{});
+                    defer of.close(io);
+                    try of.writeStreamingAll(io, raw_best);
+                }
             }
         } else |_| {}
     }
@@ -6130,6 +6310,20 @@ fn runEmbedBatch(
     }
     if (recs.len == 0) fail("--embed-batch file '{s}' contained 0 sequences", .{fasta_path});
 
+    // Deduplicate FASTA IDs so safetensors keys never collide
+    var seen_ids: std.StringHashMap(usize) = .init(arena);
+    const unique_ids = try arena.alloc([]const u8, recs.len);
+    for (recs, 0..) |rec, i| {
+        const gop = try seen_ids.getOrPut(rec.id);
+        if (!gop.found_existing) {
+            gop.value_ptr.* = 1;
+            unique_ids[i] = rec.id;
+        } else {
+            gop.value_ptr.* += 1;
+            unique_ids[i] = try std.fmt.allocPrint(arena, "{s}_{d}", .{ rec.id, gop.value_ptr.* });
+        }
+    }
+
     const out_path = try resolveEmbOutPath(arena, cfg);
     const cache_root = cfg.cache_dir orelse (sf2_cache_env orelse try std.fs.path.join(arena, &.{ home, ".cache", "simplefold2" }));
     const mname = if (cfg.model_set) cfg.model else "esmc";
@@ -6167,23 +6361,36 @@ fn runEmbedBatch(
             D: usize,
             dt: zfold.safetensors.DType,
         ) !void {
-            errdefer alloc.free(single);
+            var single_owned = true;
+            errdefer if (single_owned) alloc.free(single);
             const pooled = try zfold.embeddings.meanPool(alloc, single, L, D);
-            errdefer alloc.free(pooled);
-            try list.append(alloc, .{
-                .name = try std.fmt.allocPrint(alloc, "{s}.single", .{rec_id}),
+            var pooled_owned = true;
+            errdefer if (pooled_owned) alloc.free(pooled);
+            const s_name = try std.fmt.allocPrint(alloc, "{s}.single", .{rec_id});
+            var s_name_owned = true;
+            errdefer if (s_name_owned) alloc.free(s_name);
+            const p_name = try std.fmt.allocPrint(alloc, "{s}.pooled", .{rec_id});
+            var p_name_owned = true;
+            errdefer if (p_name_owned) alloc.free(p_name);
+            try list.ensureUnusedCapacity(alloc, 2);
+            list.appendAssumeCapacity(.{
+                .name = s_name,
                 .dtype = dt,
                 .shape = .{ L, D, 0 },
                 .ndim = 2,
                 .data = single,
             });
-            try list.append(alloc, .{
-                .name = try std.fmt.allocPrint(alloc, "{s}.pooled", .{rec_id}),
+            s_name_owned = false;
+            single_owned = false;
+            list.appendAssumeCapacity(.{
+                .name = p_name,
                 .dtype = .f32,
                 .shape = .{ D, 0, 0 },
                 .ndim = 1,
                 .data = pooled,
             });
+            p_name_owned = false;
+            pooled_owned = false;
         }
     }.add;
 
@@ -6202,8 +6409,8 @@ fn runEmbedBatch(
             for (0..rec.seq.len) |pos| {
                 @memcpy(single[pos * D ..][0..D], raw[(pos * zfold.esmc.out_layers + (zfold.esmc.out_layers - 1)) * D ..][0..D]);
             }
-            try push1DAndPool(gpa, &tensors, rec.id, single, rec.seq.len, D, st_dt);
-            if (!cfg.quiet) std.debug.print("  [{d}/{d}] {s} (L={d}): {d:.0} ms\n", .{ ri + 1, recs.len, rec.id, rec.seq.len, elapsedMs(ts, std.Io.Clock.awake.now(io)) });
+            try push1DAndPool(gpa, &tensors, unique_ids[ri], single, rec.seq.len, D, st_dt);
+            if (!cfg.quiet) std.debug.print("  [{d}/{d}] {s} (L={d}): {d:.0} ms\n", .{ ri + 1, recs.len, unique_ids[ri], rec.seq.len, elapsedMs(ts, std.Io.Clock.awake.now(io)) });
         }
     } else if (std.mem.eql(u8, mname, "esm2")) {
         const chai_dir = cfg.chai1_dir orelse try std.fs.path.join(arena, &.{ home, ".cache", "zfold", "chai1" });
@@ -6214,8 +6421,8 @@ fn runEmbedBatch(
         for (recs, 0..) |rec, ri| {
             const ts = std.Io.Clock.awake.now(io);
             const single = try m.encodeSequence(eng, rec.seq);
-            try push1DAndPool(gpa, &tensors, rec.id, single, rec.seq.len, zfold.esm2.HIDDEN_DIM, st_dt);
-            if (!cfg.quiet) std.debug.print("  [{d}/{d}] {s} (L={d}): {d:.0} ms\n", .{ ri + 1, recs.len, rec.id, rec.seq.len, elapsedMs(ts, std.Io.Clock.awake.now(io)) });
+            try push1DAndPool(gpa, &tensors, unique_ids[ri], single, rec.seq.len, zfold.esm2.HIDDEN_DIM, st_dt);
+            if (!cfg.quiet) std.debug.print("  [{d}/{d}] {s} (L={d}): {d:.0} ms\n", .{ ri + 1, recs.len, unique_ids[ri], rec.seq.len, elapsedMs(ts, std.Io.Clock.awake.now(io)) });
         }
     } else if (std.mem.eql(u8, mname, "e1")) {
         const e1_dir = cfg.e1_dir orelse try std.fs.path.join(arena, &.{ cache_root, "e1-600m" });
@@ -6231,8 +6438,8 @@ fn runEmbedBatch(
             for (0..rec.seq.len) |pos| {
                 @memcpy(single[pos * D ..][0..D], raw[(pos * zfold.e1.out_layers + (zfold.e1.out_layers - 1)) * D ..][0..D]);
             }
-            try push1DAndPool(gpa, &tensors, rec.id, single, rec.seq.len, D, st_dt);
-            if (!cfg.quiet) std.debug.print("  [{d}/{d}] {s} (L={d}): {d:.0} ms\n", .{ ri + 1, recs.len, rec.id, rec.seq.len, elapsedMs(ts, std.Io.Clock.awake.now(io)) });
+            try push1DAndPool(gpa, &tensors, unique_ids[ri], single, rec.seq.len, D, st_dt);
+            if (!cfg.quiet) std.debug.print("  [{d}/{d}] {s} (L={d}): {d:.0} ms\n", .{ ri + 1, recs.len, unique_ids[ri], rec.seq.len, elapsedMs(ts, std.Io.Clock.awake.now(io)) });
         }
     } else if (std.mem.eql(u8, mname, "af3")) {
         const af3_dir = cfg.af3_dir orelse try std.fs.path.join(arena, &.{ home, ".cache", "zfold", "af3" });
@@ -6249,18 +6456,22 @@ fn runEmbedBatch(
             defer tr.deinit();
             const T_u: usize = inp.n_tokens;
             const single = try gpa.dupe(f32, tr.s_trunk.slice(f32)[0 .. T_u * zfold.af3.c_s]);
-            try push1DAndPool(gpa, &tensors, rec.id, single, T_u, zfold.af3.c_s, st_dt);
+            try push1DAndPool(gpa, &tensors, unique_ids[ri], single, T_u, zfold.af3.c_s, st_dt);
             if (!cfg.no_pair_emb) {
                 const pair = try gpa.dupe(f32, tr.z_trunk.slice(f32)[0 .. T_u * T_u * zfold.af3.c_z]);
-                try tensors.append(gpa, .{
-                    .name = try std.fmt.allocPrint(gpa, "{s}.pair", .{rec.id}),
+                errdefer gpa.free(pair);
+                const p_name = try std.fmt.allocPrint(gpa, "{s}.pair", .{unique_ids[ri]});
+                errdefer gpa.free(p_name);
+                try tensors.ensureUnusedCapacity(gpa, 1);
+                tensors.appendAssumeCapacity(.{
+                    .name = p_name,
                     .dtype = st_dt,
                     .shape = .{ T_u, T_u, zfold.af3.c_z },
                     .ndim = 3,
                     .data = pair,
                 });
             }
-            if (!cfg.quiet) std.debug.print("  [{d}/{d}] {s} (L={d}): {d:.0} ms\n", .{ ri + 1, recs.len, rec.id, rec.seq.len, elapsedMs(ts, std.Io.Clock.awake.now(io)) });
+            if (!cfg.quiet) std.debug.print("  [{d}/{d}] {s} (L={d}): {d:.0} ms\n", .{ ri + 1, recs.len, unique_ids[ri], rec.seq.len, elapsedMs(ts, std.Io.Clock.awake.now(io)) });
         }
     } else if (std.mem.eql(u8, mname, "boltz2")) {
         const b2_dir = cfg.boltz2_dir orelse try std.fs.path.join(arena, &.{ home, ".cache", "zfold", "boltz2" });
@@ -6279,18 +6490,22 @@ fn runEmbedBatch(
             defer tr.deinit();
             const T_u: usize = inp.n_tokens;
             const single = try gpa.dupe(f32, tr.s_trunk.slice(f32)[0 .. T_u * zfold.boltz2.token_s]);
-            try push1DAndPool(gpa, &tensors, rec.id, single, T_u, zfold.boltz2.token_s, st_dt);
+            try push1DAndPool(gpa, &tensors, unique_ids[ri], single, T_u, zfold.boltz2.token_s, st_dt);
             if (!cfg.no_pair_emb) {
                 const pair = try gpa.dupe(f32, tr.z_trunk.slice(f32)[0 .. T_u * T_u * zfold.boltz2.token_z]);
-                try tensors.append(gpa, .{
-                    .name = try std.fmt.allocPrint(gpa, "{s}.pair", .{rec.id}),
+                errdefer gpa.free(pair);
+                const p_name = try std.fmt.allocPrint(gpa, "{s}.pair", .{unique_ids[ri]});
+                errdefer gpa.free(p_name);
+                try tensors.ensureUnusedCapacity(gpa, 1);
+                tensors.appendAssumeCapacity(.{
+                    .name = p_name,
                     .dtype = st_dt,
                     .shape = .{ T_u, T_u, zfold.boltz2.token_z },
                     .ndim = 3,
                     .data = pair,
                 });
             }
-            if (!cfg.quiet) std.debug.print("  [{d}/{d}] {s} (L={d}): {d:.0} ms\n", .{ ri + 1, recs.len, rec.id, rec.seq.len, elapsedMs(ts, std.Io.Clock.awake.now(io)) });
+            if (!cfg.quiet) std.debug.print("  [{d}/{d}] {s} (L={d}): {d:.0} ms\n", .{ ri + 1, recs.len, unique_ids[ri], rec.seq.len, elapsedMs(ts, std.Io.Clock.awake.now(io)) });
         }
     } else if (std.mem.eql(u8, mname, "af2") or std.mem.eql(u8, mname, "openfold") or std.mem.eql(u8, mname, "of")) {
         const is_of = std.mem.eql(u8, mname, "openfold") or std.mem.eql(u8, mname, "of");
@@ -6311,19 +6526,24 @@ fn runEmbedBatch(
             var res = try m.predictWithOptions(&inp, cfg.recycles, null, null, true, !cfg.no_pair_emb, true);
             defer res.deinit();
             const single = try gpa.dupe(f32, res.single_emb.?);
-            try push1DAndPool(gpa, &tensors, rec.id, single, inp.L, 384, st_dt);
+            try push1DAndPool(gpa, &tensors, unique_ids[ri], single, inp.L, 384, st_dt);
             if (!cfg.no_pair_emb) {
                 if (res.pair_emb) |pe| {
-                    try tensors.append(gpa, .{
-                        .name = try std.fmt.allocPrint(gpa, "{s}.pair", .{rec.id}),
+                    const pair = try gpa.dupe(f32, pe);
+                    errdefer gpa.free(pair);
+                    const p_name = try std.fmt.allocPrint(gpa, "{s}.pair", .{unique_ids[ri]});
+                    errdefer gpa.free(p_name);
+                    try tensors.ensureUnusedCapacity(gpa, 1);
+                    tensors.appendAssumeCapacity(.{
+                        .name = p_name,
                         .dtype = st_dt,
                         .shape = .{ inp.L, inp.L, 128 },
                         .ndim = 3,
-                        .data = try gpa.dupe(f32, pe),
+                        .data = pair,
                     });
                 }
             }
-            if (!cfg.quiet) std.debug.print("  [{d}/{d}] {s} (L={d}): {d:.0} ms\n", .{ ri + 1, recs.len, rec.id, rec.seq.len, elapsedMs(ts, std.Io.Clock.awake.now(io)) });
+            if (!cfg.quiet) std.debug.print("  [{d}/{d}] {s} (L={d}): {d:.0} ms\n", .{ ri + 1, recs.len, unique_ids[ri], rec.seq.len, elapsedMs(ts, std.Io.Clock.awake.now(io)) });
         }
     } else {
         fail("--embed-batch supports --model esmc, esm2, e1, af3, boltz2, af2, or openfold (got '{s}')", .{mname});

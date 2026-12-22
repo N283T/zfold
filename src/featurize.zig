@@ -96,7 +96,7 @@ pub fn buildProtein(allocator: Allocator, seq_spec: []const u8) !ProteinFeatures
         errdefer allocator.free(clean);
         for (trimmed, clean) |c, *dst| {
             const up = std.ascii.toUpper(c);
-            if (aa.lookup(up) == null) return error.UnsupportedAminoAcid;
+            if (aa.lookupOrUnk(up) == null) return error.UnsupportedAminoAcid;
             dst.* = up;
         }
         const cid: u8 = @intCast('A' + (chain_idx % 26));
@@ -138,7 +138,7 @@ pub fn buildProtein(allocator: Allocator, seq_spec: []const u8) !ProteinFeatures
     var max_atoms: u32 = 1;
     for (chain_list.items) |ch| {
         for (ch.sequence) |c| {
-            const tpl = aa.lookup(c).?;
+            const tpl = aa.lookupOrUnk(c).?;
             n_tokens += 1;
             const na: u32 = @intCast(tpl.atoms.len);
             n_atoms += na;
@@ -187,7 +187,7 @@ pub fn buildProtein(allocator: Allocator, seq_spec: []const u8) !ProteinFeatures
     var aidx: u32 = 0;
     for (chain_list.items, 0..) |ch, ci| {
         for (ch.sequence, 0..) |c, r_in_chain| {
-            const tpl = aa.lookup(c).?;
+            const tpl = aa.lookupOrUnk(c).?;
             // res_feat[tok]: [is_protein=1, is_rna=0, is_dna=0, is_ligand=0, is_atomized=0, restype(32)]
             const rf = res_feat[@as(usize, tok) * 37 ..][0..37];
             rf[0] = 1.0;

@@ -256,3 +256,13 @@ pub fn lookup(code1: u8) ?*const ResidueTemplate {
     }
     return null;
 }
+
+/// Lookup canonical amino acid template, falling back to ALA backbone for ambiguous/unknown letters (`X`, `B`, `Z`, `U`, `O`, `J`).
+pub fn lookupOrUnk(code1: u8) ?*const ResidueTemplate {
+    if (lookup(code1)) |t| return t;
+    const upper = if (code1 >= 'a' and code1 <= 'z') code1 - 32 else code1;
+    return switch (upper) {
+        'X', 'B', 'Z', 'U', 'O', 'J' => lookup('A'),
+        else => null,
+    };
+}

@@ -1731,6 +1731,8 @@ pub const BioEmu2 = struct {
                 lrd_state.resetFixed(coords[0..N_real3]);
 
                 for (0..plan.opts.lrd_steps) |step| {
+                    const step_pool = metal.AutoreleasePool.push();
+                    defer step_pool.pop();
                     const sigma_tm = lrd_sigmas[step];
                     const sigma_t = lrd_sigmas[step + 1];
                     const gamma: f32 = if (sigma_t > gamma_min) gamma_0 else 0.0;
@@ -1742,6 +1744,9 @@ pub const BioEmu2 = struct {
                     try self.denoiseStep(eng, inp, ctx, &dsc, noisy, t_hat, denoised);
                     if (guidance.rgi) |re| {
                         try re.minimize(denoised[0..N_real3], t_hat);
+                    }
+                    if (guidance.sym_glue) |sg| {
+                        try sg.project(denoised[0..N_real3], t_hat);
                     }
                     lrd_state.syncRigidAlign(noisy[0..N_real3], denoised[0..N_real3]);
                     const dt_scale = step_scale * (sigma_t - t_hat) / t_hat;

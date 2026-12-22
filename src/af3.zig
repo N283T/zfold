@@ -941,7 +941,25 @@ pub const Af3Input = struct {
                         else => false,
                     },
                     .ligand => |l| switch (chains[pj]) {
-                        .ligand => |pl| std.mem.eql(u8, l.comp_id, pl.comp_id),
+                        .ligand => |pl| blk: {
+                            if (l.atoms.len != pl.atoms.len or l.bonds.len != pl.bonds.len) break :blk false;
+                            var eq = true;
+                            for (l.atoms, pl.atoms) |a1, a2| {
+                                if (a1.element != a2.element) {
+                                    eq = false;
+                                    break;
+                                }
+                            }
+                            if (eq) {
+                                for (l.bonds, pl.bonds) |b1, b2| {
+                                    if (b1.a1 != b2.a1 or b1.a2 != b2.a2 or b1.boltz_type != b2.boltz_type) {
+                                        eq = false;
+                                        break;
+                                    }
+                                }
+                            }
+                            break :blk eq;
+                        },
                         else => false,
                     },
                 };
@@ -971,7 +989,7 @@ pub const Af3Input = struct {
                 .protein => |seq| {
                     for (seq, 0..) |raw_c, ri| {
                         const c = std.ascii.toUpper(raw_c);
-                        const tmpl = aa.lookup(c) orelse return error.InvalidResidue;
+                        const tmpl = aa.lookupOrUnk(c) orelse return error.InvalidResidue;
                         const tok_idx: u32 = @intCast(restype_list.items.len);
                         const uid = next_uid;
                         next_uid += 1;
@@ -1046,8 +1064,8 @@ pub const Af3Input = struct {
                             try ref_name_arr.append(allocator, padName4(at.name));
                             try uid_arr.append(allocator, uid);
                             try a2t_arr.append(allocator, tok_idx);
-                            // CCD order for nucleotides starts at P (slot 0); OP3 is at the end
-                            try tokatom_arr.append(allocator, @intCast(@min(ai, max_tokatoms - 1)));
+                            // CCD order for nucleotides has OP3 at slot 0 and P at slot 1
+                            try tokatom_arr.append(allocator, @intCast(@min(ai + 1, max_tokatoms - 1)));
                             try records.append(allocator, makeAtomRecord(false, chain_char, eid, @intCast(ri + 1), tmpl.comp_id, at.name, at.element));
                         }
                         try asym_list.append(allocator, asym_id);
@@ -1095,7 +1113,7 @@ pub const Af3Input = struct {
                             try ref_name_arr.append(allocator, padName4(at.name));
                             try uid_arr.append(allocator, uid);
                             try a2t_arr.append(allocator, tok_idx);
-                            try tokatom_arr.append(allocator, @intCast(@min(ai, max_tokatoms - 1)));
+                            try tokatom_arr.append(allocator, @intCast(@min(ai + 1, max_tokatoms - 1)));
                             try records.append(allocator, makeAtomRecord(false, chain_char, eid, @intCast(ri + 1), tmpl.comp_id, at.name, at.element));
                         }
                         try asym_list.append(allocator, asym_id);
@@ -1272,21 +1290,51 @@ pub const Af3Input = struct {
         for (0..T) |t| {
             mf_s[t * msa_feat_dim + restype_list.items[t]] = 1.0;
         }
-        // Extra MSA rows (block-diagonal unpaired per chain, gap=21 elsewhere)
+        // Extra MSA rows (round-robin block-diagonal unpaired per chain, gap=21 elsewhere, supports protein & RNA)
+        const del_sum_tok = try allocator.alloc(f64, T);
+        defer allocator.free(del_sum_tok);
+        const msa_cnt_tok = try allocator.alloc(usize, T);
+        defer allocator.free(msa_cnt_tok);
+        @memset(del_sum_tok, 0.0);
+        @memset(msa_cnt_tok, 1); // query row
+
         if (chain_msas) |cm| {
+            const next_ri = try allocator.alloc(usize, cm.len);
+            defer allocator.free(next_ri);
+            @memset(next_ri, 1);
+
             var row_cursor: u32 = 1;
-            for (cm, 0..) |opt_m, ci| {
-                const m = opt_m orelse continue;
-                var ri: usize = 1;
-                while (ri < m.rows.len and row_cursor < n_msa) : (ri += 1) {
+            while (row_cursor < n_msa) {
+                var progressed = false;
+                for (cm, 0..) |opt_m, ci| {
+                    if (row_cursor >= n_msa) break;
+                    const m = opt_m orelse continue;
+                    const ri = next_ri[ci];
+                    if (ri >= m.rows.len) continue;
+                    next_ri[ci] = ri + 1;
+                    progressed = true;
+
                     const row_base = @as(usize, row_cursor) * T * msa_feat_dim;
                     for (0..T) |t| {
-                        if (tok_chain_idx.items[t] == ci and tok_is_prot.items[t]) {
+                        const rt_q = restype_list.items[t];
+                        const is_rna_tok = (rt_q >= 22 and rt_q <= 25);
+                        if (tok_chain_idx.items[t] == ci and (tok_is_prot.items[t] or is_rna_tok)) {
                             const lpos = tok_local_res.items[t];
                             const ch_aa: u8 = if (lpos < m.rows[ri].len) m.rows[ri][lpos] else '-';
-                            const code = msaProtCharToAf3Id(ch_aa);
+                            const code: u32 = if (tok_is_prot.items[t])
+                                msaProtCharToAf3Id(ch_aa)
+                            else switch (std.ascii.toUpper(ch_aa)) {
+                                'A' => 22,
+                                'C' => 23,
+                                'G' => 24,
+                                'U', 'T' => 25,
+                                '-' => 21,
+                                else => 20,
+                            };
                             mf_s[row_base + t * msa_feat_dim + code] = 1.0;
                             const dcnt: u16 = if (ri < m.deletions.len and lpos < m.deletions[ri].len) m.deletions[ri][lpos] else 0;
+                            del_sum_tok[t] += @floatFromInt(dcnt);
+                            msa_cnt_tok[t] += 1;
                             if (dcnt > 0) {
                                 mf_s[row_base + t * msa_feat_dim + 32] = 1.0;
                                 mf_s[row_base + t * msa_feat_dim + 33] = (2.0 / std.math.pi) * std.math.atan(@as(f32, @floatFromInt(dcnt)) / 3.0);
@@ -1297,6 +1345,7 @@ pub const Af3Input = struct {
                     }
                     row_cursor += 1;
                 }
+                if (!progressed) break;
             }
             n_msa = row_cursor;
         }
@@ -1313,22 +1362,7 @@ pub const Af3Input = struct {
                 const mbase = (s * T + t) * msa_feat_dim;
                 for (0..num_restypes) |k| th_s[t * 63 + 31 + k] += mf_s[mbase + k] * inv_s;
             }
-            if (chain_msas) |cm| {
-                const ci = tok_chain_idx.items[t];
-                if (tok_is_prot.items[t] and ci < cm.len) {
-                    if (cm[ci]) |m| {
-                        const lpos = tok_local_res.items[t];
-                        var del_sum: f64 = 0.0;
-                        const used = @min(m.rows.len, n_msa);
-                        for (0..used) |ri| {
-                            if (ri < m.deletions.len and lpos < m.deletions[ri].len) {
-                                del_sum += @as(f64, @floatFromInt(m.deletions[ri][lpos]));
-                            }
-                        }
-                        th_s[t * 63 + 62] = @floatCast(del_sum / @as(f64, @floatFromInt(@max(used, 1))));
-                    }
-                }
-            }
+            th_s[t * 63 + 62] = @floatCast(del_sum_tok[t] / @as(f64, @floatFromInt(@max(msa_cnt_tok[t], 1))));
         }
 
         // RelativePositionEncoding [T*T, 139]
@@ -3206,11 +3240,10 @@ pub const Model = struct {
         defer self.allocator.free(sched);
         const s_max_r: f64 = std.math.pow(f64, 160.0, 1.0 / 7.0);
         const s_min_r: f64 = std.math.pow(f64, 4e-4, 1.0 / 7.0);
-        for (0..n_steps) |i| {
+        for (0..n_steps + 1) |i| {
             const frac = @as(f64, @floatFromInt(i)) / @as(f64, @floatFromInt(n_steps));
             sched[i] = @floatCast(16.0 * std.math.pow(f64, s_max_r + frac * (s_min_r - s_max_r), 7.0));
         }
-        sched[n_steps] = 0.0;
 
         var prng = std.Random.DefaultPrng.init(seed);
         const rng = prng.random();
@@ -3275,6 +3308,8 @@ pub const Model = struct {
                 lrd_state.resetFixed(x);
 
                 for (0..plan.opts.lrd_steps) |si| {
+                    const step_pool = metal.AutoreleasePool.push();
+                    defer step_pool.pop();
                     const c_last = lrd_sigmas[si];
                     const c_cur = lrd_sigmas[si + 1];
                     const gamma: f32 = if (c_cur > 1.0) 0.8 else 0.0;
@@ -3286,6 +3321,9 @@ pub const Model = struct {
                     try self.denoiseStep(eng, inp, prep, x_noisy, t_hat, x_den, &dsc);
                     if (guidance.rgi) |re| {
                         try re.minimize(x_den, t_hat);
+                    }
+                    if (guidance.sym_glue) |sg| {
+                        try sg.project(x_den, t_hat);
                     }
                     lrd_state.syncRigidAlign(x_noisy, x_den);
                     const coeff = step_scale * (c_cur - t_hat) / t_hat;
@@ -3400,7 +3438,13 @@ pub const Model = struct {
         const mean_plddt: f32 = @floatCast((sum_plddt / @as(f64, @floatFromInt(@max(N_real, 1)))) * 100.0);
 
         const pae_s = pae_buf.slice(f32);
-        const scores = computePtmIptm(pae_s, inp.token_asym_id, T);
+        const has_frame = try self.allocator.alloc(bool, T);
+        defer self.allocator.free(has_frame);
+        for (0..T) |t| {
+            const ra = inp.rep_atom_idx[t];
+            has_frame[t] = (ra < inp.atom_records.len and !inp.atom_records[ra].is_het);
+        }
+        const scores = computePtmIptm(pae_s, inp.token_asym_id, has_frame, T);
         var ipsae_v: f32 = 0.0;
         var pdq_v: f32 = 0.0;
         var pdq2_v: f32 = 0.0;
@@ -3444,7 +3488,7 @@ pub const Model = struct {
     }
 };
 
-fn computePtmIptm(pae_logits: []const f32, asym_id: []const u32, T: u32) struct { ptm: f32, iptm: f32 } {
+fn computePtmIptm(pae_logits: []const f32, asym_id: []const u32, token_has_frame: []const bool, T: u32) struct { ptm: f32, iptm: f32 } {
     const n_eff: f64 = @floatFromInt(@max(T, 19));
     const d0: f64 = 1.24 * std.math.cbrt(n_eff - 15.0) - 1.8;
     var best_ptm: f64 = 0.0;
@@ -3452,6 +3496,7 @@ fn computePtmIptm(pae_logits: []const f32, asym_id: []const u32, T: u32) struct 
     var has_inter = false;
 
     for (0..T) |i| {
+        if (i < token_has_frame.len and !token_has_frame[i]) continue;
         var sum_all: f64 = 0.0;
         var sum_inter: f64 = 0.0;
         var cnt_inter: usize = 0;
@@ -3535,7 +3580,8 @@ test "af3 polymer restype and ptm helpers" {
     var logits: [4 * pae_bins]f32 = undefined;
     @memset(&logits, 0.0);
     const asym = [_]u32{ 1, 2 };
-    const sc = computePtmIptm(&logits, &asym, 2);
+    const hf = [_]bool{ true, true };
+    const sc = computePtmIptm(&logits, &asym, &hf, 2);
     try std.testing.expect(sc.ptm > 0.0 and sc.ptm < 1.0);
     try std.testing.expect(sc.iptm > 0.0 and sc.iptm < 1.0);
 }

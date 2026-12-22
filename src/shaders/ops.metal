@@ -2686,7 +2686,7 @@ kernel void atom_window_sdpa(
     const uint lane = tid & 31;
     const uint sg_q0 = tg.x * 32 + sg * 8;
     const uint h = tg.y;
-    if (h >= p.H) return;
+    if (h >= p.H || p.D == 0 || p.D > 32) return;
 
     const ulong hd = (ulong)p.H * p.D;
     const int k_base_idx = int(tg.x) * 32 - 48;
@@ -4243,7 +4243,7 @@ kernel void chai_atom_window_sdpa(
     const uint lane = tid & 31;
     const uint sg_q0 = tg.x * 32 + sg * 8;
     const uint h = tg.y;
-    if (h >= p.H) return;
+    if (h >= p.H || p.D == 0 || p.D > 32) return;
 
     const ulong hd = (ulong)p.H * p.D;
     const int k_base_idx = int(tg.x) * 32 - 48;
@@ -4608,7 +4608,7 @@ kernel void af3_atom_window_sdpa(
     const uint lane = tid & 31;
     const uint sg_q0 = tg.x * 32 + sg * 8;
     const uint h = tg.y;
-    if (h >= p.H) return;
+    if (h >= p.H || p.D == 0 || p.D > 32) return;
 
     const ulong hd = (ulong)p.H * p.D;
     const int max_k0 = max(0, int(p.N_real) - 128);

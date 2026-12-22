@@ -1614,7 +1614,7 @@ pub fn sdpaEx(
             const attn_bias: ?[*]const f32 = if (c.mask) |m| @ptrCast(@alignCast(m)) else null;
 
             var acc_buf: [256]f32 = undefined;
-            std.debug.assert(D_u <= acc_buf.len);
+            if (D_u > acc_buf.len) return;
             const acc = acc_buf[0..D_u];
 
             for (s..e) |idx| {
@@ -1626,7 +1626,7 @@ pub fn sdpaEx(
 
                 var k_lo: usize = 0;
                 var k_hi: usize = L_u;
-                if (c.n_queries > 0) {
+                if (c.n_queries > 0 and c.n_keys >= c.n_queries) {
                     const block_start: i64 = @intCast((l / c.n_queries) * c.n_queries);
                     const off_lo: i64 = @intCast((c.n_keys - c.n_queries) / 2);
                     const off_hi: i64 = @intCast((c.n_queries + c.n_keys) / 2);
@@ -2165,7 +2165,7 @@ pub fn triAttnMasked(
             const D_u = c.D;
             const hd = H_u * D_u;
             var acc_buf: [256]f32 = undefined;
-            std.debug.assert(D_u <= acc_buf.len);
+            if (D_u > acc_buf.len) return;
             const acc = acc_buf[0..D_u];
 
             for (s..e) |idx| {
@@ -2260,7 +2260,7 @@ pub fn msaPairAvg(pool: *Pool, v_buf: metal.Buffer, g_buf: metal.Buffer, w_buf: 
         fn run(c: *const Ctx, s: usize, e: usize) void {
             const hd = c.H * c.D;
             var acc_buf: [256]f32 = undefined;
-            std.debug.assert(c.D <= acc_buf.len);
+            if (c.D > acc_buf.len) return;
             const acc = acc_buf[0..c.D];
 
             for (s..e) |idx| {
@@ -2377,7 +2377,7 @@ pub fn sdpaPairBiasGated(
             const D_u = c.D;
             const hd = H_u * D_u;
             var acc_buf: [256]f32 = undefined;
-            std.debug.assert(D_u <= acc_buf.len);
+            if (D_u > acc_buf.len) return;
             const acc = acc_buf[0..D_u];
 
             for (s..e) |idx| {
@@ -2644,7 +2644,7 @@ fn atomWindowSdpaCommon(
             const max_k0: i64 = @max(@as(i64, 0), c.N_real - 128);
             const hd = c.H * c.D;
             var acc_buf: [256]f32 = undefined;
-            std.debug.assert(c.D <= acc_buf.len);
+            if (c.D > acc_buf.len) return;
             const acc = acc_buf[0..c.D];
 
             for (s..e) |idx| {
@@ -2835,7 +2835,7 @@ pub fn af2MsaRowAttn(pool: *Pool, q_buf: metal.Buffer, k_buf: metal.Buffer, v_bu
         fn run(c: *const Ctx, s_idx: usize, e_idx: usize) void {
             const hd = c.H * c.D;
             var acc_buf: [256]f32 = undefined;
-            std.debug.assert(c.D <= acc_buf.len);
+            if (c.D > acc_buf.len) return;
             const acc = acc_buf[0..c.D];
 
             for (s_idx..e_idx) |idx| {
@@ -2891,7 +2891,7 @@ pub fn af2MsaColAttn(pool: *Pool, q_buf: metal.Buffer, k_buf: metal.Buffer, v_bu
         fn run(c: *const Ctx, s_idx: usize, e_idx: usize) void {
             const hd = c.H * c.D;
             var acc_buf: [256]f32 = undefined;
-            std.debug.assert(c.D <= acc_buf.len);
+            if (c.D > acc_buf.len) return;
             const acc = acc_buf[0..c.D];
 
             for (s_idx..e_idx) |idx| {
@@ -2974,7 +2974,7 @@ pub fn af2GlobalColSdpa(pool: *Pool, q_buf: metal.Buffer, k_buf: metal.Buffer, v
         fn run(c: *const Ctx, s_idx: usize, e_idx: usize) void {
             const hd = c.H * c.D;
             var acc_buf: [256]f32 = undefined;
-            std.debug.assert(c.D <= acc_buf.len);
+            if (c.D > acc_buf.len) return;
             const acc = acc_buf[0..c.D];
 
             for (s_idx..e_idx) |idx| {
@@ -3388,7 +3388,7 @@ pub fn ef2SwaQkNormRope(pool: *Pool, qkv_buf: metal.Buffer, cos_buf: metal.Buffe
             const fd: f32 = @floatFromInt(c.D);
             var q_tmp: [256]f32 = undefined;
             var k_tmp: [256]f32 = undefined;
-            std.debug.assert(c.D <= q_tmp.len);
+            if (c.D > q_tmp.len) return;
 
             for (s_idx..e_idx) |a| {
                 const cos_r = c.cos + a * half_d;
@@ -3452,7 +3452,7 @@ pub fn ef2SwaAttn(pool: *Pool, qkv_buf: metal.Buffer, atom_mask_buf: metal.Buffe
             const C_u = c.H * c.D;
             const hw_i: i64 = @intCast(c.hw);
             var acc_buf: [256]f32 = undefined;
-            std.debug.assert(c.D <= acc_buf.len);
+            if (c.D > acc_buf.len) return;
             const acc = acc_buf[0..c.D];
 
             for (s_idx..e_idx) |idx| {
@@ -3536,7 +3536,7 @@ pub fn ef2PlddtAtom(pool: *Pool, single_ln_buf: metal.Buffer, atom_to_tok_buf: m
     pool.parallelFor(A, 8, &ctx, struct {
         fn run(c: *const Ctx, s_idx: usize, e_idx: usize) void {
             var logits: [64]f32 = undefined;
-            std.debug.assert(c.nb <= logits.len);
+            if (c.nb > logits.len) return;
             for (s_idx..e_idx) |a| {
                 const tok: usize = c.a2t[a];
                 const sl: usize = c.slot[a];

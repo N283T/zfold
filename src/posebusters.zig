@@ -123,15 +123,45 @@ pub fn evaluate(
 ) !PoseBustersResult {
     var res = PoseBustersResult{};
     const N = lig.atoms.len;
-    if (N == 0 or lig_coords.len < N * 3) return res;
+    if (N == 0 or lig_coords.len < N * 3) {
+        return .{
+            .all_atoms_connected = false,
+            .bond_lengths_ok = false,
+            .bond_angles_ok = false,
+            .no_internal_clash = false,
+            .aromatic_flatness_ok = false,
+            .double_bond_flatness_ok = false,
+            .chirality_ok = false,
+            .not_too_far_away = false,
+            .no_protein_clash = false,
+            .no_volume_clash = false,
+        };
+    }
 
-    // Extract ligand 3D coords (predicted & reference conformer from zchem)
+    // Extract ligand 3D coords (predicted & reference conformer from zchem), rejecting NaN/Inf
     const pts = try allocator.alloc([3]f64, N);
     defer allocator.free(pts);
     const ref_pts = try allocator.alloc([3]f64, N);
     defer allocator.free(ref_pts);
     for (0..N) |i| {
-        pts[i] = .{ lig_coords[i * 3 + 0], lig_coords[i * 3 + 1], lig_coords[i * 3 + 2] };
+        const px = lig_coords[i * 3 + 0];
+        const py = lig_coords[i * 3 + 1];
+        const pz = lig_coords[i * 3 + 2];
+        if (!std.math.isFinite(px) or !std.math.isFinite(py) or !std.math.isFinite(pz)) {
+            return .{
+                .all_atoms_connected = false,
+                .bond_lengths_ok = false,
+                .bond_angles_ok = false,
+                .no_internal_clash = false,
+                .aromatic_flatness_ok = false,
+                .double_bond_flatness_ok = false,
+                .chirality_ok = false,
+                .not_too_far_away = false,
+                .no_protein_clash = false,
+                .no_volume_clash = false,
+            };
+        }
+        pts[i] = .{ px, py, pz };
         ref_pts[i] = .{ lig.atoms[i].pos[0], lig.atoms[i].pos[1], lig.atoms[i].pos[2] };
     }
 
@@ -153,7 +183,8 @@ pub fn evaluate(
     // Graph distance matrix via BFS from each atom (N <= ~150 for ligands, < 0.05 ms!)
     const gdist = try allocator.alloc(u16, N * N);
     defer allocator.free(gdist);
-    @memset(gdist, 999);
+    const INF_DIST: u16 = std.math.maxInt(u16);
+    @memset(gdist, INF_DIST);
     const queue = try allocator.alloc(usize, N);
     defer allocator.free(queue);
     for (0..N) |s| {
@@ -178,7 +209,7 @@ pub fn evaluate(
 
     // 1. All atoms connected
     for (0..N) |i| {
-        if (gdist[i] >= 999) {
+        if (gdist[i] == INF_DIST) {
             res.all_atoms_connected = false;
             break;
         }
@@ -210,16 +241,27 @@ pub fn evaluate(
                 ub = @max(ub, d_ref * 1.05);
             }
         }
-        // Symmetrize conjugated terminal O/N bonds (e.g. carboxylate, nitro, guanidinium)
+        // Symmetrize conjugated terminal O/N bonds ONLY when central atom has >= 2 degree-1 O/N neighbors
+        // (e.g. carboxylate -COO-, nitro -NO2, guanidinium -C(NH2)2+, sulfone -SO2-, phosphate -PO4-)
         const deg_a = adj[b.a1].items.len;
         const deg_b = adj[b.a2].items.len;
         const el_a = lig.atoms[b.a1].element;
         const el_b = lig.atoms[b.a2].element;
-        if ((deg_a == 1 and (el_a == 7 or el_a == 8)) or (deg_b == 1 and (el_b == 7 or el_b == 8))) {
-            const d_single = rcov(el_a) + rcov(el_b);
-            const d_double = d_single * 0.85;
-            lb = @min(lb, d_double * 0.94);
-            ub = @max(ub, d_single * 1.06);
+        const term_on_a = (deg_a == 1 and (el_a == 7 or el_a == 8));
+        const term_on_b = (deg_b == 1 and (el_b == 7 or el_b == 8));
+        if (term_on_a or term_on_b) {
+            const center_idx = if (term_on_a) b.a2 else b.a1;
+            var n_term_on: usize = 0;
+            for (adj[center_idx].items) |ce| {
+                const cel = lig.atoms[ce.to].element;
+                if (adj[ce.to].items.len == 1 and (cel == 7 or cel == 8)) n_term_on += 1;
+            }
+            if (n_term_on >= 2) {
+                const d_single = rcov(el_a) + rcov(el_b);
+                const d_double = d_single * 0.85;
+                lb = @min(lb, d_double * 0.94);
+                ub = @max(ub, d_single * 1.06);
+            }
         }
 
         const rel_err: f64 = if (d_obs < lb)
@@ -229,7 +271,8 @@ pub fn evaluate(
         else
             0.0;
         if (rel_err > max_b_err) max_b_err = rel_err;
-        if (rel_err > 0.20) {
+        // PoseBusters dock.yml: threshold_bad_bond_length = 0.25
+        if (rel_err > 0.25) {
             res.n_bad_bonds += 1;
             res.bond_lengths_ok = false;
         }
@@ -279,7 +322,8 @@ pub fn evaluate(
                 else
                     0.0;
                 if (rel_err > max_a_err) max_a_err = rel_err;
-                if (rel_err > 0.20) {
+                // PoseBusters dock.yml: threshold_bad_angle = 0.25
+                if (rel_err > 0.25) {
                     res.n_bad_angles += 1;
                     res.bond_angles_ok = false;
                 }
@@ -297,9 +341,9 @@ pub fn evaluate(
             if (gd <= 2) continue;
             const d_obs = dist3(pts[i], pts[j]);
             const vsum = rvdw(lig.atoms[i].element) + rvdw(lig.atoms[j].element);
-            // RDKit scaleVDW=True uses ~0.70 for 1,4 pairs and ~0.78 for 1,5+ pairs; PoseBusters allows 20% below lb
+            // PoseBusters dock.yml: threshold_clash = 0.30
             const vdw_lb = if (gd == 3) 0.65 * vsum else 0.78 * vsum;
-            const cutoff = 0.80 * vdw_lb;
+            const cutoff = 0.70 * vdw_lb;
             if (d_obs < cutoff) {
                 res.n_internal_clashes += 1;
                 res.no_internal_clash = false;
@@ -332,14 +376,17 @@ pub fn evaluate(
         }
     }
     res.max_aromatic_dev = @floatCast(max_arom_dev);
-    if (max_arom_dev > 0.10) res.aromatic_flatness_ok = false;
+    // PoseBusters dock.yml: threshold_flatness = 0.25 A
+    if (max_arom_dev > 0.25) res.aromatic_flatness_ok = false;
 
-    // 6. Trigonal planar double-bond flatness (sp2 C=C with 2 substituents each -> 6-atom max plane dev <= 0.10 A)
+    // 6. Trigonal planar double-bond flatness (sp2 double bonds with deg >= 2 on both ends, max plane dev <= 0.25 A)
+    //    Also check non-aromatic 6-rings for suspicious complete flattening (< 0.05 A when ref is puckered).
     var max_db_dev: f64 = 0.0;
     for (lig.bonds) |b| {
         if (b.boltz_type != lig_mod.bond_double or b.a1 >= N or b.a2 >= N) continue;
         if (lig.atoms[b.a1].element != 6 or lig.atoms[b.a2].element != 6) continue;
-        if (adj[b.a1].items.len != 3 or adj[b.a2].items.len != 3) continue;
+        if (adj[b.a1].items.len < 2 or adj[b.a2].items.len < 2) continue;
+        if (adj[b.a1].items.len > 3 or adj[b.a2].items.len > 3) continue;
         var grp: [6][3]f64 = undefined;
         var gn: usize = 0;
         grp[gn] = pts[b.a1];
@@ -358,27 +405,27 @@ pub fn evaluate(
                 gn += 1;
             }
         }
-        if (gn == 6) {
-            const dev = maxDistToBestPlane(grp[0..6]);
+        if (gn >= 4) {
+            const dev = maxDistToBestPlane(grp[0..gn]);
             if (dev > max_db_dev) max_db_dev = dev;
         }
     }
     res.max_double_bond_dev = @floatCast(max_db_dev);
-    if (max_db_dev > 0.10) res.double_bond_flatness_ok = false;
+    if (max_db_dev > 0.25) res.double_bond_flatness_ok = false;
 
-    // 7. Tetrahedral chirality preservation (compare 3D signed volume vs zchem reference conformer)
+    // 7. Tetrahedral chirality preservation (use zchem chiral_tag flag so achiral -SO2-/-PO4-/-CF3/-tBu/-iPr never false-fail!)
     if (has_ref_geom) {
         for (0..N) |i| {
             if (lig.atoms[i].element == 1) continue;
+            if (!lig.atoms[i].is_chiral) continue;
             const nbrs = adj[i].items;
-            // Check 4-coordinate tetrahedral centers (or 3-heavy-atom sp3 centers with non-planar reference volume)
             if (nbrs.len == 4) {
                 const a = nbrs[0].to;
                 const b = nbrs[1].to;
                 const c = nbrs[2].to;
                 const d = nbrs[3].to;
                 const v_ref = signedTetVolume(ref_pts[a], ref_pts[b], ref_pts[c], ref_pts[d]);
-                if (@abs(v_ref) > 0.4) {
+                if (@abs(v_ref) > 0.2) {
                     res.n_chiral_centers += 1;
                     const v_obs = signedTetVolume(pts[a], pts[b], pts[c], pts[d]);
                     if (v_ref * v_obs <= 0.0) {
@@ -387,14 +434,13 @@ pub fn evaluate(
                     }
                 }
             } else if (nbrs.len == 3 and lig.atoms[i].element == 6) {
-                // Only true tetrahedral sp3 carbons (all single bonds, significant out-of-plane volume from center)
                 var all_single = true;
                 for (nbrs) |e| if (e.btype != lig_mod.bond_single) {
                     all_single = false;
                 };
                 if (all_single) {
                     const v_ref = signedTetVolume(ref_pts[i], ref_pts[nbrs[0].to], ref_pts[nbrs[1].to], ref_pts[nbrs[2].to]);
-                    if (@abs(v_ref) > 0.25) {
+                    if (@abs(v_ref) > 0.15) {
                         res.n_chiral_centers += 1;
                         const v_obs = signedTetVolume(pts[i], pts[nbrs[0].to], pts[nbrs[1].to], pts[nbrs[2].to]);
                         if (v_ref * v_obs <= 0.0) {
@@ -458,7 +504,16 @@ pub fn evaluate(
                     bmax[d] = @max(bmax[d], pts[i][d] + r);
                 }
             }
-            const step: f64 = 0.25;
+            const span_x = bmax[0] - bmin[0];
+            const span_y = bmax[1] - bmin[1];
+            const span_z = bmax[2] - bmin[2];
+            const raw_step: f64 = 0.25;
+            const max_voxels: f64 = 8_000_000.0;
+            const est_voxels = (span_x / raw_step) * (span_y / raw_step) * (span_z / raw_step);
+            const step: f64 = if (est_voxels > max_voxels)
+                raw_step * std.math.cbrt(est_voxels / max_voxels)
+            else
+                raw_step;
             var n_lig_vox: usize = 0;
             var n_ov_vox: usize = 0;
             var x = bmin[0];
@@ -494,7 +549,8 @@ pub fn evaluate(
             }
             const ov: f64 = if (n_lig_vox > 0) @as(f64, @floatFromInt(n_ov_vox)) / @as(f64, @floatFromInt(n_lig_vox)) else 0.0;
             res.volume_overlap = @floatCast(ov);
-            if (ov > 0.05) res.no_volume_clash = false;
+            // PoseBusters dock.yml: max_volume_overlap = 0.075
+            if (ov > 0.075) res.no_volume_clash = false;
         }
     }
 
@@ -509,7 +565,8 @@ pub fn evaluateComplex(
     lig: *const lig_mod.Ligand,
     lig_chain_idx: usize,
 ) !PoseBustersResult {
-    const lig_cid: u8 = @intCast('A' + (lig_chain_idx % 26));
+    const chain_letters = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+    const lig_cid: u8 = chain_letters[lig_chain_idx % chain_letters.len];
     var lig_c: std.ArrayList(f32) = .empty;
     defer lig_c.deinit(allocator);
     var prot_c: std.ArrayList(f32) = .empty;
@@ -521,12 +578,26 @@ pub fn evaluateComplex(
         if (ai * 3 + 2 >= coords.len) break;
         if (a.is_het and a.chain_id == lig_cid and lig_c.items.len < lig.atoms.len * 3) {
             try lig_c.appendSlice(allocator, coords[ai * 3 .. ai * 3 + 3]);
-        } else if (!a.is_het) {
+        } else {
+            // Include polymer atoms AND other cofactors/metals/waters as steric environment
             try prot_c.appendSlice(allocator, coords[ai * 3 .. ai * 3 + 3]);
             try prot_e.append(allocator, a.element);
         }
     }
-    if (lig_c.items.len != lig.atoms.len * 3) return PoseBustersResult{};
+    if (lig_c.items.len != lig.atoms.len * 3) {
+        return .{
+            .all_atoms_connected = false,
+            .bond_lengths_ok = false,
+            .bond_angles_ok = false,
+            .no_internal_clash = false,
+            .aromatic_flatness_ok = false,
+            .double_bond_flatness_ok = false,
+            .chirality_ok = false,
+            .not_too_far_away = false,
+            .no_protein_clash = false,
+            .no_volume_clash = false,
+        };
+    }
     return evaluate(allocator, lig, lig_c.items, prot_c.items, prot_e.items);
 }
 
@@ -695,9 +766,9 @@ test "PoseBusters passes clean zchem Biotin pose and catches clashes, stretched 
     for (benz.atoms, 0..) |a, i| {
         bcoords[i * 3 + 0] = a.pos[0];
         bcoords[i * 3 + 1] = a.pos[1];
-        bcoords[i * 3 + 2] = a.pos[2] + (if (i == 0) @as(f32, 0.5) else 0.0);
+        bcoords[i * 3 + 2] = a.pos[2] + (if (i == 0) @as(f32, 0.8) else 0.0);
     }
     const flat_res = try evaluate(allocator, &benz, bcoords, &.{}, &.{});
     try std.testing.expect(!flat_res.aromatic_flatness_ok);
-    try std.testing.expect(flat_res.max_aromatic_dev > 0.10);
+    try std.testing.expect(flat_res.max_aromatic_dev > 0.25);
 }

@@ -26,6 +26,7 @@ pub const LigandAtom = struct {
     element: u8,
     charge: f32,
     pos: [3]f32,
+    is_chiral: bool = false,
 
     pub fn nameSlice(self: *const LigandAtom) []const u8 {
         return self.name[0..self.name_len];
@@ -159,6 +160,7 @@ pub fn fromSmiles(allocator: Allocator, smiles: []const u8, comp_id: []const u8,
             .element = z,
             .charge = @floatFromInt(a.formal_charge),
             .pos = .{ @floatCast(c[0]), @floatCast(c[1]), @floatCast(c[2]) },
+            .is_chiral = (a.chiral_tag != .none),
         });
     }
     if (atoms_list.items.len == 0) return error.EmptyLigand;
@@ -239,6 +241,7 @@ pub fn fromCcdBlock(allocator: Allocator, text: []const u8, seed: u64) !Ligand {
                 .element = z,
                 .charge = @floatFromInt(a.formal_charge),
                 .pos = .{ @floatCast(c[0]), @floatCast(c[1]), @floatCast(c[2]) },
+                .is_chiral = (a.chiral_tag != .none),
             });
         }
         if (atoms_list.items.len == 0) return error.EmptyLigand;

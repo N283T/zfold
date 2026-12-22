@@ -18,6 +18,7 @@ const st = @import("safetensors.zig");
 const msa_mod = @import("msa.zig");
 const af2c = @import("af2_constants.zig");
 const ipsae_mod = @import("ipsae.zig");
+const sio = @import("structure_io.zig");
 
 const ln_eps: f32 = 1e-5;
 
@@ -719,6 +720,103 @@ pub const Af2Input = struct {
     extra_mask_buf: metal.Buffer, // [E*L]
     seq_mask_buf: metal.Buffer, // [L]
 
+    /// Build AF2 input with per-chain MSAs (block-diagonal paired/unpaired multimer layout).
+    pub fn buildMultiMsa(
+        allocator: Allocator,
+        eng: *gpu.Engine,
+        chains: []const []const u8,
+        chain_msas: ?[]const ?*const msa_mod.Msa,
+        is_multimer: bool,
+        max_msa: u32,
+        max_extra: u32,
+    ) !Af2Input {
+        if (chain_msas == null or chains.len <= 1) {
+            const first_m: ?*const msa_mod.Msa = if (chain_msas) |cm| (if (cm.len > 0) cm[0] else null) else null;
+            return build(allocator, eng, chains, first_m, is_multimer, max_msa, max_extra);
+        }
+        const cm = chain_msas.?;
+        var any_msa = false;
+        for (cm) |om| if (om != null) {
+            any_msa = true;
+            break;
+        };
+        if (!any_msa) return build(allocator, eng, chains, null, is_multimer, max_msa, max_extra);
+
+        // Compute total length & chain offsets
+        var total_l: usize = 0;
+        for (chains) |ch| total_l += ch.len;
+        // Build combined block-diagonal MSA rows round-robin across chains
+        var combined_rows: std.ArrayList([]u8) = .empty;
+        defer {
+            for (combined_rows.items) |r| allocator.free(r);
+            combined_rows.deinit(allocator);
+        }
+        var combined_dels: std.ArrayList([]u16) = .empty;
+        defer {
+            for (combined_dels.items) |d| allocator.free(d);
+            combined_dels.deinit(allocator);
+        }
+        // Row 0: concatenated query
+        {
+            const qrow = try allocator.alloc(u8, total_l);
+            const qdel = try allocator.alloc(u16, total_l);
+            @memset(qdel, 0);
+            var off: usize = 0;
+            for (chains) |ch| {
+                @memcpy(qrow[off .. off + ch.len], ch);
+                off += ch.len;
+            }
+            try combined_rows.append(allocator, qrow);
+            try combined_dels.append(allocator, qdel);
+        }
+        const max_total = @as(usize, max_msa) + max_extra;
+        const next_ri = try allocator.alloc(usize, cm.len);
+        defer allocator.free(next_ri);
+        @memset(next_ri, 1);
+        var chain_offs = try allocator.alloc(usize, chains.len);
+        defer allocator.free(chain_offs);
+        {
+            var off: usize = 0;
+            for (chains, 0..) |ch, ci| {
+                chain_offs[ci] = off;
+                off += ch.len;
+            }
+        }
+        while (combined_rows.items.len < max_total) {
+            var progressed = false;
+            for (chains, 0..) |ch, ci| {
+                if (combined_rows.items.len >= max_total) break;
+                if (ci >= cm.len) continue;
+                const m = cm[ci] orelse continue;
+                const ri = next_ri[ci];
+                if (ri >= m.rows.len) continue;
+                next_ri[ci] = ri + 1;
+                progressed = true;
+                const row = try allocator.alloc(u8, total_l);
+                errdefer allocator.free(row);
+                const del = try allocator.alloc(u16, total_l);
+                errdefer allocator.free(del);
+                @memset(row, '-');
+                @memset(del, 0);
+                const copy_len = @min(ch.len, m.rows[ri].len);
+                @memcpy(row[chain_offs[ci] .. chain_offs[ci] + copy_len], m.rows[ri][0..copy_len]);
+                if (ri < m.deletions.len) {
+                    const dl = @min(copy_len, m.deletions[ri].len);
+                    @memcpy(del[chain_offs[ci] .. chain_offs[ci] + dl], m.deletions[ri][0..dl]);
+                }
+                try combined_rows.append(allocator, row);
+                try combined_dels.append(allocator, del);
+            }
+            if (!progressed) break;
+        }
+        const synth = msa_mod.Msa{
+            .allocator = allocator,
+            .rows = combined_rows.items,
+            .deletions = combined_dels.items,
+        };
+        return build(allocator, eng, chains, &synth, is_multimer, max_msa, max_extra);
+    }
+
     pub fn deinit(self: *Af2Input) void {
         self.allocator.free(self.aatype);
         self.allocator.free(self.residue_index);
@@ -875,22 +973,49 @@ pub const Af2Input = struct {
 
         if (msa_opt) |m| {
             if (m.rows.len > 0 and m.rows[0].len == total_l) {
-                // Compute global column profile across all MSA rows for cluster_profile
-                const col_prof = try allocator.alloc(f32, total_l * 23);
+                // Nearest-neighbor cluster profile: assign each extra row to its closest cluster center (Hamming)
+                const col_prof = try allocator.alloc(f32, S_val * total_l * 23);
                 defer allocator.free(col_prof);
-                const col_del = try allocator.alloc(f32, total_l);
+                const col_del = try allocator.alloc(f32, S_val * total_l);
                 defer allocator.free(col_del);
+                const cluster_cnt = try allocator.alloc(f32, S_val);
+                defer allocator.free(cluster_cnt);
                 @memset(col_prof, 0.0);
                 @memset(col_del, 0.0);
-                const n_all: f32 = @floatFromInt(m.rows.len);
-                for (m.rows, 0..) |row, r| {
+                @memset(cluster_cnt, 0.0);
+                for (0..S_val) |s| {
+                    cluster_cnt[s] = 1.0;
                     for (0..total_l) |i| {
-                        const code = msaCharToIdx(row[i]);
-                        col_prof[i * 23 + code] += 1.0 / n_all;
-                        if (r < m.deletions.len) col_del[i] += @as(f32, @floatFromInt(m.deletions[r][i])) / n_all;
+                        const code = msaCharToIdx(m.rows[s][i]);
+                        col_prof[(s * total_l + i) * 23 + code] += 1.0;
+                        if (s < m.deletions.len) col_del[s * total_l + i] += @floatFromInt(m.deletions[s][i]);
+                    }
+                }
+                for (S_val..m.rows.len) |r| {
+                    const erow = m.rows[r];
+                    var best_s: usize = 0;
+                    var best_match: usize = 0;
+                    const max_cmp = @min(S_val, 64);
+                    for (0..max_cmp) |s| {
+                        const crow = m.rows[s];
+                        var matches: usize = 0;
+                        for (0..total_l) |i| {
+                            if (erow[i] == crow[i]) matches += 1;
+                        }
+                        if (matches > best_match) {
+                            best_match = matches;
+                            best_s = s;
+                        }
+                    }
+                    cluster_cnt[best_s] += 1.0;
+                    for (0..total_l) |i| {
+                        const code = msaCharToIdx(erow[i]);
+                        col_prof[(best_s * total_l + i) * 23 + code] += 1.0;
+                        if (r < m.deletions.len) col_del[best_s * total_l + i] += @floatFromInt(m.deletions[r][i]);
                     }
                 }
                 for (0..S_val) |s| {
+                    const inv_c: f32 = 1.0 / cluster_cnt[s];
                     for (0..total_l) |i| {
                         const o49 = (s * total_l + i) * 49;
                         const code = msaCharToIdx(m.rows[s][i]);
@@ -898,13 +1023,10 @@ pub const Af2Input = struct {
                         const d: f32 = if (s < m.deletions.len) @floatFromInt(m.deletions[s][i]) else 0.0;
                         mf[o49 + 23] = if (d > 0.0) 1.0 else 0.0;
                         mf[o49 + 24] = deletionValue(d);
-                        if (S_val == 1 and m.rows.len == 1) {
-                            mf[o49 + 25 + code] = 1.0;
-                            mf[o49 + 48] = deletionValue(d);
-                        } else {
-                            @memcpy(mf[o49 + 25 .. o49 + 48], col_prof[i * 23 .. (i + 1) * 23]);
-                            mf[o49 + 48] = deletionValue(col_del[i]);
+                        for (0..23) |k| {
+                            mf[o49 + 25 + k] = col_prof[(s * total_l + i) * 23 + k] * inv_c;
                         }
+                        mf[o49 + 48] = deletionValue(col_del[s * total_l + i] * inv_c);
                     }
                 }
                 if (has_extra) {
@@ -1015,6 +1137,562 @@ pub const Af2Result = struct {
     }
 };
 
+/// Per-residue structural template features for AF2 `TemplateEmbedding`.
+pub const Af2Template = struct {
+    allocator: Allocator,
+    L: u32,
+    aatype: []u8, // [L] 0..21 (20=UNK, 21=gap)
+    pb_pos: [][3]f32, // [L] CB (or CA for GLY)
+    pb_mask: []f32, // [L]
+    n_pos: [][3]f32, // [L]
+    ca_pos: [][3]f32, // [L]
+    c_pos: [][3]f32, // [L]
+    bb_mask: []f32, // [L] 1.0 if N, CA, C resolved
+    n_mapped: usize,
+
+    pub fn deinit(self: *Af2Template) void {
+        self.allocator.free(self.aatype);
+        self.allocator.free(self.pb_pos);
+        self.allocator.free(self.pb_mask);
+        self.allocator.free(self.n_pos);
+        self.allocator.free(self.ca_pos);
+        self.allocator.free(self.c_pos);
+        self.allocator.free(self.bb_mask);
+        self.* = undefined;
+    }
+};
+
+/// Build an `Af2Template` from a parsed `.cif`/`.pdb` structure aligned onto `inp`.
+pub fn buildTemplateFromParsed(
+    allocator: Allocator,
+    inp: *const Af2Input,
+    parsed: *const sio.ParsedStructure,
+    template_chain_id: ?[]const u8,
+) !Af2Template {
+    const L: usize = inp.L;
+    const aatype = try allocator.alloc(u8, L);
+    errdefer allocator.free(aatype);
+    const pb_pos = try allocator.alloc([3]f32, L);
+    errdefer allocator.free(pb_pos);
+    const pb_mask = try allocator.alloc(f32, L);
+    errdefer allocator.free(pb_mask);
+    const n_pos = try allocator.alloc([3]f32, L);
+    errdefer allocator.free(n_pos);
+    const ca_pos = try allocator.alloc([3]f32, L);
+    errdefer allocator.free(ca_pos);
+    const c_pos = try allocator.alloc([3]f32, L);
+    errdefer allocator.free(c_pos);
+    const bb_mask = try allocator.alloc(f32, L);
+    errdefer allocator.free(bb_mask);
+
+    @memset(aatype, 0);
+    @memset(pb_pos, .{ 0, 0, 0 });
+    @memset(pb_mask, 0.0);
+    @memset(n_pos, .{ 0, 0, 0 });
+    @memset(ca_pos, .{ 0, 0, 0 });
+    @memset(c_pos, .{ 0, 0, 0 });
+    @memset(bb_mask, 0.0);
+
+    // Group template polymer residues (optionally filtered by chain ID)
+    const filter_cid: ?u8 = if (template_chain_id) |tc| (if (tc.len > 0) tc[0] else null) else null;
+    const TplRes = struct { start: usize, end: usize, aa_idx: u8 };
+    var tpl_res: std.ArrayList(TplRes) = .empty;
+    defer tpl_res.deinit(allocator);
+    {
+        var ai: usize = 0;
+        while (ai < parsed.atoms.len) {
+            const a = parsed.atoms[ai];
+            if (a.is_het or (filter_cid != null and a.chain_id != filter_cid.?)) {
+                ai += 1;
+                continue;
+            }
+            const rstart = ai;
+            const rseq = a.resseq;
+            const ins = a.ins_code;
+            const cid = a.chain_id;
+            ai += 1;
+            while (ai < parsed.atoms.len) : (ai += 1) {
+                const b = parsed.atoms[ai];
+                if (b.is_het or b.chain_id != cid or b.resseq != rseq or b.ins_code != ins) break;
+            }
+            const aa1 = sio.res3ToAa1(a.compId()) orelse continue;
+            try tpl_res.append(allocator, .{ .start = rstart, .end = ai, .aa_idx = aaToIdx(aa1) });
+        }
+    }
+
+    // Simple position-aligned mapping per chain (exact match up to min length when residue order matches)
+    var n_mapped: usize = 0;
+    const n_copy = @min(L, tpl_res.items.len);
+    for (0..n_copy) |ri| {
+        const tr = tpl_res.items[ri];
+        aatype[ri] = tr.aa_idx;
+        var has_n = false;
+        var has_ca = false;
+        var has_c = false;
+        var has_cb = false;
+        for (parsed.atoms[tr.start..tr.end]) |at| {
+            const an = at.atomName();
+            if (std.mem.eql(u8, an, "N")) {
+                n_pos[ri] = at.pos;
+                has_n = true;
+            } else if (std.mem.eql(u8, an, "CA")) {
+                ca_pos[ri] = at.pos;
+                has_ca = true;
+            } else if (std.mem.eql(u8, an, "C")) {
+                c_pos[ri] = at.pos;
+                has_c = true;
+            } else if (std.mem.eql(u8, an, "CB")) {
+                pb_pos[ri] = at.pos;
+                has_cb = true;
+            }
+        }
+        if (has_cb) {
+            pb_mask[ri] = 1.0;
+            n_mapped += 1;
+        } else if (has_ca) {
+            pb_pos[ri] = ca_pos[ri];
+            pb_mask[ri] = 1.0;
+            n_mapped += 1;
+        }
+        if (has_n and has_ca and has_c) bb_mask[ri] = 1.0;
+    }
+
+    return .{
+        .allocator = allocator,
+        .L = inp.L,
+        .aatype = aatype,
+        .pb_pos = pb_pos,
+        .pb_mask = pb_mask,
+        .n_pos = n_pos,
+        .ca_pos = ca_pos,
+        .c_pos = c_pos,
+        .bb_mask = bb_mask,
+        .n_mapped = n_mapped,
+    };
+}
+
+const TemplateEmbedder = struct {
+    is_multimer: bool,
+    // Pair embedder (combined [64, 88] + bias [64])
+    emb_w: gpu.WeightBuf,
+    emb_b: metal.Buffer,
+    // Multimer query projection (optional)
+    query_ln: ?LayerNorm = null,
+    query_lin: ?gpu.Linear = null,
+    linear_t: ?gpu.Linear = null, // [128, 64]
+    // Monomer pointwise attention (optional)
+    pw_q: ?gpu.WeightBuf = null, // [64, 128]
+    pw_kv: ?gpu.WeightBuf = null, // [128, 64]
+    pw_out: ?gpu.Linear = null, // [128, 64]
+    // Shared 2-block template pair stack at C=64
+    blocks: [2]PairStack,
+    out_ln: LayerNorm,
+
+    const c_tpl: u32 = 64;
+    const feat_dim: usize = 88; // 39 dgram + 1 pb_mask + 22 aa1 + 22 aa2 + 3 unit_vec + 1 bb_mask
+    const num_dgram_bins: usize = 39;
+
+    fn load(allocator: Allocator, eng: *gpu.Engine, store: *const st.Store, is_multimer: bool, prefer_bf16: bool) !?TemplateEmbedder {
+        if (store.get("template_embedder.template_pair_stack.layer_norm.scale") == null) return null;
+        var emb_w: gpu.WeightBuf = undefined;
+        var emb_b: metal.Buffer = undefined;
+        var query_ln: ?LayerNorm = null;
+        var query_lin: ?gpu.Linear = null;
+        var linear_t: ?gpu.Linear = null;
+        var pw_q: ?gpu.WeightBuf = null;
+        var pw_kv: ?gpu.WeightBuf = null;
+        var pw_out: ?gpu.Linear = null;
+
+        if (is_multimer) {
+            // Fuse the 8 template feature linears into one [64, 88] weight + sum all 9 biases
+            const specs = [_]struct { name: []const u8, cols: usize }{
+                .{ .name = "template_embedder.template_pair_embedder.dgram_linear", .cols = 39 },
+                .{ .name = "template_embedder.template_pair_embedder.pseudo_beta_mask_linear", .cols = 1 },
+                .{ .name = "template_embedder.template_pair_embedder.aatype_linear_1", .cols = 22 },
+                .{ .name = "template_embedder.template_pair_embedder.aatype_linear_2", .cols = 22 },
+                .{ .name = "template_embedder.template_pair_embedder.x_linear", .cols = 1 },
+                .{ .name = "template_embedder.template_pair_embedder.y_linear", .cols = 1 },
+                .{ .name = "template_embedder.template_pair_embedder.z_linear", .cols = 1 },
+                .{ .name = "template_embedder.template_pair_embedder.backbone_mask_linear", .cols = 1 },
+            };
+            const w88 = try allocator.alloc(f32, c_tpl * feat_dim);
+            defer allocator.free(w88);
+            const bsum = try allocator.alloc(f32, c_tpl);
+            defer allocator.free(bsum);
+            @memset(w88, 0.0);
+            @memset(bsum, 0.0);
+            var col_off: usize = 0;
+            var kn: [256]u8 = undefined;
+            for (specs) |sp| {
+                const sw = try loadF32Alloc(allocator, store, try std.fmt.bufPrint(&kn, "{s}.weight", .{sp.name}));
+                defer allocator.free(sw);
+                const sb = try loadF32Alloc(allocator, store, try std.fmt.bufPrint(&kn, "{s}.bias", .{sp.name}));
+                defer allocator.free(sb);
+                for (0..c_tpl) |r| {
+                    @memcpy(w88[r * feat_dim + col_off ..][0..sp.cols], sw[r * sp.cols ..][0..sp.cols]);
+                    bsum[r] += sb[r];
+                }
+                col_off += sp.cols;
+            }
+            const qb = try loadF32Alloc(allocator, store, "template_embedder.template_pair_embedder.query_embedding_linear.bias");
+            defer allocator.free(qb);
+            for (0..c_tpl) |r| bsum[r] += qb[r];
+
+            const w_buf = try eng.allocF32(c_tpl * feat_dim);
+            errdefer w_buf.deinit();
+            @memcpy(w_buf.slice(f32)[0 .. c_tpl * feat_dim], w88);
+            emb_w = .{ .buf = w_buf, .kind = .f32 };
+
+            emb_b = try eng.allocF32(c_tpl);
+            errdefer emb_b.deinit();
+            @memcpy(emb_b.slice(f32)[0..c_tpl], bsum);
+
+            query_ln = try LayerNorm.load(eng, store, "template_embedder.template_pair_embedder.query_embedding_layer_norm");
+            query_lin = try eng.loadLinear(store, "template_embedder.template_pair_embedder.query_embedding_linear", false, prefer_bf16);
+            linear_t = try eng.loadLinear(store, "template_embedder.linear_t", true, prefer_bf16);
+        } else {
+            emb_w = try eng.loadWeight(store, "template_embedder.template_pair_embedder.linear.weight", false);
+            errdefer emb_w.deinit();
+            emb_b = try eng.loadF32(store, "template_embedder.template_pair_embedder.linear.bias");
+            errdefer emb_b.deinit();
+            pw_q = try eng.loadWeight(store, "template_embedder.template_pointwise_att.mha.qkv.q.weight", false);
+            errdefer pw_q.?.deinit();
+            pw_kv = try eng.loadWeight(store, "template_embedder.template_pointwise_att.mha.qkv.kv.weight", false);
+            errdefer pw_kv.?.deinit();
+            pw_out = try eng.loadLinear(store, "template_embedder.template_pointwise_att.mha.out", true, prefer_bf16);
+        }
+        errdefer {
+            if (query_ln) |ln| ln.deinit();
+            if (query_lin) |l| l.deinit();
+            if (linear_t) |l| l.deinit();
+            if (pw_q) |w| w.deinit();
+            if (pw_kv) |w| w.deinit();
+            if (pw_out) |l| l.deinit();
+        }
+        const b1 = try PairStack.load(allocator, eng, store, "template_embedder.template_pair_stack.blocks.block_1", prefer_bf16);
+        errdefer b1.deinit();
+        const b2 = try PairStack.load(allocator, eng, store, "template_embedder.template_pair_stack.blocks.block_2", prefer_bf16);
+        errdefer b2.deinit();
+        const out_ln = try LayerNorm.load(eng, store, "template_embedder.template_pair_stack.layer_norm");
+        return .{
+            .is_multimer = is_multimer,
+            .emb_w = emb_w,
+            .emb_b = emb_b,
+            .query_ln = query_ln,
+            .query_lin = query_lin,
+            .linear_t = linear_t,
+            .pw_q = pw_q,
+            .pw_kv = pw_kv,
+            .pw_out = pw_out,
+            .blocks = .{ b1, b2 },
+            .out_ln = out_ln,
+        };
+    }
+
+    fn deinit(self: TemplateEmbedder) void {
+        self.emb_w.deinit();
+        self.emb_b.deinit();
+        if (self.query_ln) |ln| ln.deinit();
+        if (self.query_lin) |l| l.deinit();
+        if (self.linear_t) |l| l.deinit();
+        if (self.pw_q) |w| w.deinit();
+        if (self.pw_kv) |w| w.deinit();
+        if (self.pw_out) |l| l.deinit();
+        self.blocks[0].deinit();
+        self.blocks[1].deinit();
+        self.out_ln.deinit();
+    }
+
+    fn fillPairFeats(tpl_opt: ?*const Af2Template, L: u32, dst: []f32) void {
+        const lu: usize = L;
+        @memset(dst, 0.0);
+        // 39-bin Cβ distogram edges: linspace(3.25, 50.75, 38)
+        var edges: [num_dgram_bins - 1]f32 = undefined;
+        for (0..(num_dgram_bins - 1)) |bi| {
+            edges[bi] = 3.25 + (50.75 - 3.25) * (@as(f32, @floatFromInt(bi)) / @as(f32, @floatFromInt(num_dgram_bins - 2)));
+        }
+        if (tpl_opt == null) {
+            // Blank template: aatype=0, all masks=0, all positions=0 -> dgram bin 0, aa1[0]=1, aa2[0]=1
+            for (0..lu * lu) |ij| {
+                const base = ij * feat_dim;
+                dst[base + 0] = 1.0; // distogram bin 0
+                dst[base + 40] = 1.0; // aatype_1[0]
+                dst[base + 62] = 1.0; // aatype_2[0]
+            }
+            return;
+        }
+        const tpl = tpl_opt.?;
+        for (0..lu) |i| {
+            const aa_i: usize = @min(tpl.aatype[i], 21);
+            const pb_i = tpl.pb_pos[i];
+            const pbm_i = tpl.pb_mask[i];
+            const n_i = tpl.n_pos[i];
+            const ca_i = tpl.ca_pos[i];
+            const c_i = tpl.c_pos[i];
+            const bbm_i = tpl.bb_mask[i];
+
+            // Build orthonormal backbone frame at residue i: x = norm(C - CA), y = gram-schmidt(N - CA), z = x × y
+            var ex: [3]f32 = .{ 1, 0, 0 };
+            var ey: [3]f32 = .{ 0, 1, 0 };
+            var ez: [3]f32 = .{ 0, 0, 1 };
+            var frame_ok = false;
+            if (bbm_i > 0.5) {
+                const vx = [3]f32{ c_i[0] - ca_i[0], c_i[1] - ca_i[1], c_i[2] - ca_i[2] };
+                const nx = @sqrt(vx[0] * vx[0] + vx[1] * vx[1] + vx[2] * vx[2]);
+                if (nx > 1e-6) {
+                    ex = .{ vx[0] / nx, vx[1] / nx, vx[2] / nx };
+                    const u = [3]f32{ n_i[0] - ca_i[0], n_i[1] - ca_i[1], n_i[2] - ca_i[2] };
+                    const dt = u[0] * ex[0] + u[1] * ex[1] + u[2] * ex[2];
+                    const vy = [3]f32{ u[0] - dt * ex[0], u[1] - dt * ex[1], u[2] - dt * ex[2] };
+                    const ny = @sqrt(vy[0] * vy[0] + vy[1] * vy[1] + vy[2] * vy[2]);
+                    if (ny > 1e-6) {
+                        ey = .{ vy[0] / ny, vy[1] / ny, vy[2] / ny };
+                        ez = .{
+                            ex[1] * ey[2] - ex[2] * ey[1],
+                            ex[2] * ey[0] - ex[0] * ey[2],
+                            ex[0] * ey[1] - ex[1] * ey[0],
+                        };
+                        frame_ok = true;
+                    }
+                }
+            }
+            for (0..lu) |j| {
+                const base = (i * lu + j) * feat_dim;
+                const pb_j = tpl.pb_pos[j];
+                const dx = pb_i[0] - pb_j[0];
+                const dy = pb_i[1] - pb_j[1];
+                const dz = pb_i[2] - pb_j[2];
+                const dist = @sqrt(dx * dx + dy * dy + dz * dz);
+                var bin: usize = 0;
+                for (edges) |e| {
+                    if (dist > e) bin += 1;
+                }
+                dst[base + bin] = 1.0;
+                dst[base + 39] = pbm_i * tpl.pb_mask[j];
+                dst[base + 40 + aa_i] = 1.0;
+                dst[base + 62 + @min(tpl.aatype[j], 21)] = 1.0;
+                if (frame_ok and tpl.bb_mask[j] > 0.5) {
+                    const ca_j = tpl.ca_pos[j];
+                    const wx = ca_j[0] - ca_i[0];
+                    const wy = ca_j[1] - ca_i[1];
+                    const wz = ca_j[2] - ca_i[2];
+                    const lx = ex[0] * wx + ex[1] * wy + ex[2] * wz;
+                    const ly = ey[0] * wx + ey[1] * wy + ey[2] * wz;
+                    const lz = ez[0] * wx + ez[1] * wy + ez[2] * wz;
+                    const ln = @sqrt(lx * lx + ly * ly + lz * lz);
+                    if (ln > 1e-6) {
+                        dst[base + 84] = lx / ln;
+                        dst[base + 85] = ly / ln;
+                        dst[base + 86] = lz / ln;
+                    }
+                    dst[base + 87] = 1.0;
+                }
+            }
+        }
+    }
+
+    fn forwardAdd(
+        self: TemplateEmbedder,
+        allocator: Allocator,
+        eng: *gpu.Engine,
+        z_buf: metal.Buffer, // [L*L, 128] updated in place
+        templates: []const Af2Template,
+        L: u32,
+        z_norm_128: metal.Buffer, // scratch [L*L, 128]
+    ) !void {
+        // Multimer v3 runs 1 blank template even when T == 0; monomer skips when T == 0
+        if (!self.is_multimer and templates.len == 0) return;
+        const n_t: usize = if (templates.len == 0) 1 else templates.len;
+        const LL_u: usize = @as(usize, L) * L;
+        const LL: u32 = @intCast(LL_u);
+
+        const feat_buf = try eng.allocF32(LL_u * feat_dim);
+        defer feat_buf.deinit();
+        const act_buf = try eng.allocF32(LL_u * c_tpl);
+        defer act_buf.deinit();
+        const acc_buf = try eng.allocF32(LL_u * c_tpl);
+        defer acc_buf.deinit();
+        @memset(acc_buf.slice(f32)[0 .. LL_u * c_tpl], 0.0);
+
+        // Scratch for C=64 template pair stack
+        const t_norm = try eng.allocF32(LL_u * c_tpl);
+        defer t_norm.deinit();
+        const t_2c_a = try eng.allocF32(LL_u * 2 * c_tpl);
+        defer t_2c_a.deinit();
+        const t_2c_b = try eng.allocF32(LL_u * 2 * c_tpl);
+        defer t_2c_b.deinit();
+        const t_tmp1 = try eng.allocF32(LL_u * c_tpl);
+        defer t_tmp1.deinit();
+        const t_tmp2 = try eng.allocF32(LL_u * c_tpl);
+        defer t_tmp2.deinit();
+        const t_bias = try eng.allocF32(LL_u * 4);
+        defer t_bias.deinit();
+        const t_q = try eng.allocF32(LL_u * c_tpl);
+        defer t_q.deinit();
+        const t_k = try eng.allocF32(LL_u * c_tpl);
+        defer t_k.deinit();
+        const t_v = try eng.allocF32(LL_u * c_tpl);
+        defer t_v.deinit();
+        const t_g = try eng.allocF32(LL_u * c_tpl);
+        defer t_g.deinit();
+        const t_o = try eng.allocF32(LL_u * c_tpl);
+        defer t_o.deinit();
+        const t_tr = try eng.allocF32(LL_u * 128);
+        defer t_tr.deinit();
+
+        // Precompute query_ln(z_buf) for multimer
+        if (self.is_multimer) {
+            const cb = try eng.dev.commandBuffer(&eng.diag);
+            const enc = try cb.encoder(&eng.diag);
+            self.query_ln.?.forward(eng, &enc, z_buf, z_norm_128, LL, 128);
+            enc.end();
+            cb.commit();
+            try cb.wait(&eng.diag);
+        }
+
+        // For monomer pointwise attention over templates, store reps [n_t, LL, 64]
+        var mono_reps: ?[]f32 = null;
+        defer if (mono_reps) |mr| allocator.free(mr);
+        if (!self.is_multimer) {
+            mono_reps = try allocator.alloc(f32, n_t * LL_u * c_tpl);
+        }
+
+        for (0..n_t) |ti| {
+            const tpl_opt: ?*const Af2Template = if (templates.len == 0) null else &templates[ti];
+            fillPairFeats(tpl_opt, L, feat_buf.slice(f32)[0 .. LL_u * feat_dim]);
+
+            const cb = try eng.dev.commandBuffer(&eng.diag);
+            const enc = try cb.encoder(&eng.diag);
+            eng.gemmNT(&enc, feat_buf, self.emb_w, self.emb_b, act_buf, LL, c_tpl, feat_dim, false);
+            if (self.is_multimer) {
+                eng.gemmNT(&enc, z_norm_128, self.query_lin.?.w, null, act_buf, LL, c_tpl, 128, true);
+            }
+            for (self.blocks) |ps| {
+                if (self.is_multimer) {
+                    encodePairStack(eng, &enc, ps, act_buf, L, t_norm, t_2c_a, t_2c_b, t_tmp1, t_tmp2, t_bias, t_q, t_k, t_v, t_g, t_o, t_tr);
+                } else {
+                    // Monomer order: attentions BEFORE multiplications
+                    for ([_]TriAttn{ ps.tri_att_start, ps.tri_att_end }) |ta| {
+                        const C = ta.mha.q.in_dim;
+                        ta.norm.forward(eng, &enc, act_buf, t_norm, LL, C);
+                        eng.linear(&enc, t_norm, ta.linear_b, t_bias, LL);
+                        eng.linear(&enc, t_norm, ta.mha.q, t_q, LL);
+                        eng.linear(&enc, t_norm, ta.mha.k, t_k, LL);
+                        eng.linear(&enc, t_norm, ta.mha.v, t_v, LL);
+                        eng.linear(&enc, t_norm, ta.mha.gate, t_g, LL);
+                        eng.triAttn(&enc, t_q, t_k, t_v, t_g, t_bias, t_o, L, ta.mha.num_heads, ta.mha.head_dim, ta.starting);
+                        eng.gemmNT(&enc, t_o, ta.mha.out.w, ta.mha.out.b, act_buf, LL, C, ta.mha.out.in_dim, true);
+                    }
+                    for ([_]TriMul{ ps.tri_mul_out, ps.tri_mul_in }) |tm| {
+                        const C = tm.p_in.in_dim;
+                        tm.norm_in.forward(eng, &enc, act_buf, t_norm, LL, C);
+                        eng.linear(&enc, t_norm, tm.p_in, t_2c_a, LL);
+                        eng.linear(&enc, t_norm, tm.g_in, t_2c_b, LL);
+                        eng.sigmoidMul(&enc, t_2c_b, t_2c_a, t_2c_a, LL * 2 * C);
+                        eng.triMulPacked(&enc, t_2c_a, t_tmp1, L, C, tm.outgoing);
+                        tm.norm_out.forward(eng, &enc, t_tmp1, t_tmp2, LL, C);
+                        eng.linear(&enc, t_tmp2, tm.p_out, t_tmp1, LL);
+                        eng.linear(&enc, t_norm, tm.g_out, t_tmp2, LL);
+                        eng.sigmoidMulAdd(&enc, act_buf, t_tmp2, t_tmp1, LL * C);
+                    }
+                    ps.pair_transition.forwardAdd(eng, &enc, act_buf, LL, t_norm, t_tr);
+                }
+            }
+            self.out_ln.forward(eng, &enc, act_buf, act_buf, LL, c_tpl);
+            if (self.is_multimer) {
+                eng.addScaled(&enc, acc_buf, act_buf, @intCast(LL_u * c_tpl), 1.0 / @as(f32, @floatFromInt(n_t)));
+            }
+            enc.end();
+            cb.commit();
+            try cb.wait(&eng.diag);
+
+            if (mono_reps) |mr| {
+                @memcpy(mr[ti * LL_u * c_tpl ..][0 .. LL_u * c_tpl], act_buf.slice(f32)[0 .. LL_u * c_tpl]);
+            }
+        }
+
+        if (self.is_multimer) {
+            const cb = try eng.dev.commandBuffer(&eng.diag);
+            const enc = try cb.encoder(&eng.diag);
+            eng.reluInplace(&enc, acc_buf, @intCast(LL_u * c_tpl));
+            eng.gemmNT(&enc, acc_buf, self.linear_t.?.w, self.linear_t.?.b, z_buf, LL, 128, c_tpl, true);
+            enc.end();
+            cb.commit();
+            try cb.wait(&eng.diag);
+        } else {
+            // Monomer pointwise attention across templates at each (i, j) pair
+            const q_buf = try eng.allocF32(LL_u * c_tpl);
+            defer q_buf.deinit();
+            const o_buf = try eng.allocF32(LL_u * c_tpl);
+            defer o_buf.deinit();
+            {
+                const cb = try eng.dev.commandBuffer(&eng.diag);
+                const enc = try cb.encoder(&eng.diag);
+                eng.gemmNT(&enc, z_buf, self.pw_q.?, null, q_buf, LL, c_tpl, 128, false);
+                enc.end();
+                cb.commit();
+                try cb.wait(&eng.diag);
+            }
+            const kv_buf = try eng.allocF32(LL_u * 2 * c_tpl);
+            defer kv_buf.deinit();
+            const mr = mono_reps.?;
+            const k_all = try allocator.alloc(f32, n_t * LL_u * c_tpl);
+            defer allocator.free(k_all);
+            const v_all = try allocator.alloc(f32, n_t * LL_u * c_tpl);
+            defer allocator.free(v_all);
+            for (0..n_t) |ti| {
+                @memcpy(act_buf.slice(f32)[0 .. LL_u * c_tpl], mr[ti * LL_u * c_tpl ..][0 .. LL_u * c_tpl]);
+                const cb = try eng.dev.commandBuffer(&eng.diag);
+                const enc = try cb.encoder(&eng.diag);
+                eng.gemmNT(&enc, act_buf, self.pw_kv.?, null, kv_buf, LL, 2 * c_tpl, c_tpl, false);
+                enc.end();
+                cb.commit();
+                try cb.wait(&eng.diag);
+                const kvs = kv_buf.slice(f32);
+                for (0..LL_u) |ij| {
+                    @memcpy(k_all[(ti * LL_u + ij) * c_tpl ..][0..c_tpl], kvs[ij * 2 * c_tpl ..][0..c_tpl]);
+                    @memcpy(v_all[(ti * LL_u + ij) * c_tpl ..][0..c_tpl], kvs[ij * 2 * c_tpl + c_tpl ..][0..c_tpl]);
+                }
+            }
+            const q_s = q_buf.slice(f32);
+            const o_s = o_buf.slice(f32);
+            const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(c_tpl)));
+            for (0..LL_u) |ij| {
+                const qr = q_s[ij * c_tpl ..][0..c_tpl];
+                var logits: [16]f32 = undefined;
+                const nt_eff = @min(n_t, 16);
+                var mx: f32 = -std.math.inf(f32);
+                for (0..nt_eff) |ti| {
+                    const kr = k_all[(ti * LL_u + ij) * c_tpl ..][0..c_tpl];
+                    var s: f32 = 0.0;
+                    for (0..c_tpl) |d| s += qr[d] * kr[d];
+                    logits[ti] = s * scale;
+                    if (logits[ti] > mx) mx = logits[ti];
+                }
+                var sum_e: f32 = 0.0;
+                for (0..nt_eff) |ti| {
+                    logits[ti] = @exp(logits[ti] - mx);
+                    sum_e += logits[ti];
+                }
+                const out_r = o_s[ij * c_tpl ..][0..c_tpl];
+                @memset(out_r, 0.0);
+                const inv_s: f32 = 1.0 / sum_e;
+                for (0..nt_eff) |ti| {
+                    const w = logits[ti] * inv_s;
+                    const vr = v_all[(ti * LL_u + ij) * c_tpl ..][0..c_tpl];
+                    for (0..c_tpl) |d| out_r[d] += w * vr[d];
+                }
+            }
+            const cb = try eng.dev.commandBuffer(&eng.diag);
+            const enc = try cb.encoder(&eng.diag);
+            eng.gemmNT(&enc, o_buf, self.pw_out.?.w, self.pw_out.?.b, z_buf, LL, 128, c_tpl, true);
+            enc.end();
+            cb.commit();
+            try cb.wait(&eng.diag);
+        }
+    }
+};
+
 pub const AlphaFold2 = struct {
     allocator: Allocator,
     eng: *gpu.Engine,
@@ -1038,6 +1716,8 @@ pub const AlphaFold2 = struct {
     // Evoformer
     evo_blocks: []EvoformerBlock,
     single_proj: gpu.Linear,
+    // Optional TemplateEmbedder (multimer v3 & monomer pTM)
+    template_embedder: ?TemplateEmbedder = null,
     // Structure Module
     sm: StructureModule,
     // Aux heads
@@ -1082,6 +1762,7 @@ pub const AlphaFold2 = struct {
         while (store.get(try std.fmt.bufPrint(&nb, "evoformer.blocks.block_{d}.msa_transition.linear_1.bias", .{n_evo + 1})) != null) {
             n_evo += 1;
         }
+        if (n_evo == 0) return error.InvalidSafetensors;
 
         const extra_blocks = try allocator.alloc(ExtraMsaBlock, n_extra);
         var loaded_extra: usize = 0;
@@ -1119,6 +1800,9 @@ pub const AlphaFold2 = struct {
         const plddt_l3 = try eng.loadLinear(store, "aux_heads.plddt.linear_3", true, prefer_bf16);
         errdefer plddt_l3.deinit();
         const tm_linear: ?gpu.Linear = if (has_tm) try eng.loadLinear(store, "aux_heads.tm.linear", true, prefer_bf16) else null;
+        errdefer if (tm_linear) |tl| tl.deinit();
+        const template_embedder = try TemplateEmbedder.load(allocator, eng, store, is_multimer, prefer_bf16);
+        errdefer if (template_embedder) |te| te.deinit();
 
         return .{
             .allocator = allocator,
@@ -1139,6 +1823,7 @@ pub const AlphaFold2 = struct {
             .extra_blocks = extra_blocks,
             .evo_blocks = evo_blocks,
             .single_proj = single_proj,
+            .template_embedder = template_embedder,
             .sm = sm,
             .plddt_norm = plddt_norm,
             .plddt_l1 = plddt_l1,
@@ -1162,6 +1847,7 @@ pub const AlphaFold2 = struct {
         self.allocator.free(self.extra_blocks);
         for (self.evo_blocks) |blk| blk.deinit();
         self.allocator.free(self.evo_blocks);
+        self.evo_blocks = undefined;
         self.single_proj.deinit();
         self.sm.deinit();
         self.plddt_norm.deinit();
@@ -1169,6 +1855,7 @@ pub const AlphaFold2 = struct {
         self.plddt_l2.deinit();
         self.plddt_l3.deinit();
         if (self.tm_linear) |tm| tm.deinit();
+        if (self.template_embedder) |te| te.deinit();
         self.* = undefined;
     }
 
@@ -1192,89 +1879,106 @@ pub const AlphaFold2 = struct {
         include_pair: bool,
         embed_only: bool,
     ) !Af2Result {
+        return self.predictWithTemplates(inp, recycles, oracle_dir, io, capture_embeddings, include_pair, embed_only, &.{});
+    }
+
+    pub fn predictWithTemplates(
+        self: *const AlphaFold2,
+        inp: *const Af2Input,
+        recycles: u32,
+        oracle_dir: ?[]const u8,
+        io: ?std.Io,
+        capture_embeddings: bool,
+        include_pair: bool,
+        embed_only: bool,
+        templates: []const Af2Template,
+    ) !Af2Result {
         const eng = self.eng;
         const L = inp.L;
         const S = inp.S;
         const E = inp.E;
-        const LL = L * L;
-        const SL = S * L;
-        const EL = E * L;
-        const max_ms = @max(SL, EL);
+        const LL_u: usize = @as(usize, L) * L;
+        const SL_u: usize = @as(usize, S) * L;
+        const EL_u: usize = @as(usize, E) * L;
+        const max_ms_u: usize = @max(SL_u, EL_u);
+        const LL: u32 = @intCast(LL_u);
+        const SL: u32 = @intCast(SL_u);
+        const EL: u32 = @intCast(EL_u);
 
         // State buffers
-        const m_buf = try eng.allocF32(SL * 256);
+        const m_buf = try eng.allocF32(SL_u * 256);
         defer m_buf.deinit();
-        const e_buf = try eng.allocF32(EL * 64);
+        const e_buf = try eng.allocF32(EL_u * 64);
         defer e_buf.deinit();
-        const z_buf = try eng.allocF32(LL * 128);
+        const z_buf = try eng.allocF32(LL_u * 128);
         defer z_buf.deinit();
-        const prev_m = try eng.allocF32(L * 256);
+        const prev_m = try eng.allocF32(@as(usize, L) * 256);
         defer prev_m.deinit();
-        const prev_z = try eng.allocF32(LL * 128);
+        const prev_z = try eng.allocF32(LL_u * 128);
         defer prev_z.deinit();
-        const dgram_buf = try eng.allocF32(LL * 15);
+        const dgram_buf = try eng.allocF32(LL_u * 15);
         defer dgram_buf.deinit();
-        const single_buf = try eng.allocF32(L * 384);
+        const single_buf = try eng.allocF32(@as(usize, L) * 384);
         defer single_buf.deinit();
 
         // Embedder scratch
-        const left_buf = try eng.allocF32(L * 128);
+        const left_buf = try eng.allocF32(@as(usize, L) * 128);
         defer left_buf.deinit();
-        const right_buf = try eng.allocF32(L * 128);
+        const right_buf = try eng.allocF32(@as(usize, L) * 128);
         defer right_buf.deinit();
-        const target_msa_buf = try eng.allocF32(L * 256);
+        const target_msa_buf = try eng.allocF32(@as(usize, L) * 256);
         defer target_msa_buf.deinit();
 
         // Evoformer & ExtraMSA scratch
-        const m_norm = try eng.allocF32(max_ms * 256);
+        const m_norm = try eng.allocF32(max_ms_u * 256);
         defer m_norm.deinit();
-        const m_q = try eng.allocF32(max_ms * 256);
+        const m_q = try eng.allocF32(max_ms_u * 256);
         defer m_q.deinit();
-        const m_k = try eng.allocF32(max_ms * 256);
+        const m_k = try eng.allocF32(max_ms_u * 256);
         defer m_k.deinit();
-        const m_v = try eng.allocF32(max_ms * 256);
+        const m_v = try eng.allocF32(max_ms_u * 256);
         defer m_v.deinit();
-        const m_g = try eng.allocF32(max_ms * 256);
+        const m_g = try eng.allocF32(max_ms_u * 256);
         defer m_g.deinit();
-        const m_o = try eng.allocF32(max_ms * 256);
+        const m_o = try eng.allocF32(max_ms_u * 256);
         defer m_o.deinit();
-        const m_tr = try eng.allocF32(max_ms * 1024);
+        const m_tr = try eng.allocF32(max_ms_u * 1024);
         defer m_tr.deinit();
-        const q_avg = try eng.allocF32(L * 64);
+        const q_avg = try eng.allocF32(@as(usize, L) * 64);
         defer q_avg.deinit();
-        const opm_a = try eng.allocF32(max_ms * 32);
+        const opm_a = try eng.allocF32(max_ms_u * 32);
         defer opm_a.deinit();
-        const opm_b = try eng.allocF32(max_ms * 32);
+        const opm_b = try eng.allocF32(max_ms_u * 32);
         defer opm_b.deinit();
-        const opm_raw = try eng.allocF32(LL * 1024);
+        const opm_raw = try eng.allocF32(LL_u * 1024);
         defer opm_raw.deinit();
-        const opm_norm = try eng.allocF32(LL);
+        const opm_norm = try eng.allocF32(LL_u);
         defer opm_norm.deinit();
 
         // Pair scratch
-        const z_norm = try eng.allocF32(LL * 128);
+        const z_norm = try eng.allocF32(LL_u * 128);
         defer z_norm.deinit();
-        const z_2c_a = try eng.allocF32(LL * 256);
+        const z_2c_a = try eng.allocF32(LL_u * 256);
         defer z_2c_a.deinit();
-        const z_2c_b = try eng.allocF32(LL * 256);
+        const z_2c_b = try eng.allocF32(LL_u * 256);
         defer z_2c_b.deinit();
-        const z_tmp1 = try eng.allocF32(LL * 128);
+        const z_tmp1 = try eng.allocF32(LL_u * 128);
         defer z_tmp1.deinit();
-        const z_tmp2 = try eng.allocF32(LL * 128);
+        const z_tmp2 = try eng.allocF32(LL_u * 128);
         defer z_tmp2.deinit();
-        const z_bias = try eng.allocF32(LL * 8);
+        const z_bias = try eng.allocF32(LL_u * 8);
         defer z_bias.deinit();
-        const tri_q = try eng.allocF32(LL * 128);
+        const tri_q = try eng.allocF32(LL_u * 128);
         defer tri_q.deinit();
-        const tri_k = try eng.allocF32(LL * 128);
+        const tri_k = try eng.allocF32(LL_u * 128);
         defer tri_k.deinit();
-        const tri_v = try eng.allocF32(LL * 128);
+        const tri_v = try eng.allocF32(LL_u * 128);
         defer tri_v.deinit();
-        const tri_g = try eng.allocF32(LL * 128);
+        const tri_g = try eng.allocF32(LL_u * 128);
         defer tri_g.deinit();
-        const tri_o = try eng.allocF32(LL * 128);
+        const tri_o = try eng.allocF32(LL_u * 128);
         defer tri_o.deinit();
-        const z_tr = try eng.allocF32(LL * 512);
+        const z_tr = try eng.allocF32(LL_u * 512);
         defer z_tr.deinit();
 
         // Structure module scratch
@@ -1347,6 +2051,10 @@ pub const AlphaFold2 = struct {
         var ptm: f32 = 0.0;
         var iptm: f32 = 0.0;
 
+        const prev_ca = try self.allocator.alloc([3]f32, L);
+        defer self.allocator.free(prev_ca);
+        var has_prev_ca = false;
+
         const passes = recycles + 1;
         for (0..passes) |pass| {
             const pool = metal.AutoreleasePool.push();
@@ -1396,6 +2104,13 @@ pub const AlphaFold2 = struct {
                         try checkOracle(self.allocator, io_v, od, "m_init", m_buf.slice(f32)[0 .. SL * 256]);
                         try checkOracle(self.allocator, io_v, od, "z_init", z_buf.slice(f32)[0 .. LL * 128]);
                     }
+                }
+            }
+
+            // ---- Stage A2: TemplateEmbedding (multimer v3 runs 1 blank template even when T == 0) ----
+            if (self.template_embedder) |te| {
+                if (te.is_multimer or templates.len > 0) {
+                    try te.forwardAdd(self.allocator, eng, z_buf, templates, L, z_norm);
                 }
             }
 
@@ -1581,6 +2296,27 @@ pub const AlphaFold2 = struct {
             // Copy recycled m[0] & z
             @memcpy(prev_m.slice(f32)[0 .. L * 256], m_buf.slice(f32)[0 .. L * 256]);
             @memcpy(prev_z.slice(f32)[0 .. LL * 128], z_buf.slice(f32)[0 .. LL * 128]);
+
+            // ColabFold recycle early stop (Cα displacement RMSD < 0.5 Å when recycles >= 3 and no oracle)
+            if (oracle_dir == null and !embed_only and recycles >= 3 and pass + 1 < passes) {
+                var sum_d2: f64 = 0.0;
+                if (has_prev_ca) {
+                    for (0..L) |ri| {
+                        const ca_b = (ri * 37 + 1) * 3;
+                        const dx = pos37[ca_b + 0] - prev_ca[ri][0];
+                        const dy = pos37[ca_b + 1] - prev_ca[ri][1];
+                        const dz = pos37[ca_b + 2] - prev_ca[ri][2];
+                        sum_d2 += @as(f64, dx * dx + dy * dy + dz * dz);
+                    }
+                    const rmsd = @sqrt(sum_d2 / @as(f64, @floatFromInt(@max(L, 1))));
+                    if (rmsd < 0.5) break;
+                }
+                for (0..L) |ri| {
+                    const ca_b = (ri * 37 + 1) * 3;
+                    prev_ca[ri] = .{ pos37[ca_b + 0], pos37[ca_b + 1], pos37[ca_b + 2] };
+                }
+                has_prev_ca = true;
+            }
         }
 
         if (oracle_dir) |od| {
@@ -2119,7 +2855,7 @@ pub fn writeStructure(
                 try out.print(
                     allocator,
                     "ATOM  {d: >5} {s} {s} {c}{d: >4}    {d: >8.3}{d: >8.3}{d: >8.3}  1.00{d: >6.2}           {c}\n",
-                    .{ serial, padded, r3, ch, res_num, p[0], p[1], p[2], bfac, elem },
+                    .{ serial % 100000, padded, r3, ch, @mod(res_num, 10000), p[0], p[1], p[2], bfac, elem },
                 );
                 serial += 1;
             }

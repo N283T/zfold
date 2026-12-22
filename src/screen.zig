@@ -365,12 +365,21 @@ fn parseDelimitedLibrary(
     return .{ .allocator = allocator, .items = try list.toOwnedSlice(allocator) };
 }
 
-/// Sanitize a candidate ID for safe filenames (`[A-Za-z0-9_.-]`).
+/// Sanitize a candidate ID for safe filenames (`[A-Za-z0-9_.-]`, no leading `.` or `..`).
 pub fn sanitizeId(allocator: Allocator, id: []const u8) ![]u8 {
+    if (id.len == 0) return allocator.dupe(u8, "item");
     const out = try allocator.alloc(u8, @min(id.len, 80));
     for (out, 0..) |*dst, i| {
         const c = id[i];
         dst.* = if (std.ascii.isAlphanumeric(c) or c == '_' or c == '-' or c == '.') c else '_';
+    }
+    if (out[0] == '.') out[0] = '_';
+    var i: usize = 0;
+    while (i + 1 < out.len) : (i += 1) {
+        if (out[i] == '.' and out[i + 1] == '.') {
+            out[i] = '_';
+            out[i + 1] = '_';
+        }
     }
     return out;
 }
@@ -396,11 +405,29 @@ pub fn buildReferencePocketMask(
     var parsed = try sio.readStructureFile(allocator, io, ref_path);
     defer parsed.deinit();
 
-    // Collect HETATM ligand coordinates from reference complex
+    // Collect HETATM ligand coordinates from reference complex, filtering common buffer ions/solvents
+    const isBufferIonOrSolvent = struct {
+        fn check(comp: []const u8) bool {
+            const list = [_][]const u8{
+                "HOH", "WAT", "NA",  "CL",  "K",   "MG",  "ZN",
+                "CA",  "MN",  "FE",  "CU",  "SO4", "PO4", "EDO",
+                "GOL", "DMS", "PEG", "ACT", "TRS", "MES", "HEP",
+            };
+            for (list) |s| {
+                if (std.ascii.eqlIgnoreCase(comp, s)) return true;
+            }
+            return false;
+        }
+    }.check;
     var lig_pts: std.ArrayList([3]f32) = .empty;
     defer lig_pts.deinit(allocator);
     for (parsed.atoms) |a| {
-        if (a.is_het) try lig_pts.append(allocator, a.pos);
+        if (a.is_het and !isBufferIonOrSolvent(a.compId())) try lig_pts.append(allocator, a.pos);
+    }
+    if (lig_pts.items.len == 0) {
+        for (parsed.atoms) |a| {
+            if (a.is_het) try lig_pts.append(allocator, a.pos);
+        }
     }
     if (lig_pts.items.len == 0) return error.NoLigandInCropReference;
 
@@ -483,14 +510,29 @@ pub fn sortResults(rows: []ScreenScoreRow, rank_by_affinity: bool) void {
     std.mem.sort(ScreenScoreRow, rows, Ctx{ .by_aff = rank_by_affinity }, struct {
         fn lessThan(ctx: Ctx, a: ScreenScoreRow, b: ScreenScoreRow) bool {
             if (a.ok != b.ok) return a.ok;
-            if (!a.ok) return false;
-            if (ctx.by_aff and a.has_affinity and b.has_affinity) {
-                return a.affinity_pred_value < b.affinity_pred_value;
+            if (!a.ok) return std.mem.order(u8, a.id, b.id) == .lt;
+            if (ctx.by_aff) {
+                if (a.has_affinity != b.has_affinity) return a.has_affinity;
+                if (a.has_affinity) {
+                    const af = std.math.isFinite(a.affinity_pred_value);
+                    const bf = std.math.isFinite(b.affinity_pred_value);
+                    if (af != bf) return af;
+                    if (af and a.affinity_pred_value != b.affinity_pred_value) {
+                        return a.affinity_pred_value < b.affinity_pred_value;
+                    }
+                }
             }
-            const sa = if (a.iptm > 0.0) a.iptm else a.ranking_score;
-            const sb = if (b.iptm > 0.0) b.iptm else b.ranking_score;
-            if (sa != sb) return sa > sb;
-            return a.mean_plddt > b.mean_plddt;
+            const sa = if (std.math.isFinite(a.iptm) and a.iptm > 0.0) a.iptm else a.ranking_score;
+            const sb = if (std.math.isFinite(b.iptm) and b.iptm > 0.0) b.iptm else b.ranking_score;
+            const sf_a = std.math.isFinite(sa);
+            const sf_b = std.math.isFinite(sb);
+            if (sf_a != sf_b) return sf_a;
+            if (sf_a and sa != sb) return sa > sb;
+            const pf_a = std.math.isFinite(a.mean_plddt);
+            const pf_b = std.math.isFinite(b.mean_plddt);
+            if (pf_a != pf_b) return pf_a;
+            if (pf_a and a.mean_plddt != b.mean_plddt) return a.mean_plddt > b.mean_plddt;
+            return std.mem.order(u8, a.id, b.id) == .lt;
         }
     }.lessThan);
 }

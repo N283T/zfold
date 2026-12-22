@@ -777,7 +777,7 @@ pub const Px2Input = struct {
         defer allocator.free(entity_ids);
         var sym_ids = try allocator.alloc(u32, chains.len);
         defer allocator.free(sym_ids);
-        var next_entity: u32 = 0;
+        var next_entity: u32 = 1;
         for (chains, 0..) |ch, ci| {
             var found: ?u32 = null;
             var sym_cnt: u32 = 0;
@@ -826,7 +826,7 @@ pub const Px2Input = struct {
                 .protein => |seq| {
                     for (seq, 0..) |raw_c, ri| {
                         const c = std.ascii.toUpper(raw_c);
-                        const tmpl = aa.lookup(c) orelse return error.InvalidResidue;
+                        const tmpl = aa.lookupOrUnk(c) orelse return error.InvalidResidue;
                         const tok_idx: u32 = @intCast(restype_list.items.len);
                         const uid = next_uid;
                         next_uid += 1;
@@ -1118,13 +1118,28 @@ pub const Px2Input = struct {
             const rt = restype_list.items[t];
             mf_s[t * msa_feat_dim + rt] = 1.0;
         }
-        // Extra MSA rows (block-diagonal unpaired per chain, gap=31 elsewhere)
+        // Extra MSA rows (round-robin block-diagonal unpaired per chain, gap=31 elsewhere)
+        const del_sum_tok = try allocator.alloc(f64, T);
+        defer allocator.free(del_sum_tok);
+        const msa_cnt_tok = try allocator.alloc(usize, T);
+        defer allocator.free(msa_cnt_tok);
+        @memset(del_sum_tok, 0.0);
+        @memset(msa_cnt_tok, 1);
+
         if (chain_msas) |cm| {
+            const next_ri = try allocator.alloc(usize, cm.len);
+            defer allocator.free(next_ri);
+            @memset(next_ri, 1);
             var row_cursor: u32 = 1;
-            for (cm, 0..) |opt_m, ci| {
-                const m = opt_m orelse continue;
-                var ri: usize = 1;
-                while (ri < m.rows.len and row_cursor < n_msa) : (ri += 1) {
+            while (row_cursor < n_msa) {
+                var progressed = false;
+                for (cm, 0..) |opt_m, ci| {
+                    if (row_cursor >= n_msa) break;
+                    const m = opt_m orelse continue;
+                    const ri = next_ri[ci];
+                    if (ri >= m.rows.len) continue;
+                    next_ri[ci] = ri + 1;
+                    progressed = true;
                     const row_base = @as(usize, row_cursor) * T * msa_feat_dim;
                     for (0..T) |t| {
                         if (tok_chain_idx.items[t] == ci and tok_is_prot.items[t]) {
@@ -1133,6 +1148,8 @@ pub const Px2Input = struct {
                             const code = msaProtCharToId(ch_aa);
                             mf_s[row_base + t * msa_feat_dim + code] = 1.0;
                             const dcnt: u16 = if (ri < m.deletions.len and lpos < m.deletions[ri].len) m.deletions[ri][lpos] else 0;
+                            del_sum_tok[t] += @floatFromInt(dcnt);
+                            msa_cnt_tok[t] += 1;
                             if (dcnt > 0) {
                                 mf_s[row_base + t * msa_feat_dim + 32] = 1.0;
                                 mf_s[row_base + t * msa_feat_dim + 33] = (2.0 / std.math.pi) * std.math.atan(@as(f32, @floatFromInt(dcnt)) / 3.0);
@@ -1143,6 +1160,7 @@ pub const Px2Input = struct {
                     }
                     row_cursor += 1;
                 }
+                if (!progressed) break;
             }
             n_msa = row_cursor;
         }
@@ -1161,23 +1179,8 @@ pub const Px2Input = struct {
                 for (0..32) |k| tt_s[t * 65 + 32 + k] += mf_s[mbase + k] * inv_s;
             }
             // deletion_mean = (2/pi) * atan(mean_del / 3)
-            if (chain_msas) |cm| {
-                const ci = tok_chain_idx.items[t];
-                if (tok_is_prot.items[t] and ci < cm.len) {
-                    if (cm[ci]) |m| {
-                        const lpos = tok_local_res.items[t];
-                        var del_sum: f64 = 0.0;
-                        const used = @min(m.rows.len, n_msa);
-                        for (0..used) |ri| {
-                            if (ri < m.deletions.len and lpos < m.deletions[ri].len) {
-                                del_sum += @as(f64, @floatFromInt(m.deletions[ri][lpos]));
-                            }
-                        }
-                        const mean_d: f32 = @floatCast(del_sum / @as(f64, @floatFromInt(@max(used, 1))));
-                        tt_s[t * 65 + 64] = (2.0 / std.math.pi) * std.math.atan(mean_d / 3.0);
-                    }
-                }
-            }
+            const mean_d: f32 = @floatCast(del_sum_tok[t] / @as(f64, @floatFromInt(@max(msa_cnt_tok[t], 1))));
+            tt_s[t * 65 + 64] = (2.0 / std.math.pi) * std.math.atan(mean_d / 3.0);
         }
 
         // RelativePositionEncoding [T*T, 139]
@@ -2560,6 +2563,8 @@ pub const Model = struct {
                 lrd_state.resetFixed(x);
 
                 for (0..plan.opts.lrd_steps) |si| {
+                    const step_pool = metal.AutoreleasePool.push();
+                    defer step_pool.pop();
                     const c_last = lrd_sigmas[si];
                     const c_cur = lrd_sigmas[si + 1];
                     const gamma: f32 = if (c_cur > 1.0) 0.8 else 0.0;
@@ -2571,6 +2576,9 @@ pub const Model = struct {
                     try self.denoiseStep(eng, inp, prep, x_noisy, t_hat, x_den, &dsc);
                     if (guidance.rgi) |re| {
                         try re.minimize(x_den, t_hat);
+                    }
+                    if (guidance.sym_glue) |sg| {
+                        try sg.project(x_den, t_hat);
                     }
                     lrd_state.syncRigidAlign(x_noisy, x_den);
                     const coeff = step_scale * (c_cur - t_hat) / t_hat;
@@ -2634,7 +2642,7 @@ pub const Model = struct {
                 const ij = i * T + j;
                 draw[ij] = dist;
                 for (0..dist_bins) |b| {
-                    if (dist > self.conf_lower_bins[b] and dist < self.conf_upper_bins[b]) {
+                    if (dist >= self.conf_lower_bins[b] and dist < self.conf_upper_bins[b]) {
                         doh[ij * dist_bins + b] = 1.0;
                     }
                 }
@@ -2676,10 +2684,14 @@ pub const Model = struct {
         try cb.wait(&eng.diag);
 
         const plddt_atom = try self.allocator.alloc(f32, N_real);
-        @memcpy(plddt_atom, plddt_buf.slice(f32)[0..N_real]);
+        const p_src = plddt_buf.slice(f32);
         var sum_plddt: f64 = 0;
-        for (plddt_atom) |v| sum_plddt += v;
-        const mean_plddt: f32 = @floatCast((sum_plddt / @as(f64, @floatFromInt(@max(N_real, 1)))) * 100.0);
+        for (0..N_real) |ai| {
+            const v = p_src[ai] * 100.0;
+            plddt_atom[ai] = v;
+            sum_plddt += v;
+        }
+        const mean_plddt: f32 = @floatCast(sum_plddt / @as(f64, @floatFromInt(@max(N_real, 1))));
 
         const pae_s = pae_buf.slice(f32);
         const scores = computePtmIptm(pae_s, inp.token_asym_id, T);

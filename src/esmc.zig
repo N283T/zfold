@@ -239,8 +239,13 @@ pub const Model = struct {
         // Position 0: <cls> (0), last position: <eos> (2)
         @memcpy(xs[0..d_model], self.embed[0..d_model]);
         for (sequence, 0..) |c, i| {
-            const tpl = feat.aa.lookup(c) orelse return error.UnsupportedAminoAcid;
-            @memcpy(xs[(1 + i) * d_model ..][0..d_model], self.embed[@as(usize, tpl.esmc_id) * d_model ..][0..d_model]);
+            const esmc_id: u32 = if (feat.aa.lookup(c)) |tpl| tpl.esmc_id else blk: {
+                const up = std.ascii.toUpper(c);
+                // ESMC <unk> token ID is 24 for unknown/ambiguous amino acids ('X', 'B', 'Z', 'U', 'O', 'J')
+                if (up == 'X' or up == 'B' or up == 'Z' or up == 'U' or up == 'O' or up == 'J') break :blk 24;
+                return error.UnsupportedAminoAcid;
+            };
+            @memcpy(xs[(1 + i) * d_model ..][0..d_model], self.embed[@as(usize, esmc_id) * d_model ..][0..d_model]);
         }
         @memcpy(xs[(1 + seq_len) * d_model ..][0..d_model], self.embed[2 * d_model ..][0..d_model]);
 

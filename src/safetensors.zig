@@ -166,8 +166,6 @@ pub const Store = struct {
         defer parsed.deinit();
         if (parsed.value != .object) return error.InvalidSafetensors;
 
-        try self.shards.append(self.allocator, shard);
-
         var obj_it = parsed.value.object.iterator();
         while (obj_it.next()) |kv| {
             const name = kv.key_ptr.*;
@@ -189,9 +187,11 @@ pub const Store = struct {
 
             const off_val = meta.get("data_offsets") orelse return error.InvalidSafetensors;
             if (off_val != .array or off_val.array.items.len != 2) return error.InvalidSafetensors;
+            if (off_val.array.items[0] != .integer or off_val.array.items[1] != .integer) return error.InvalidSafetensors;
+            if (off_val.array.items[0].integer < 0 or off_val.array.items[1].integer < 0) return error.InvalidSafetensors;
             const s_off: usize = @intCast(off_val.array.items[0].integer);
             const e_off: usize = @intCast(off_val.array.items[1].integer);
-            if (e_off < s_off or data_base + e_off > shard.data.len) return error.InvalidSafetensors;
+            if (e_off < s_off or e_off > shard.data.len - data_base) return error.InvalidSafetensors;
 
             const key_copy = try self.arena.allocator().dupe(u8, name);
             try self.tensors.put(self.allocator, key_copy, .{
@@ -203,6 +203,8 @@ pub const Store = struct {
                 .len = e_off - s_off,
             });
         }
+        // Only append shard after JSON loop succeeds so errdefer shard.deinit() never double-munmaps!
+        try self.shards.append(self.allocator, shard);
     }
 
     pub fn get(self: *const Store, name: []const u8) ?TensorInfo {

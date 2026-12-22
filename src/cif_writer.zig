@@ -5,7 +5,14 @@ const std = @import("std");
 const feat = @import("featurize.zig");
 const boltz2 = @import("boltz2.zig");
 
+fn ensureParentDir(io: std.Io, path: []const u8) !void {
+    if (std.fs.path.dirname(path)) |dir| {
+        if (dir.len > 0) try std.Io.Dir.cwd().createDirPath(io, dir);
+    }
+}
+
 pub fn writeStructure(io: std.Io, path: []const u8, pf: *const feat.ProteinFeatures, coords: []const f32, bfactors: ?[]const f32) !void {
+    try ensureParentDir(io, path);
     const file = try std.Io.Dir.cwd().createFile(io, path, .{});
     defer file.close(io);
     var buf: [64 * 1024]u8 = undefined;
@@ -24,6 +31,7 @@ pub fn writeBoltz2Structure(io: std.Io, path: []const u8, inp: *const boltz2.Bol
 }
 
 pub fn writeAtomRecordsStructure(io: std.Io, path: []const u8, atoms: []const boltz2.AtomRecord, coords: []const f32, bfactors: ?[]const f32) !void {
+    try ensureParentDir(io, path);
     const file = try std.Io.Dir.cwd().createFile(io, path, .{});
     defer file.close(io);
     var buf: [64 * 1024]u8 = undefined;
@@ -66,15 +74,21 @@ const cif_header =
 
 pub fn writeCif(w: *std.Io.Writer, pf: *const feat.ProteinFeatures, coords: []const f32, bfactors: ?[]const f32) !void {
     try w.writeAll(cif_header);
+    var cur_ent: usize = 0;
+    var prev_cid: u8 = 0;
     for (pf.atoms, 0..) |a, i| {
+        if (prev_cid == 0 or a.chain_id != prev_cid) {
+            cur_ent += 1;
+            prev_cid = a.chain_id;
+        }
         const x = coords[i * 3 + 0];
         const y = coords[i * 3 + 1];
         const z = coords[i * 3 + 2];
         const bf: f32 = if (bfactors) |b| b[i] else 0.0;
         const el = feat.elementSymbol(a.element);
         try w.print(
-            "ATOM {d} {s} {s} . {s} {c} 1 {d} ? {d:.3} {d:.3} {d:.3} 1.00 {d:.2} {d} {s} {c} {s} 1\n",
-            .{ i + 1, el, a.atom_name, &a.resname, a.chain_id, a.resseq, x, y, z, bf, a.resseq, &a.resname, a.chain_id, a.atom_name },
+            "ATOM {d} {s} {s} . {s} {c} {d} {d} ? {d:.3} {d:.3} {d:.3} 1.00 {d:.2} {d} {s} {c} {s} 1\n",
+            .{ i + 1, el, a.atom_name, &a.resname, a.chain_id, cur_ent, a.resseq, x, y, z, bf, a.resseq, &a.resname, a.chain_id, a.atom_name },
         );
     }
     try w.writeAll("#\n");

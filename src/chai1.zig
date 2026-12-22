@@ -1055,7 +1055,7 @@ pub const ChaiInput = struct {
         defer allocator.free(entity_ids);
         var sym_ids = try allocator.alloc(u32, chains.len);
         defer allocator.free(sym_ids);
-        var next_entity: u32 = 0;
+        var next_entity: u32 = 1;
         for (chains, 0..) |ch, ci| {
             var found: ?u32 = null;
             var sym_cnt: u32 = 0;
@@ -1119,7 +1119,7 @@ pub const ChaiInput = struct {
                 .protein => |seq| {
                     for (seq, 0..) |raw_c, ri| {
                         const c = std.ascii.toUpper(raw_c);
-                        const tmpl = aa.lookup(c) orelse return error.InvalidResidue;
+                        const tmpl = aa.lookupOrUnk(c) orelse return error.InvalidResidue;
                         const tok_idx: u32 = @intCast(restype_list.items.len);
                         const uid = next_uid;
                         next_uid += 1;
@@ -2482,7 +2482,7 @@ pub const Model = struct {
         var s2m_buf = try eng.allocF32(@as(usize, T) * c_m);
         defer s2m_buf.deinit();
 
-        const n_passes: u32 = @max(recycles, 1);
+        const n_passes: u32 = recycles + 1;
         for (0..n_passes) |_| {
             // Recycle projection + MSA module
             {
@@ -3139,6 +3139,9 @@ pub const Model = struct {
                 if (guidance.rgi) |re| {
                     try re.minimize(x_den[0..N_real3], sn_t);
                 }
+                if (guidance.sym_glue) |sg| {
+                    try sg.project(x_den[0..N_real3], sn_t);
+                }
                 for (0..N_real3) |i| {
                     const d_ip = (x_euler[i] - x_den[i]) / sn_t;
                     x[i] = x_hat[i] + dt * 0.5 * (d_i[i] + d_ip);
@@ -3169,6 +3172,8 @@ pub const Model = struct {
                 lrd_state.resetFixed(x[0..N_real3]);
 
                 for (0..plan.opts.lrd_steps) |step| {
+                    const step_pool = metal.AutoreleasePool.push();
+                    defer step_pool.pop();
                     const sc_t = lrd_sigmas[step];
                     const sn_t = lrd_sigmas[step + 1];
                     centerAndRotateJoint(x, lrd_state.tmpl_coords, lrd_state.fixed_mask, N_real, &rng);
@@ -3180,6 +3185,9 @@ pub const Model = struct {
                     try self.denoiseStep(eng, inp, prep, &sc, x_hat, sh, x_den);
                     if (guidance.rgi) |re| {
                         try re.minimize(x_den[0..N_real3], sh);
+                    }
+                    if (guidance.sym_glue) |sg| {
+                        try sg.project(x_den[0..N_real3], sh);
                     }
                     lrd_state.syncRigidAlign(x_hat[0..N_real3], x_den[0..N_real3]);
                     const dt = sn_t - sh;
@@ -3402,7 +3410,7 @@ pub const Model = struct {
                 iptm = @max(iptm, row_itm / @as(f64, @floatFromInt(inter_cnt)));
             }
         }
-        if (!has_inter) iptm = ptm;
+        if (!has_inter) iptm = 0.0;
 
         var ipsae_v: f32 = 0.0;
         var pdq_v: f32 = 0.0;

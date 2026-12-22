@@ -1070,9 +1070,41 @@ pub const SymmetryGlue = struct {
                 dst_pts[c * n_ca + r] = self.group.apply(g, gp);
             }
         }
-        const rt = kabschRt(src_pts, dst_pts);
-        const Q = rt.R;
-        const t = rt.t;
+        const rt0 = kabschRt(src_pts, dst_pts);
+        var Q = rt0.R;
+        var t = rt0.t;
+        // 2-pass Cauchy IRLS refinement so flexible loops don't skew the symmetry frame
+        const weights = try self.allocator.alloc(f64, K * n_ca);
+        defer self.allocator.free(weights);
+        for (0..2) |_| {
+            var w_sum: f64 = 0.0;
+            var sc: Vec3 = .{ 0, 0, 0 };
+            var dc: Vec3 = .{ 0, 0, 0 };
+            for (0..K * n_ca) |idx| {
+                const p = add3(matVec3(Q, src_pts[idx]), t);
+                const d2 = distSq3(p, dst_pts[idx]);
+                const w = 1.0 / (1.0 + d2 * 0.25); // Cauchy scale c = 2.0 Å
+                weights[idx] = w;
+                w_sum += w;
+                sc = add3(sc, mul3(src_pts[idx], w));
+                dc = add3(dc, mul3(dst_pts[idx], w));
+            }
+            if (w_sum < 1e-9) break;
+            const inv_w = 1.0 / w_sum;
+            sc = mul3(sc, inv_w);
+            dc = mul3(dc, inv_w);
+            var H: [3][3]f64 = .{ .{ 0, 0, 0 }, .{ 0, 0, 0 }, .{ 0, 0, 0 } };
+            for (0..K * n_ca) |idx| {
+                const w = weights[idx];
+                const xs = sub3(src_pts[idx], sc);
+                const yd = sub3(dst_pts[idx], dc);
+                for (0..3) |r_i| {
+                    for (0..3) |c_i| H[r_i][c_i] += w * yd[r_i] * xs[c_i];
+                }
+            }
+            Q = rgi.kabschRotation(H);
+            t = sub3(dc, matVec3(Q, sc));
+        }
         const QT = matT3(Q);
 
         // 2. Pull all K copies back to the canonical ASU frame and average -> exact symmetrized ASU
@@ -1344,7 +1376,7 @@ pub fn writeAssemblyCif(
     const w = &fw.interface;
 
     // Count distinct chains within one ASU
-    var asu_chain_ids: [64]u8 = undefined;
+    var asu_chain_ids: [256]u8 = undefined;
     var n_asu_chains: usize = 0;
     for (asu_atoms) |a| {
         var found = false;
@@ -1613,7 +1645,7 @@ pub const CasparKlugExpansion = struct {
         var fw = file.writerStreaming(io, &wbuf);
         const w = &fw.interface;
 
-        var asu_chain_ids: [64]u8 = undefined;
+        var asu_chain_ids: [256]u8 = undefined;
         var n_asu_chains: usize = 0;
         for (asu_atoms) |a| {
             var found = false;

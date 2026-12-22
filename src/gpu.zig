@@ -494,6 +494,8 @@ pub const Engine = struct {
             const sc_name = try std.fmt.bufPrint(&sc_buf_name, "{s}__q_scale", .{name});
             const sc_info = store.get(sc_name) orelse return error.MissingTensor;
             const rows = info.shape[0];
+            if (sc_info.ndim != 1 and sc_info.ndim != 2) return error.InvalidSafetensors;
+            if (sc_info.shape[0] != rows) return error.InvalidSafetensors;
             const n_groups: u32 = if (sc_info.ndim == 1) 1 else @intCast(sc_info.shape[1]);
             const q_buf = try self.dev.bufferUninit(n, &self.diag);
             errdefer q_buf.deinit();
@@ -512,6 +514,9 @@ pub const Engine = struct {
             const sc_name = try std.fmt.bufPrint(&sc_buf_name, "{s}__q_scale_bias", .{name});
             const sc_info = store.get(sc_name) orelse return error.MissingTensor;
             const rows = info.shape[0];
+            if (sc_info.ndim != 3 or sc_info.shape[0] != rows or sc_info.shape[2] != 2 or sc_info.dtype != .f16) {
+                return error.InvalidSafetensors;
+            }
             const n_groups: u32 = @intCast(sc_info.shape[1]);
             const q_buf = try self.dev.bufferUninit(n, &self.diag);
             errdefer q_buf.deinit();
@@ -683,6 +688,7 @@ pub const Engine = struct {
         k: u32,
         accumulate: bool,
     ) void {
+        if (m == 0 or n == 0 or k == 0) return;
         if (self.cpu_pool) |pool| {
             cpu_ops.gemmNT(pool, x, w, bias, y, m, n, k, accumulate);
             return;
@@ -741,6 +747,7 @@ pub const Engine = struct {
     }
 
     pub fn layerNorm(self: *const Engine, enc: *const metal.Encoder, x: metal.Buffer, w: ?metal.Buffer, b: ?metal.Buffer, y: metal.Buffer, rows: u32, dim: u32, eps: f32) void {
+        if (rows == 0 or dim == 0) return;
         if (self.cpu_pool) |pool| {
             cpu_ops.layerNorm(pool, x, w, b, y, rows, dim, eps);
             return;
@@ -756,6 +763,7 @@ pub const Engine = struct {
     }
 
     pub fn rmsNorm(self: *const Engine, enc: *const metal.Encoder, x: metal.Buffer, w: ?metal.Buffer, y: metal.Buffer, rows: u32, dim: u32, eps: f32, eps_outside_sqrt: bool) void {
+        if (rows == 0 or dim == 0) return;
         if (self.cpu_pool) |pool| {
             cpu_ops.rmsNorm(pool, x, w, y, rows, dim, eps, eps_outside_sqrt);
             return;
@@ -770,6 +778,7 @@ pub const Engine = struct {
     }
 
     pub fn modulateLN(self: *const Engine, enc: *const metal.Encoder, x: metal.Buffer, mod: metal.Buffer, y: metal.Buffer, rows: u32, dim: u32, eps: f32, shift_off: u32, scale_off: u32) void {
+        if (rows == 0 or dim == 0) return;
         if (self.cpu_pool) |pool| {
             cpu_ops.modulateLN(pool, x, mod, y, rows, dim, eps, shift_off, scale_off);
             return;
@@ -783,6 +792,7 @@ pub const Engine = struct {
     }
 
     pub fn siluInplace(self: *const Engine, enc: *const metal.Encoder, x: metal.Buffer, n: u32) void {
+        if (n == 0) return;
         if (self.cpu_pool) |pool| {
             cpu_ops.siluInplace(pool, x, n);
             return;
@@ -794,6 +804,7 @@ pub const Engine = struct {
     }
 
     pub fn siluMul(self: *const Engine, enc: *const metal.Encoder, a: metal.Buffer, b: metal.Buffer, o: metal.Buffer, n: u32) void {
+        if (n == 0) return;
         if (self.cpu_pool) |pool| {
             cpu_ops.siluMul(pool, a, b, o, n);
             return;
@@ -807,6 +818,7 @@ pub const Engine = struct {
     }
 
     pub fn swigluSplit(self: *const Engine, enc: *const metal.Encoder, x: metal.Buffer, o: metal.Buffer, rows: u32, half_dim: u32) void {
+        if (rows == 0 or half_dim == 0) return;
         if (self.cpu_pool) |pool| {
             cpu_ops.swigluSplit(pool, x, o, rows, half_dim);
             return;
@@ -819,6 +831,7 @@ pub const Engine = struct {
     }
 
     pub fn gatedAdd(self: *const Engine, enc: *const metal.Encoder, x: metal.Buffer, y: metal.Buffer, mod: metal.Buffer, rows: u32, dim: u32, gate_off: u32) void {
+        if (rows == 0 or dim == 0) return;
         if (self.cpu_pool) |pool| {
             cpu_ops.gatedAdd(pool, x, y, mod, rows, dim, gate_off);
             return;
@@ -832,6 +845,7 @@ pub const Engine = struct {
     }
 
     pub fn addScaled(self: *const Engine, enc: *const metal.Encoder, x: metal.Buffer, y: metal.Buffer, n: u32, alpha: f32) void {
+        if (n == 0) return;
         if (self.cpu_pool) |pool| {
             cpu_ops.addScaled(pool, x, y, n, alpha);
             return;
@@ -844,6 +858,7 @@ pub const Engine = struct {
     }
 
     pub fn clipInplace(self: *const Engine, enc: *const metal.Encoder, x: metal.Buffer, n: u32, limit: f32) void {
+        if (n == 0) return;
         if (self.cpu_pool) |pool| {
             cpu_ops.clipInplace(pool, x, n, limit);
             return;
@@ -855,6 +870,7 @@ pub const Engine = struct {
     }
 
     pub fn rope1D(self: *const Engine, enc: *const metal.Encoder, x: metal.Buffer, cos_tab: metal.Buffer, sin_tab: metal.Buffer, L: u32, H: u32, D: u32) void {
+        if (L == 0 or H == 0 or D < 2) return;
         if (self.cpu_pool) |pool| {
             cpu_ops.rope1D(pool, x, cos_tab, sin_tab, L, H, D);
             return;
@@ -869,6 +885,7 @@ pub const Engine = struct {
     }
 
     pub fn ropeND(self: *const Engine, enc: *const metal.Encoder, x: metal.Buffer, cos_tab: metal.Buffer, sin_tab: metal.Buffer, L: u32, H: u32, D: u32) void {
+        if (L == 0 or H == 0 or D < 2) return;
         if (self.cpu_pool) |pool| {
             cpu_ops.ropeND(pool, x, cos_tab, sin_tab, L, H, D);
             return;
@@ -883,6 +900,7 @@ pub const Engine = struct {
     }
 
     pub fn splitQkv(self: *const Engine, enc: *const metal.Encoder, qkv: metal.Buffer, q: metal.Buffer, k: metal.Buffer, v: metal.Buffer, L: u32, C: u32) void {
+        if (L == 0 or C == 0) return;
         if (self.cpu_pool) |pool| {
             cpu_ops.splitQkv(pool, qkv, q, k, v, L, C);
             return;
@@ -930,6 +948,7 @@ pub const Engine = struct {
         n_queries: u32,
         n_keys: u32,
     ) void {
+        if (L == 0 or H_q == 0 or H_kv == 0 or D == 0) return;
         if (self.cpu_pool) |pool| {
             cpu_ops.sdpaEx(pool, q, k, v, mask_mode, mask_buf, o, L, H_q, H_kv, D, n_queries, n_keys);
             return;
@@ -954,6 +973,7 @@ pub const Engine = struct {
     }
 
     pub fn gatherRows(self: *const Engine, enc: *const metal.Encoder, src: metal.Buffer, idx: metal.Buffer, out: metal.Buffer, n_out: u32, dim: u32) void {
+        if (n_out == 0 or dim == 0) return;
         if (self.cpu_pool) |pool| {
             cpu_ops.gatherRows(pool, src, idx, out, n_out, dim);
             return;
@@ -967,6 +987,7 @@ pub const Engine = struct {
     }
 
     pub fn poolTokens(self: *const Engine, enc: *const metal.Encoder, src: metal.Buffer, pool_idx: metal.Buffer, pool_w: metal.Buffer, out: metal.Buffer, n_tokens: u32, max_atoms: u32, dim: u32) void {
+        if (n_tokens == 0 or max_atoms == 0 or dim == 0) return;
         if (self.cpu_pool) |pool| {
             cpu_ops.poolTokens(pool, src, pool_idx, pool_w, out, n_tokens, max_atoms, dim);
             return;
@@ -981,6 +1002,7 @@ pub const Engine = struct {
     }
 
     pub fn fourierEncode(self: *const Engine, enc: *const metal.Encoder, pos: metal.Buffer, freqs: metal.Buffer, out: metal.Buffer, N: u32, in_dim: u32, num_freqs: u32, out_stride: u32, out_off: u32) void {
+        if (N == 0 or in_dim == 0 or num_freqs == 0) return;
         if (self.cpu_pool) |pool| {
             cpu_ops.fourierEncode(pool, pos, freqs, out, N, in_dim, num_freqs, out_stride, out_off);
             return;
@@ -994,6 +1016,7 @@ pub const Engine = struct {
     }
 
     pub fn copyCols(self: *const Engine, enc: *const metal.Encoder, src: metal.Buffer, dst: metal.Buffer, rows: u32, cols: u32, src_stride: u32, src_off: u32, dst_stride: u32, dst_off: u32) void {
+        if (rows == 0 or cols == 0) return;
         if (self.cpu_pool) |pool| {
             cpu_ops.copyCols(pool, src, dst, rows, cols, src_stride, src_off, dst_stride, dst_off);
             return;
@@ -1006,6 +1029,7 @@ pub const Engine = struct {
     }
 
     pub fn sigmoidMul(self: *const Engine, enc: *const metal.Encoder, gate: metal.Buffer, val: metal.Buffer, out: metal.Buffer, n: u32) void {
+        if (n == 0) return;
         if (self.cpu_pool) |pool| {
             cpu_ops.sigmoidMul(pool, gate, val, out, n);
             return;
@@ -1019,6 +1043,7 @@ pub const Engine = struct {
     }
 
     pub fn sigmoidMulAdd(self: *const Engine, enc: *const metal.Encoder, dst: metal.Buffer, gate: metal.Buffer, val: metal.Buffer, n: u32) void {
+        if (n == 0) return;
         if (self.cpu_pool) |pool| {
             cpu_ops.sigmoidMulAdd(pool, dst, gate, val, n);
             return;

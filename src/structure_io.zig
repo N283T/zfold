@@ -25,6 +25,7 @@ pub const ParsedAtom = struct {
     comp_id_len: u8,
     chain_id: u8,
     resseq: i32,
+    ins_code: u8 = ' ',
     pos: [3]f32,
 
     pub fn atomName(self: *const ParsedAtom) []const u8 {
@@ -72,19 +73,27 @@ pub const ParsedStructure = struct {
 
         var cur_chain: u8 = 0;
         var cur_resseq: i32 = std.math.minInt(i32);
+        var cur_ins: u8 = 0;
         var cur_het: bool = false;
+        var cur_comp: [8]u8 = @splat(0);
+        var cur_comp_len: u8 = 0;
         var ordinal: u32 = 0;
         var entity_counter: u32 = 0;
 
         for (self.atoms, 0..) |a, i| {
-            if (a.chain_id != cur_chain or a.is_het != cur_het) {
+            const same_comp = a.comp_id_len == cur_comp_len and std.mem.eql(u8, a.comp_id[0..a.comp_id_len], cur_comp[0..cur_comp_len]);
+            if (a.chain_id != cur_chain or a.is_het != cur_het or (a.is_het and (!same_comp or a.resseq != cur_resseq or a.ins_code != cur_ins))) {
                 cur_chain = a.chain_id;
                 cur_het = a.is_het;
                 cur_resseq = a.resseq;
+                cur_ins = a.ins_code;
+                cur_comp = a.comp_id;
+                cur_comp_len = a.comp_id_len;
                 ordinal = 1;
                 entity_counter += 1;
-            } else if (a.resseq != cur_resseq) {
+            } else if (a.resseq != cur_resseq or a.ins_code != cur_ins) {
                 cur_resseq = a.resseq;
+                cur_ins = a.ins_code;
                 ordinal += 1;
             }
             records[i] = a.toAtomRecord(entity_counter, if (a.is_het) 1 else ordinal);
@@ -141,7 +150,7 @@ fn parseElement(sym_raw: []const u8, atom_name: []const u8) u8 {
     if (sym.len > 0 and sym[0] != '.' and sym[0] != '?') {
         if (zchem.element.fromSymbol(sym)) |z| return z;
     }
-    // Fallback: infer from atom name first 1-2 alpha chars
+    // Fallback: infer from atom name first 2 alpha chars (for CL/FE/BR/SE/ZN/MG), then 1 char
     var buf: [2]u8 = undefined;
     var blen: usize = 0;
     for (atom_name) |ch| {
@@ -149,6 +158,14 @@ fn parseElement(sym_raw: []const u8, atom_name: []const u8) u8 {
             buf[blen] = ch;
             blen += 1;
             if (blen == 2) break;
+        }
+    }
+    if (blen >= 2) {
+        const two_metals = [_][]const u8{ "CL", "FE", "BR", "SE", "ZN", "MG", "MN", "CU", "CO", "NI", "NA", "LI", "SI", "AS", "RB", "SR", "MO", "AG", "CD", "SN", "CS", "BA", "PT", "AU", "HG", "PB" };
+        for (two_metals) |tm| {
+            if (std.ascii.eqlIgnoreCase(buf[0..2], tm)) {
+                if (zchem.element.fromSymbol(buf[0..2])) |z| return z;
+            }
         }
     }
     if (blen >= 1) {
@@ -164,6 +181,7 @@ fn makeParsedAtom(
     comp_id: []const u8,
     chain_id: u8,
     resseq: i32,
+    ins_code: u8,
     pos: [3]f32,
 ) ParsedAtom {
     var an: [4]u8 = .{ ' ', ' ', ' ', ' ' };
@@ -181,6 +199,7 @@ fn makeParsedAtom(
         .comp_id_len = @intCast(ci_len),
         .chain_id = chain_id,
         .resseq = resseq,
+        .ins_code = ins_code,
         .pos = pos,
     };
 }
@@ -226,6 +245,7 @@ pub fn parsePdb(allocator: Allocator, text: []const u8) !ParsedStructure {
 
         const chain_id: u8 = if (line[21] == ' ') 'A' else line[21];
         const resseq = std.fmt.parseInt(i32, std.mem.trim(u8, line[22..26], " "), 10) catch 1;
+        const ins_ch: u8 = if (line.len > 26 and line[26] != ' ') line[26] else ' ';
         const x = std.fmt.parseFloat(f32, std.mem.trim(u8, line[30..38], " ")) catch continue;
         const y = std.fmt.parseFloat(f32, std.mem.trim(u8, line[38..46], " ")) catch continue;
         const z = std.fmt.parseFloat(f32, std.mem.trim(u8, line[46..54], " ")) catch continue;
@@ -235,7 +255,8 @@ pub fn parsePdb(allocator: Allocator, text: []const u8) !ParsedStructure {
 
         // Treat canonical amino acids / nucleotides marked HETATM (e.g., MSE) as polymer if recognized
         const eff_het = is_het and (res3ToAa1(comp) == null and compToDna1(comp) == null and compToRna1(comp) == null);
-        try atoms.append(allocator, makeParsedAtom(eff_het, elem, aname, comp, chain_id, resseq, .{ x, y, z }));
+        const pa = makeParsedAtom(eff_het, elem, aname, comp, chain_id, resseq, ins_ch, .{ x, y, z });
+        try atoms.append(allocator, pa);
     }
     return .{ .allocator = allocator, .atoms = try atoms.toOwnedSlice(allocator) };
 }
@@ -287,12 +308,14 @@ pub fn parseCif(allocator: Allocator, text: []const u8) !ParsedStructure {
     var col_auth_asym: ?usize = null;
     var col_seq: ?usize = null;
     var col_auth_seq: ?usize = null;
+    var col_ins: ?usize = null;
     var col_x: ?usize = null;
     var col_y: ?usize = null;
     var col_z: ?usize = null;
     var col_model: ?usize = null;
+    var first_model_num: ?[]const u8 = null;
 
-    var cols_buf: [64][]const u8 = undefined;
+    var cols_buf: [128][]const u8 = undefined;
 
     while (lines.next()) |line_raw| {
         const line = std.mem.trim(u8, line_raw, " \t\r");
@@ -315,7 +338,7 @@ pub fn parseCif(allocator: Allocator, text: []const u8) !ParsedStructure {
             if (std.mem.startsWith(u8, line, "_atom_site.")) {
                 in_atom_site = true;
                 const field = line["_atom_site.".len..];
-                if (std.mem.eql(u8, field, "group_PDB")) col_group = n_cols else if (std.mem.eql(u8, field, "type_symbol")) col_elem = n_cols else if (std.mem.eql(u8, field, "label_atom_id")) col_atom = n_cols else if (std.mem.eql(u8, field, "auth_atom_id")) col_auth_atom = n_cols else if (std.mem.eql(u8, field, "label_alt_id")) col_alt = n_cols else if (std.mem.eql(u8, field, "label_comp_id")) col_comp = n_cols else if (std.mem.eql(u8, field, "label_asym_id")) col_asym = n_cols else if (std.mem.eql(u8, field, "auth_asym_id")) col_auth_asym = n_cols else if (std.mem.eql(u8, field, "label_seq_id")) col_seq = n_cols else if (std.mem.eql(u8, field, "auth_seq_id")) col_auth_seq = n_cols else if (std.mem.eql(u8, field, "Cartn_x")) col_x = n_cols else if (std.mem.eql(u8, field, "Cartn_y")) col_y = n_cols else if (std.mem.eql(u8, field, "Cartn_z")) col_z = n_cols else if (std.mem.eql(u8, field, "pdbx_PDB_model_num")) col_model = n_cols;
+                if (std.mem.eql(u8, field, "group_PDB")) col_group = n_cols else if (std.mem.eql(u8, field, "type_symbol")) col_elem = n_cols else if (std.mem.eql(u8, field, "label_atom_id")) col_atom = n_cols else if (std.mem.eql(u8, field, "auth_atom_id")) col_auth_atom = n_cols else if (std.mem.eql(u8, field, "label_alt_id")) col_alt = n_cols else if (std.mem.eql(u8, field, "label_comp_id")) col_comp = n_cols else if (std.mem.eql(u8, field, "label_asym_id")) col_asym = n_cols else if (std.mem.eql(u8, field, "auth_asym_id")) col_auth_asym = n_cols else if (std.mem.eql(u8, field, "label_seq_id")) col_seq = n_cols else if (std.mem.eql(u8, field, "auth_seq_id")) col_auth_seq = n_cols else if (std.mem.eql(u8, field, "pdbx_PDB_ins_code")) col_ins = n_cols else if (std.mem.eql(u8, field, "Cartn_x")) col_x = n_cols else if (std.mem.eql(u8, field, "Cartn_y")) col_y = n_cols else if (std.mem.eql(u8, field, "Cartn_z")) col_z = n_cols else if (std.mem.eql(u8, field, "pdbx_PDB_model_num")) col_model = n_cols;
             }
             n_cols += 1;
             continue;
@@ -334,7 +357,8 @@ pub fn parseCif(allocator: Allocator, text: []const u8) !ParsedStructure {
             if (c < n_cols) continue;
 
             if (col_model) |cm| {
-                if (!std.mem.eql(u8, cols_buf[cm], "1")) continue;
+                if (first_model_num == null) first_model_num = cols_buf[cm];
+                if (!std.mem.eql(u8, cols_buf[cm], first_model_num.?)) continue;
             }
             if (col_alt) |ca| {
                 const alt = cols_buf[ca];
@@ -368,7 +392,12 @@ pub fn parseCif(allocator: Allocator, text: []const u8) !ParsedStructure {
             const z = if (col_z) |cz| (std.fmt.parseFloat(f32, cols_buf[cz]) catch continue) else continue;
 
             const eff_het = is_het_raw and (res3ToAa1(comp) == null and compToDna1(comp) == null and compToRna1(comp) == null);
-            try atoms.append(allocator, makeParsedAtom(eff_het, elem, aname, comp, chain_id, resseq, .{ x, y, z }));
+            var pa = makeParsedAtom(eff_het, elem, aname, comp, chain_id, resseq, ' ', .{ x, y, z });
+            if (col_ins) |ci| {
+                const ins_s = cols_buf[ci];
+                if (ins_s.len > 0 and ins_s[0] != '.' and ins_s[0] != '?') pa.ins_code = ins_s[0];
+            }
+            try atoms.append(allocator, pa);
         }
     }
     return .{ .allocator = allocator, .atoms = try atoms.toOwnedSlice(allocator) };

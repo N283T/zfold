@@ -487,10 +487,13 @@ pub fn relaxJunctions(
     const ResBB = struct {
         chain_id: u8,
         resseq: u32,
+        atom_start: usize = 0,
+        atom_end: usize = 0,
         n_idx: ?u32 = null,
         ca_idx: ?u32 = null,
         c_idx: ?u32 = null,
         o_idx: ?u32 = null,
+        ca_before: [3]f32 = .{ 0, 0, 0 },
         in_bnd: bool = false,
         is_tmpl: bool = false,
     };
@@ -505,13 +508,17 @@ pub fn relaxJunctions(
             i += 1;
             continue;
         }
-        var bb = ResBB{ .chain_id = a.chain_id, .resseq = a.resseq };
+        var bb = ResBB{ .chain_id = a.chain_id, .resseq = a.resseq, .atom_start = i };
         while (i < N and !atoms[i].is_het and atoms[i].chain_id == a.chain_id and atoms[i].resseq == a.resseq) : (i += 1) {
             const nm = atoms[i].atomName();
-            if (std.mem.eql(u8, nm, "N")) bb.n_idx = @intCast(i) else if (std.mem.eql(u8, nm, "CA")) bb.ca_idx = @intCast(i) else if (std.mem.eql(u8, nm, "C")) bb.c_idx = @intCast(i) else if (std.mem.eql(u8, nm, "O")) bb.o_idx = @intCast(i);
+            if (std.mem.eql(u8, nm, "N")) bb.n_idx = @intCast(i) else if (std.mem.eql(u8, nm, "CA")) {
+                bb.ca_idx = @intCast(i);
+                bb.ca_before = .{ coords[i * 3 + 0], coords[i * 3 + 1], coords[i * 3 + 2] };
+            } else if (std.mem.eql(u8, nm, "C")) bb.c_idx = @intCast(i) else if (std.mem.eql(u8, nm, "O")) bb.o_idx = @intCast(i);
             if (plan.boundary_mask[i]) bb.in_bnd = true;
             if (plan.template_mask[i]) bb.is_tmpl = true;
         }
+        bb.atom_end = i;
         try res_list.append(allocator, bb);
     }
 
@@ -598,6 +605,26 @@ pub fn relaxJunctions(
         try eng.finalizeSetup(N);
         eng.fixed_mask = plan.lrd_fixed_mask;
         try eng.minimize(coords, 0.0);
+
+        // Propagate Cα displacement of relaxed boundary residues to their sidechain atoms
+        for (res_list.items) |cur| {
+            if (!cur.in_bnd) continue;
+            const cai = cur.ca_idx orelse continue;
+            if (plan.lrd_fixed_mask[cai]) continue;
+            const dx = coords[@as(usize, cai) * 3 + 0] - cur.ca_before[0];
+            const dy = coords[@as(usize, cai) * 3 + 1] - cur.ca_before[1];
+            const dz = coords[@as(usize, cai) * 3 + 2] - cur.ca_before[2];
+            if (dx * dx + dy * dy + dz * dz < 1e-10) continue;
+            for (cur.atom_start..cur.atom_end) |ai| {
+                if (cur.n_idx != null and ai == cur.n_idx.?) continue;
+                if (ai == cai) continue;
+                if (cur.c_idx != null and ai == cur.c_idx.?) continue;
+                if (cur.o_idx != null and ai == cur.o_idx.?) continue;
+                coords[ai * 3 + 0] += dx;
+                coords[ai * 3 + 1] += dy;
+                coords[ai * 3 + 2] += dz;
+            }
+        }
     }
 
     const after = measureMaxErr(res_list.items, coords);

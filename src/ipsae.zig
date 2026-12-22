@@ -21,6 +21,10 @@ pub const ChainPairMetrics = struct {
     chain_a: u32,
     chain_b: u32,
     ipsae: f32, // ipsae_d0res_max (primary Dunbrack ipSAE score)
+    ipsae_ab: f32, // directional A->B ipSAE (d0res)
+    ipsae_ba: f32, // directional B->A ipSAE (d0res)
+    nres1: u32, // residue count of chain A
+    nres2: u32, // residue count of chain B
     ipsae_d0dom: f32, // ipsae_d0dom_max
     ipsae_d0chn: f32, // ipsae_d0chn_max
     iptm_d0chn: f32, // iptm_d0chn_max
@@ -96,7 +100,16 @@ pub fn compute(
     dist_cutoff: f32,
 ) !IpsaeResult {
     const T = chain_ids.len;
-    if (T == 0 or pae.len < T * T) return .{ .allocator = allocator };
+    if (T == 0 or pae.len < T * T or cb_coords.len < T or plddt.len < T or is_polymer.len < T or is_nucleic.len < T) {
+        return .{ .allocator = allocator };
+    }
+
+    // Auto-scale [0, 1] pLDDT to [0, 100] when all finite values lie in [0, 1.05]
+    var max_pl: f32 = 0.0;
+    for (plddt[0..T]) |v| {
+        if (std.math.isFinite(v) and v > max_pl) max_pl = v;
+    }
+    const auto_pl_scale: f64 = if (max_pl > 0.0 and max_pl <= 1.05) 100.0 else 1.0;
 
     // Collect polymer token indices (exact `ipsae.py`: skip ligand/nonpolymer tokens)
     var poly_idx: std.ArrayList(usize) = .empty;
@@ -194,6 +207,7 @@ pub fn compute(
             pae_cut: f32,
             d_cut_sq: f64,
             pdq_cut_sq: f64,
+            auto_pl_scale_p: f64,
             s_i: []bool,
             s_j: []bool,
             s_pdq: []bool,
@@ -232,6 +246,7 @@ pub fn compute(
                     if (cof[j] != cb) continue;
                     const tj = pidx[j];
                     const pval: f64 = pae_m[row_base + tj];
+                    if (!std.math.isFinite(pval)) continue;
 
                     // LIS (< 12 A)
                     if (pval < 12.0) {
@@ -286,7 +301,7 @@ pub fn compute(
                 var pl_cnt: usize = 0;
                 for (0..N_p) |k| {
                     if (s_pdq[k]) {
-                        pl_sum += pl[pidx[k]];
+                        pl_sum += @as(f64, pl[pidx[k]]) * auto_pl_scale_p;
                         pl_cnt += 1;
                     }
                 }
@@ -325,6 +340,7 @@ pub fn compute(
                 for (0..N_p) |j| {
                     if (cof[j] != cb) continue;
                     const pval: f64 = pae_m[row_base + pidx[j]];
+                    if (!std.math.isFinite(pval)) continue;
                     if (pval < pae_cut) {
                         n0_res_i += 1;
                         sum_dom += ptmFunc(pval, d0_dom);
@@ -340,6 +356,7 @@ pub fn compute(
                 for (0..N_p) |j| {
                     if (cof[j] != cb) continue;
                     const pval: f64 = pae_m[row_base + pidx[j]];
+                    if (!std.math.isFinite(pval)) continue;
                     if (pval < pae_cut) {
                         sum_res += ptmFunc(pval, d0_res_i);
                     }
@@ -364,14 +381,18 @@ pub fn compute(
     for (0..C) |a| {
         for (a + 1..C) |b| {
             const is_nuc_pair = chain_is_nuc.items[a] or chain_is_nuc.items[b];
-            const ab = computeDir(a, b, is_nuc_pair, poly_idx.items, c_of, chain_len, pae, T, cb_coords, plddt, pae_cutoff, dist_cut_sq, pdockq_cut_sq, seen_i, seen_j, pdq_seen);
-            const ba = computeDir(b, a, is_nuc_pair, poly_idx.items, c_of, chain_len, pae, T, cb_coords, plddt, pae_cutoff, dist_cut_sq, pdockq_cut_sq, seen_i, seen_j, pdq_seen);
+            const ab = computeDir(a, b, is_nuc_pair, poly_idx.items, c_of, chain_len, pae, T, cb_coords, plddt, pae_cutoff, dist_cut_sq, pdockq_cut_sq, auto_pl_scale, seen_i, seen_j, pdq_seen);
+            const ba = computeDir(b, a, is_nuc_pair, poly_idx.items, c_of, chain_len, pae, T, cb_coords, plddt, pae_cutoff, dist_cut_sq, pdockq_cut_sq, auto_pl_scale, seen_i, seen_j, pdq_seen);
 
             const ab_wins = ab.ipsae_d0res >= ba.ipsae_d0res;
             const pm = ChainPairMetrics{
                 .chain_a = uniq_chains.items[a],
                 .chain_b = uniq_chains.items[b],
                 .ipsae = @floatCast(@max(ab.ipsae_d0res, ba.ipsae_d0res)),
+                .ipsae_ab = @floatCast(ab.ipsae_d0res),
+                .ipsae_ba = @floatCast(ba.ipsae_d0res),
+                .nres1 = @intCast(chain_len[a]),
+                .nres2 = @intCast(chain_len[b]),
                 .ipsae_d0dom = @floatCast(@max(ab.ipsae_d0dom, ba.ipsae_d0dom)),
                 .ipsae_d0chn = @floatCast(@max(ab.ipsae_d0chn, ba.ipsae_d0chn)),
                 .iptm_d0chn = @floatCast(@max(ab.iptm_d0chn, ba.iptm_d0chn)),
@@ -433,11 +454,26 @@ pub fn computeFromAtoms(
     defer allocator.free(is_nuc);
 
     for (0..T) |i| {
-        const ai: usize = rep_atom_idx[i];
+        var ai: usize = rep_atom_idx[i];
+        if (ai >= atoms.len) return error.IndexOutOfBounds;
+        // Per DunbrackLab/IPSAE: use C3' as representative atom for nucleic acid residues
+        const is_n = (!atoms[ai].is_het) and isNucleicCompId(atoms[ai].compId());
+        if (is_n) {
+            const target_res = atoms[ai].resseq;
+            const target_ch = atoms[ai].chain_id;
+            var j = ai;
+            while (j > 0 and atoms[j - 1].chain_id == target_ch and atoms[j - 1].resseq == target_res) : (j -= 1) {}
+            while (j < atoms.len and atoms[j].chain_id == target_ch and atoms[j].resseq == target_res) : (j += 1) {
+                if (std.mem.eql(u8, atoms[j].atomName(), "C3'")) {
+                    ai = j;
+                    break;
+                }
+            }
+        }
         cb_coords[i] = .{ coords[ai * 3 + 0], coords[ai * 3 + 1], coords[ai * 3 + 2] };
         plddt_tok[i] = plddt_atom[ai] * plddt_scale;
         is_poly[i] = !atoms[ai].is_het;
-        is_nuc[i] = (!atoms[ai].is_het) and isNucleicCompId(atoms[ai].compId());
+        is_nuc[i] = is_n;
     }
     return compute(allocator, pae, cb_coords, plddt_tok, asym_id, is_poly, is_nuc, default_pae_cutoff, default_dist_cutoff);
 }

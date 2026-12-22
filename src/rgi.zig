@@ -573,7 +573,8 @@ pub const RestraintEngine = struct {
                     const th = std.math.acos(cos_t);
                     const err = th - an.theta0;
                     energy += cf.w_angle * err * err;
-                    const sin_t = @sqrt(@max(1e-12, 1.0 - cos_t * cos_t));
+                    const sin_t = @sqrt(@max(0.0, 1.0 - cos_t * cos_t));
+                    if (sin_t < 1e-6) continue;
                     const fac = -2.0 * cf.w_angle * err / sin_t;
                     const g1 = mul3(sub3(vh, mul3(uh, cos_t)), fac / lu);
                     const g3 = mul3(sub3(uh, mul3(vh, cos_t)), fac / lv);
@@ -711,7 +712,7 @@ pub const RestraintEngine = struct {
             for (0..dim) |i| d[i] = -g_new[i] + beta * d[i];
             @memcpy(g, g_new);
             f = f_new;
-            alpha_init = @min(1.0, alpha * 1.5);
+            alpha_init = @max(1e-4, @min(16.0, alpha * 1.5));
             if (df_rel < 1e-11) break;
         }
 
@@ -1092,35 +1093,44 @@ const SelParser = struct {
             return mask;
         }
         if (std.ascii.eqlIgnoreCase(tok, "chain")) {
+            var matched_any = false;
             while (self.peek()) |v| {
                 if (isKeyword(v)) break;
                 self.pos += 1;
+                matched_any = true;
                 if (v.len > 0) {
                     for (self.atoms, mask) |a, *m| {
                         if (a.chain_id == v[0]) m.* = true;
                     }
                 }
             }
+            if (!matched_any) return error.InvalidAtomSelection;
             return mask;
         }
         if (std.ascii.eqlIgnoreCase(tok, "name")) {
+            var matched_any = false;
             while (self.peek()) |v| {
                 if (isKeyword(v)) break;
                 self.pos += 1;
+                matched_any = true;
                 for (self.atoms, mask) |a, *m| {
                     if (std.ascii.eqlIgnoreCase(a.atomName(), v)) m.* = true;
                 }
             }
+            if (!matched_any) return error.InvalidAtomSelection;
             return mask;
         }
         if (std.ascii.eqlIgnoreCase(tok, "resname")) {
+            var matched_any = false;
             while (self.peek()) |v| {
                 if (isKeyword(v)) break;
                 self.pos += 1;
+                matched_any = true;
                 for (self.atoms, mask) |a, *m| {
                     if (std.ascii.eqlIgnoreCase(a.compId(), v)) m.* = true;
                 }
             }
+            if (!matched_any) return error.InvalidAtomSelection;
             return mask;
         }
         if (std.ascii.eqlIgnoreCase(tok, "resid")) {
@@ -1234,17 +1244,35 @@ fn parsePenaltyBlock(obj: std.json.ObjectMap, target_key: []const u8, alt_key: [
         .{ .name = "upper_restraint", .kind = .upper },
         .{ .name = "lower", .kind = .lower },
         .{ .name = "lower_restraint", .kind = .lower },
+        .{ .name = "flat-bottomed", .kind = .flat_bottom },
+        .{ .name = "flat-bottomed1", .kind = .lower },
+        .{ .name = "flat-bottomed2", .kind = .upper },
     };
+    const entry_weight = jsonOptFloat(obj.get("weight"), 1.0);
     for (blocks) |b| {
         if (obj.get(b.name)) |bv| {
             if (bv == .object) {
                 const bo = bv.object;
-                const tgt = if (bo.get(target_key)) |tv| jsonFloat(tv, 0.0) else if (bo.get(alt_key)) |av| jsonFloat(av, 0.0) else jsonOptFloat(bo.get("target"), 0.0);
+                const w = jsonOptFloat(bo.get("weight"), entry_weight);
+                // Handle upstream rgi_toolkit asymmetric bounds (e.g. target1/target2, min_*/max_*, lower/upper)
+                const lo_opt: ?f64 = if (bo.get("lower")) |v| jsonFloat(v, 0.0) else if (bo.get("min_distance")) |v| jsonFloat(v, 0.0) else if (bo.get("min_angle")) |v| jsonFloat(v, 0.0) else if (bo.get("min_dihedral")) |v| jsonFloat(v, 0.0) else if (bo.get("min_rmsd")) |v| jsonFloat(v, 0.0) else if (bo.get("target1")) |v| jsonFloat(v, 0.0) else null;
+                const hi_opt: ?f64 = if (bo.get("upper")) |v| jsonFloat(v, 0.0) else if (bo.get("max_distance")) |v| jsonFloat(v, 0.0) else if (bo.get("max_angle")) |v| jsonFloat(v, 0.0) else if (bo.get("max_dihedral")) |v| jsonFloat(v, 0.0) else if (bo.get("max_rmsd")) |v| jsonFloat(v, 0.0) else if (bo.get("target2")) |v| jsonFloat(v, 0.0) else null;
+                if (b.kind == .flat_bottom and lo_opt != null and hi_opt != null) {
+                    const lo = @min(lo_opt.?, hi_opt.?);
+                    const hi = @max(lo_opt.?, hi_opt.?);
+                    return .{
+                        .kind = .flat_bottom,
+                        .target = 0.5 * (lo + hi),
+                        .slack = 0.5 * (hi - lo),
+                        .weight = w,
+                    };
+                }
+                const tgt = if (bo.get(target_key)) |tv| jsonFloat(tv, 0.0) else if (bo.get(alt_key)) |av| jsonFloat(av, 0.0) else if (b.kind == .lower and lo_opt != null) lo_opt.? else if (b.kind == .upper and hi_opt != null) hi_opt.? else jsonOptFloat(bo.get("target"), 0.0);
                 return .{
                     .kind = b.kind,
                     .target = tgt,
                     .slack = jsonOptFloat(bo.get("slack"), 0.0),
-                    .weight = jsonOptFloat(bo.get("weight"), 1.0),
+                    .weight = w,
                 };
             }
         }
@@ -1253,7 +1281,7 @@ fn parsePenaltyBlock(obj: std.json.ObjectMap, target_key: []const u8, alt_key: [
         .kind = .harmonic,
         .target = jsonOptFloat(obj.get(target_key), 0.0),
         .slack = jsonOptFloat(obj.get("slack"), 0.0),
-        .weight = jsonOptFloat(obj.get("weight"), 1.0),
+        .weight = entry_weight,
     };
 }
 
@@ -1301,6 +1329,14 @@ pub fn matVec3(M: [3][3]f64, v: [3]f64) [3]f64 {
 /// Proper 3×3 Kabsch rotation matrix `R` maximizing `tr(R @ H)` (`H = sum y_i x_i^T`),
 /// computed via exact Jacobi eigendecomposition of `H^T H`.
 pub fn kabschRotation(H: [3][3]f64) [3][3]f64 {
+    // Reject non-finite inputs cleanly by returning identity
+    for (0..3) |i| {
+        for (0..3) |j| {
+            if (!std.math.isFinite(H[i][j])) {
+                return .{ .{ 1, 0, 0 }, .{ 0, 1, 0 }, .{ 0, 0, 1 } };
+            }
+        }
+    }
     // Symmetric M = H^T H
     var M: [3][3]f64 = .{ .{ 0, 0, 0 }, .{ 0, 0, 0 }, .{ 0, 0, 0 } };
     for (0..3) |i| {
@@ -1370,15 +1406,32 @@ pub fn kabschRotation(H: [3][3]f64) [3][3]f64 {
 
     // U[:, col] = H @ Vs[:, col] / sig[col]
     var U: [3][3]f64 = .{ .{ 0, 0, 0 }, .{ 0, 0, 0 }, .{ 0, 0, 0 } };
-    for (0..2) |col| {
-        if (sig[col] > 1e-12) {
-            for (0..3) |row| {
-                var acc: f64 = 0;
-                for (0..3) |k| acc += H[row][k] * Vs[k][col];
-                U[row][col] = acc / sig[col];
-            }
+    if (sig[0] > 1e-12) {
+        for (0..3) |row| {
+            var acc: f64 = 0;
+            for (0..3) |k| acc += H[row][k] * Vs[k][0];
+            U[row][0] = acc / sig[0];
+        }
+    } else {
+        return .{ .{ 1, 0, 0 }, .{ 0, 1, 0 }, .{ 0, 0, 1 } };
+    }
+    if (sig[1] > 1e-12) {
+        for (0..3) |row| {
+            var acc: f64 = 0;
+            for (0..3) |k| acc += H[row][k] * Vs[k][1];
+            U[row][1] = acc / sig[1];
+        }
+    } else {
+        // Rank-1 singularity: pick an orthonormal vector guaranteed perpendicular to U[:, 0]
+        const u_col0 = [3]f64{ U[0][0], U[1][0], U[2][0] };
+        const ref_v: [3]f64 = if (@abs(u_col0[0]) < 0.9) .{ 1, 0, 0 } else .{ 0, 1, 0 };
+        var p1 = cross3(u_col0, ref_v);
+        const pn = @sqrt(dot3(p1, p1));
+        if (pn > 1e-12) {
+            p1 = mul3(p1, 1.0 / pn);
+            for (0..3) |row| U[row][1] = p1[row];
         } else {
-            U[col][col] = 1.0;
+            U[1][1] = 1.0;
         }
     }
     // Ensure right-handed orthonormal frame for U and Vs so R = Vs @ diag(1,1,d) @ U^T has det = +1

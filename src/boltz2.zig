@@ -25,6 +25,7 @@ const msa_mod = @import("msa.zig");
 const conf_mod = @import("confidence.zig");
 const inpaint_mod = @import("inpaint.zig");
 const ipsae_mod = @import("ipsae.zig");
+const sio = @import("structure_io.zig");
 const zchem = @import("zchem");
 
 pub const ChainKind = enum(u32) {
@@ -682,6 +683,416 @@ const ContactCondWeights = struct {
     }
 };
 
+/// Per-token structural template features for Boltz-2 `TemplateV2Module`.
+pub const Boltz2Template = struct {
+    allocator: Allocator,
+    n_tokens: u32,
+    res_type: []u32, // [T] Boltz-2 token ID (0..32, gap=1)
+    cb_coords: [][3]f32, // [T] CB (or CA for Gly)
+    cb_mask: []f32, // [T]
+    ca_coords: [][3]f32, // [T] CA
+    frame_rot: [][3][3]f32, // [T] columns = (e_x, e_y, e_z)
+    frame_t: [][3]f32, // [T] frame origin (CA)
+    frame_mask: []f32, // [T]
+    visibility_ids: []u32, // [T]
+    n_mapped_residues: usize,
+
+    pub fn deinit(self: *Boltz2Template) void {
+        self.allocator.free(self.res_type);
+        self.allocator.free(self.cb_coords);
+        self.allocator.free(self.cb_mask);
+        self.allocator.free(self.ca_coords);
+        self.allocator.free(self.frame_rot);
+        self.allocator.free(self.frame_t);
+        self.allocator.free(self.frame_mask);
+        self.allocator.free(self.visibility_ids);
+        self.* = undefined;
+    }
+};
+
+fn buildBackboneFrame(n: [3]f32, ca: [3]f32, c: [3]f32) ?[3][3]f32 {
+    var ex = [3]f32{ c[0] - ca[0], c[1] - ca[1], c[2] - ca[2] };
+    const nx = @sqrt(ex[0] * ex[0] + ex[1] * ex[1] + ex[2] * ex[2]);
+    if (nx < 1e-6) return null;
+    ex[0] /= nx;
+    ex[1] /= nx;
+    ex[2] /= nx;
+    const v = [3]f32{ n[0] - ca[0], n[1] - ca[1], n[2] - ca[2] };
+    const dot = v[0] * ex[0] + v[1] * ex[1] + v[2] * ex[2];
+    var ey = [3]f32{ v[0] - dot * ex[0], v[1] - dot * ex[1], v[2] - dot * ex[2] };
+    const ny = @sqrt(ey[0] * ey[0] + ey[1] * ey[1] + ey[2] * ey[2]);
+    if (ny < 1e-6) return null;
+    ey[0] /= ny;
+    ey[1] /= ny;
+    ey[2] /= ny;
+    const ez = [3]f32{
+        ex[1] * ey[2] - ex[2] * ey[1],
+        ex[2] * ey[0] - ex[0] * ey[2],
+        ex[0] * ey[1] - ex[1] * ey[0],
+    };
+    return .{
+        .{ ex[0], ey[0], ez[0] },
+        .{ ex[1], ey[1], ez[1] },
+        .{ ex[2], ey[2], ez[2] },
+    };
+}
+
+/// Build a `Boltz2Template` from a parsed `.cif`/`.pdb` structure, mapping template residues onto `inp`.
+pub fn buildTemplateFromParsed(
+    allocator: Allocator,
+    inp: *const Boltz2Input,
+    parsed: *const sio.ParsedStructure,
+    target_chain_idx: ?usize,
+    template_chain_id: ?[]const u8,
+    query_indices: []const u32,
+    template_indices: []const u32,
+) !Boltz2Template {
+    const T: usize = inp.n_tokens;
+    const res_type = try allocator.alloc(u32, T);
+    errdefer allocator.free(res_type);
+    const cb_coords = try allocator.alloc([3]f32, T);
+    errdefer allocator.free(cb_coords);
+    const cb_mask = try allocator.alloc(f32, T);
+    errdefer allocator.free(cb_mask);
+    const ca_coords = try allocator.alloc([3]f32, T);
+    errdefer allocator.free(ca_coords);
+    const frame_rot = try allocator.alloc([3][3]f32, T);
+    errdefer allocator.free(frame_rot);
+    const frame_t = try allocator.alloc([3]f32, T);
+    errdefer allocator.free(frame_t);
+    const frame_mask = try allocator.alloc(f32, T);
+    errdefer allocator.free(frame_mask);
+    const visibility_ids = try allocator.alloc(u32, T);
+    errdefer allocator.free(visibility_ids);
+
+    @memset(res_type, 1); // Boltz-2 gap token = 1
+    @memset(cb_coords, .{ 0, 0, 0 });
+    @memset(cb_mask, 0.0);
+    @memset(ca_coords, .{ 0, 0, 0 });
+    for (frame_rot) |*r| r.* = .{ .{ 1, 0, 0 }, .{ 0, 1, 0 }, .{ 0, 0, 1 } };
+    @memset(frame_t, .{ 0, 0, 0 });
+    @memset(frame_mask, 0.0);
+    @memcpy(visibility_ids, inp.asym_id);
+
+    const fillResidue = struct {
+        fn fill(
+            parsed_s: *const sio.ParsedStructure,
+            rstart: usize,
+            rend: usize,
+            t_idx: usize,
+            rt_out: []u32,
+            cb_out: [][3]f32,
+            cbm_out: []f32,
+            ca_out: [][3]f32,
+            fr_out: [][3][3]f32,
+            ft_out: [][3]f32,
+            fm_out: []f32,
+        ) bool {
+            const comp = parsed_s.atoms[rstart].compId();
+            if (sio.res3ToAa1(comp)) |aa1| {
+                rt_out[t_idx] = aaCharToBoltzToken(aa1);
+            } else if (sio.compToRna1(comp)) |r1| {
+                rt_out[t_idx] = naCharToBoltzToken(r1, false);
+            } else if (sio.compToDna1(comp)) |d1| {
+                rt_out[t_idx] = naCharToBoltzToken(d1, true);
+            }
+            var n_pos: ?[3]f32 = null;
+            var ca_pos: ?[3]f32 = null;
+            var c_pos: ?[3]f32 = null;
+            var cb_pos: ?[3]f32 = null;
+            for (parsed_s.atoms[rstart..rend]) |at| {
+                const an = at.atomName();
+                if (std.mem.eql(u8, an, "N")) n_pos = at.pos else if (std.mem.eql(u8, an, "CA")) ca_pos = at.pos else if (std.mem.eql(u8, an, "C")) c_pos = at.pos else if (std.mem.eql(u8, an, "CB")) cb_pos = at.pos;
+            }
+            var mapped = false;
+            if (cb_pos orelse ca_pos) |pb| {
+                cb_out[t_idx] = pb;
+                cbm_out[t_idx] = 1.0;
+                mapped = true;
+            }
+            if (ca_pos) |ca| {
+                ca_out[t_idx] = ca;
+                ft_out[t_idx] = ca;
+                if (n_pos) |np| if (c_pos) |cp| {
+                    if (buildBackboneFrame(np, ca, cp)) |rm| {
+                        fr_out[t_idx] = rm;
+                        fm_out[t_idx] = 1.0;
+                        mapped = true;
+                    }
+                };
+            }
+            return mapped;
+        }
+    }.fill;
+
+    var n_mapped: usize = 0;
+
+    // Group template polymer residues (optionally filtered by template_chain_id)
+    const filter_cid: ?u8 = if (template_chain_id) |tc| (if (tc.len > 0) tc[0] else null) else null;
+    const TplRes = struct { start: usize, end: usize, aa1: u8 };
+    var tpl_res: std.ArrayList(TplRes) = .empty;
+    defer tpl_res.deinit(allocator);
+    {
+        var ai: usize = 0;
+        while (ai < parsed.atoms.len) {
+            const a = parsed.atoms[ai];
+            if (a.is_het or (filter_cid != null and a.chain_id != filter_cid.?)) {
+                ai += 1;
+                continue;
+            }
+            const rstart = ai;
+            const rseq = a.resseq;
+            const ins = a.ins_code;
+            const cid = a.chain_id;
+            ai += 1;
+            while (ai < parsed.atoms.len) : (ai += 1) {
+                const b = parsed.atoms[ai];
+                if (b.is_het or b.chain_id != cid or b.resseq != rseq or b.ins_code != ins) break;
+            }
+            const aa1 = sio.res3ToAa1(a.compId()) orelse 'X';
+            try tpl_res.append(allocator, .{ .start = rstart, .end = ai, .aa1 = aa1 });
+        }
+    }
+
+    if (target_chain_idx != null and query_indices.len > 0 and query_indices.len == template_indices.len) {
+        const target_asym: u32 = @intCast(target_chain_idx.?);
+        var chain_toks: std.ArrayList(usize) = .empty;
+        defer chain_toks.deinit(allocator);
+        for (0..T) |t| {
+            if (inp.asym_id[t] == target_asym) try chain_toks.append(allocator, t);
+        }
+        for (query_indices, template_indices) |qi, ti| {
+            if (qi < chain_toks.items.len and ti < tpl_res.items.len) {
+                const tr = tpl_res.items[ti];
+                if (fillResidue(parsed, tr.start, tr.end, chain_toks.items[qi], res_type, cb_coords, cb_mask, ca_coords, frame_rot, frame_t, frame_mask)) {
+                    n_mapped += 1;
+                }
+            }
+        }
+    } else {
+        // Auto-align template onto target atoms via `sio.alignTemplateToTarget`
+        const mapping = try sio.alignTemplateToTarget(allocator, parsed, inp.atoms);
+        defer allocator.free(mapping.coords);
+        defer allocator.free(mapping.mask);
+
+        for (0..T) |t_idx| {
+            if (target_chain_idx != null and inp.asym_id[t_idx] != target_chain_idx.?) continue;
+            if (inp.mol_type[t_idx] != @backingInt(ChainKind.protein)) continue;
+            const rep_a: usize = inp.token_to_rep_atom[t_idx];
+            const ca_a: usize = inp.frames_idx[t_idx][1];
+            const n_a: usize = inp.frames_idx[t_idx][0];
+            const c_a: usize = inp.frames_idx[t_idx][2];
+            res_type[t_idx] = inp.token_res_type[t_idx];
+            if (rep_a < inp.atoms.len and mapping.mask[rep_a]) {
+                cb_coords[t_idx] = .{ mapping.coords[rep_a * 3 + 0], mapping.coords[rep_a * 3 + 1], mapping.coords[rep_a * 3 + 2] };
+                cb_mask[t_idx] = 1.0;
+                n_mapped += 1;
+            }
+            if (ca_a < inp.atoms.len and mapping.mask[ca_a]) {
+                const ca = [3]f32{ mapping.coords[ca_a * 3 + 0], mapping.coords[ca_a * 3 + 1], mapping.coords[ca_a * 3 + 2] };
+                ca_coords[t_idx] = ca;
+                frame_t[t_idx] = ca;
+                if (n_a < inp.atoms.len and c_a < inp.atoms.len and mapping.mask[n_a] and mapping.mask[c_a]) {
+                    const np = [3]f32{ mapping.coords[n_a * 3 + 0], mapping.coords[n_a * 3 + 1], mapping.coords[n_a * 3 + 2] };
+                    const cp = [3]f32{ mapping.coords[c_a * 3 + 0], mapping.coords[c_a * 3 + 1], mapping.coords[c_a * 3 + 2] };
+                    if (buildBackboneFrame(np, ca, cp)) |rm| {
+                        frame_rot[t_idx] = rm;
+                        frame_mask[t_idx] = 1.0;
+                    }
+                }
+            }
+        }
+    }
+
+    return .{
+        .allocator = allocator,
+        .n_tokens = @intCast(T),
+        .res_type = res_type,
+        .cb_coords = cb_coords,
+        .cb_mask = cb_mask,
+        .ca_coords = ca_coords,
+        .frame_rot = frame_rot,
+        .frame_t = frame_t,
+        .frame_mask = frame_mask,
+        .visibility_ids = visibility_ids,
+        .n_mapped_residues = n_mapped,
+    };
+}
+
+/// Official Boltz-2 `TemplateV2Module` (`boltz/model/modules/trunkv2.py:361-510`).
+const TemplateV2Module = struct {
+    z_norm: pf.LayerNorm, // [128]
+    v_norm: pf.LayerNorm, // [64]
+    z_proj: gpu.Linear, // [64, 128]
+    a_proj: gpu.Linear, // [64, 109]
+    u_proj: gpu.Linear, // [128, 64]
+    layers: [2]pf.PairformerNoSeqLayer, // C=64
+
+    const c_tpl: u32 = 64;
+    const feat_dim: usize = 109; // 38 dgram + 1 cb_mask + 3 unit_vec + 1 frame_mask + 33 rt_i + 33 rt_j
+    const num_bins: usize = 38;
+    const min_dist: f32 = 3.25;
+    const max_dist: f32 = 50.75;
+
+    fn load(eng: *gpu.Engine, store: *const st.Store, prefer_bf16: bool) !?TemplateV2Module {
+        if (store.get("template_module.a_proj.weight") == null) return null;
+        const z_norm = try pf.LayerNorm.load(eng, store, "template_module.z_norm", true, true);
+        errdefer z_norm.deinit();
+        const v_norm = try pf.LayerNorm.load(eng, store, "template_module.v_norm", true, true);
+        errdefer v_norm.deinit();
+        const z_proj = try eng.loadLinear(store, "template_module.z_proj", false, prefer_bf16);
+        errdefer z_proj.deinit();
+        const a_proj = try eng.loadLinear(store, "template_module.a_proj", false, prefer_bf16);
+        errdefer a_proj.deinit();
+        const u_proj = try eng.loadLinear(store, "template_module.u_proj", false, prefer_bf16);
+        errdefer u_proj.deinit();
+        const l0 = try pf.PairformerNoSeqLayer.load(eng, store, "template_module.pairformer.layers.0", prefer_bf16);
+        errdefer l0.deinit();
+        const l1 = try pf.PairformerNoSeqLayer.load(eng, store, "template_module.pairformer.layers.1", prefer_bf16);
+        return .{
+            .z_norm = z_norm,
+            .v_norm = v_norm,
+            .z_proj = z_proj,
+            .a_proj = a_proj,
+            .u_proj = u_proj,
+            .layers = .{ l0, l1 },
+        };
+    }
+
+    fn deinit(self: TemplateV2Module) void {
+        self.z_norm.deinit();
+        self.v_norm.deinit();
+        self.z_proj.deinit();
+        self.a_proj.deinit();
+        self.u_proj.deinit();
+        self.layers[0].deinit();
+        self.layers[1].deinit();
+    }
+
+    fn forwardAdd(
+        self: TemplateV2Module,
+        eng: *gpu.Engine,
+        z_trunk: metal.Buffer, // [T*T, 128] updated in place
+        templates: []const Boltz2Template,
+        T: u32,
+        z_norm_128: metal.Buffer, // scratch [T*T, 128]
+    ) !void {
+        if (templates.len == 0) return;
+        var valid_count: usize = 0;
+        for (templates) |tpl| {
+            if (tpl.n_mapped_residues > 0 and tpl.n_tokens == T) valid_count += 1;
+        }
+        if (valid_count == 0) return;
+
+        const TT: usize = @as(usize, T) * T;
+        const a_buf = try eng.allocF32(TT * feat_dim);
+        defer a_buf.deinit();
+        const z_base = try eng.allocF32(TT * c_tpl);
+        defer z_base.deinit();
+        const v_buf = try eng.allocF32(TT * c_tpl);
+        defer v_buf.deinit();
+        const v_acc = try eng.allocF32(TT * c_tpl);
+        defer v_acc.deinit();
+        const u_buf = try eng.allocF32(TT * token_z);
+        defer u_buf.deinit();
+        var tpl_sc = try pf.Scratch.init(eng, T, c_tpl, c_tpl, 1, 4, 32);
+        defer tpl_sc.deinit();
+
+        @memset(v_acc.slice(f32)[0 .. TT * c_tpl], 0.0);
+
+        // Precompute z_base = z_proj(z_norm(z_trunk))
+        {
+            const cb = try eng.dev.commandBuffer(&eng.diag);
+            const enc = try cb.encoder(&eng.diag);
+            self.z_norm.forward(eng, &enc, z_trunk, z_norm_128, @intCast(TT), token_z);
+            eng.linear(&enc, z_norm_128, self.z_proj, z_base, @intCast(TT));
+            enc.end();
+            cb.commit();
+            try cb.wait(&eng.diag);
+        }
+
+        // Boundaries: linspace(3.25, 50.75, 37)
+        var boundaries: [num_bins - 1]f32 = undefined;
+        for (0..(num_bins - 1)) |bi| {
+            boundaries[bi] = min_dist + (max_dist - min_dist) * (@as(f32, @floatFromInt(bi)) / @as(f32, @floatFromInt(num_bins - 2)));
+        }
+
+        for (templates) |tpl| {
+            if (tpl.n_mapped_residues == 0 or tpl.n_tokens != T) continue;
+            const a_s = a_buf.slice(f32)[0 .. TT * feat_dim];
+            @memset(a_s, 0.0);
+            for (0..T) |i| {
+                const ri = tpl.res_type[i];
+                const cb_i = tpl.cb_coords[i];
+                const cbm_i = tpl.cb_mask[i];
+                const rm_i = tpl.frame_rot[i];
+                const ft_i = tpl.frame_t[i];
+                const fm_i = tpl.frame_mask[i];
+                const vis_i = tpl.visibility_ids[i];
+                for (0..T) |j| {
+                    const base = (i * T + j) * feat_dim;
+                    const same_vis = (vis_i == tpl.visibility_ids[j]);
+                    if (same_vis) {
+                        const cb_j = tpl.cb_coords[j];
+                        const dx = cb_i[0] - cb_j[0];
+                        const dy = cb_i[1] - cb_j[1];
+                        const dz = cb_i[2] - cb_j[2];
+                        const dist = @sqrt(dx * dx + dy * dy + dz * dz);
+                        var bin: usize = 0;
+                        for (boundaries) |be| {
+                            if (dist > be) bin += 1;
+                        }
+                        a_s[base + bin] = 1.0;
+                        a_s[base + num_bins] = cbm_i * tpl.cb_mask[j];
+
+                        // Unit vector of ca_j in frame i: R_i^T * (ca_j - frame_t_i)
+                        const ca_j = tpl.ca_coords[j];
+                        const vx = ca_j[0] - ft_i[0];
+                        const vy = ca_j[1] - ft_i[1];
+                        const vz = ca_j[2] - ft_i[2];
+                        const lx = rm_i[0][0] * vx + rm_i[1][0] * vy + rm_i[2][0] * vz;
+                        const ly = rm_i[0][1] * vx + rm_i[1][1] * vy + rm_i[2][1] * vz;
+                        const lz = rm_i[0][2] * vx + rm_i[1][2] * vy + rm_i[2][2] * vz;
+                        const ln = @sqrt(lx * lx + ly * ly + lz * lz);
+                        if (ln > 1e-6) {
+                            a_s[base + num_bins + 1] = lx / ln;
+                            a_s[base + num_bins + 2] = ly / ln;
+                            a_s[base + num_bins + 3] = lz / ln;
+                        }
+                        a_s[base + num_bins + 4] = fm_i * tpl.frame_mask[j];
+                    }
+                    const rj = tpl.res_type[j];
+                    if (ri < num_tokens) a_s[base + num_bins + 5 + ri] = 1.0;
+                    if (rj < num_tokens) a_s[base + num_bins + 5 + num_tokens + rj] = 1.0;
+                }
+            }
+
+            const cb = try eng.dev.commandBuffer(&eng.diag);
+            const enc = try cb.encoder(&eng.diag);
+            eng.linear(&enc, a_buf, self.a_proj, v_buf, @intCast(TT));
+            eng.addScaled(&enc, v_buf, z_base, @intCast(TT * c_tpl), 1.0);
+            for (self.layers) |layer| {
+                layer.forward(eng, &enc, v_buf, T, &tpl_sc);
+            }
+            self.v_norm.forward(eng, &enc, v_buf, v_buf, @intCast(TT), c_tpl);
+            eng.addScaled(&enc, v_acc, v_buf, @intCast(TT * c_tpl), 1.0 / @as(f32, @floatFromInt(valid_count)));
+            enc.end();
+            cb.commit();
+            try cb.wait(&eng.diag);
+        }
+
+        // u = u_proj(relu(mean_v)); z_trunk += u
+        const cb = try eng.dev.commandBuffer(&eng.diag);
+        const enc = try cb.encoder(&eng.diag);
+        eng.reluInplace(&enc, v_acc, @intCast(TT * c_tpl));
+        eng.linear(&enc, v_acc, self.u_proj, u_buf, @intCast(TT));
+        eng.addScaled(&enc, z_trunk, u_buf, @intCast(TT * token_z), 1.0);
+        enc.end();
+        cb.commit();
+        try cb.wait(&eng.diag);
+    }
+};
+
 pub const Boltz2Input = struct {
     allocator: Allocator,
     n_chains: u32,
@@ -726,10 +1137,13 @@ pub const Boltz2Input = struct {
     // Optional native Boltz-2 ContactConditioning (pocket & contact constraints)
     contact_cat: ?[]u8 = null, // [T*T]: 0=UNSPECIFIED, 1=UNSELECTED, 2=POCKET>BINDER, 3=BINDER>POCKET, 4=CONTACT
     contact_thresh: ?[]f32 = null, // [T*T]: max_distance in Angstroms
+    // Optional native Boltz-2 cyclic peptide conditioning (`cyclic_period` [T])
+    cyclic_period: ?[]f32 = null,
 
     pub fn deinit(self: *Boltz2Input) void {
         if (self.contact_cat) |cc| self.allocator.free(cc);
         if (self.contact_thresh) |ct| self.allocator.free(ct);
+        if (self.cyclic_period) |cp| self.allocator.free(cp);
         self.allocator.free(self.residue_index);
         self.allocator.free(self.asym_id);
         self.allocator.free(self.entity_id);
@@ -953,21 +1367,35 @@ pub const Boltz2Input = struct {
             prof_aff[ti * (num_tokens + 1) + tok] = 1.0;
         }
 
-        // Fill per-chain unpaired rows
+        // Fill per-chain unpaired rows round-robin across chains so later chains are never starved
+        var next_ri = try allocator.alloc(usize, cm.len);
+        defer allocator.free(next_ri);
+        @memset(next_ri, 1);
+
         var row_cur: usize = 1;
-        for (cm, 0..) |om, ci| {
-            const m = om orelse continue;
-            var ri: usize = 1;
-            while (ri < m.rows.len and row_cur < S) : (ri += 1) {
+        while (row_cur < S) {
+            var progressed = false;
+            for (cm, 0..) |om, ci| {
+                if (row_cur >= S) break;
+                const m = om orelse continue;
+                const ri = next_ri[ci];
+                if (ri >= m.rows.len) continue;
+                next_ri[ci] = ri + 1;
+                progressed = true;
+
                 const row = m.rows[ri];
                 const dels = if (ri < m.deletions.len) m.deletions[ri] else null;
                 for (0..T) |ti| {
                     var tok: u32 = 1; // gap '-'
                     var d_cnt: f32 = 0.0;
-                    if (inp.asym_id[ti] == ci and inp.mol_type[ti] == @backingInt(ChainKind.protein)) {
+                    const mt = inp.mol_type[ti];
+                    if (inp.asym_id[ti] == ci and (mt == @backingInt(ChainKind.protein) or mt == @backingInt(ChainKind.rna))) {
                         const lpos = inp.residue_index[ti];
                         if (lpos < row.len) {
-                            tok = aaCharToBoltzToken(row[lpos]);
+                            tok = if (mt == @backingInt(ChainKind.protein))
+                                aaCharToBoltzToken(row[lpos])
+                            else
+                                naCharToBoltzToken(row[lpos], false);
                             if (dels) |ds| if (lpos < ds.len) {
                                 d_cnt = @floatFromInt(ds[lpos]);
                             };
@@ -983,6 +1411,7 @@ pub const Boltz2Input = struct {
                 }
                 row_cur += 1;
             }
+            if (!progressed) break;
         }
         const eff_s: u32 = @intCast(row_cur);
         const inv_s: f32 = 1.0 / @as(f32, @floatFromInt(eff_s));
@@ -1002,6 +1431,56 @@ pub const Boltz2Input = struct {
         inp.msa_mask_buf = new_mm;
         inp.n_msa = eff_s;
         return inp;
+    }
+
+    /// Enable native Boltz-2 `cyclic_period` conditioning and cyclic relative residue encoding
+    /// (`boltz/model/modules/encodersv2.py:64-70`) for the specified chain indices.
+    pub fn setCyclicChains(self: *Boltz2Input, cyclic_chains: []const u32) !void {
+        if (cyclic_chains.len == 0) return;
+        const T: usize = self.n_tokens;
+        const cp = if (self.cyclic_period) |old| old else blk: {
+            const buf = try self.allocator.alloc(f32, T);
+            self.cyclic_period = buf;
+            break :blk buf;
+        };
+        @memset(cp, 0.0);
+
+        // Compute per-chain token counts
+        const ch_lens = try self.allocator.alloc(u32, self.n_chains);
+        defer self.allocator.free(ch_lens);
+        @memset(ch_lens, 0);
+        for (self.asym_id) |aid| {
+            if (aid < ch_lens.len) ch_lens[aid] += 1;
+        }
+        var any_cyc = false;
+        for (0..T) |ti| {
+            const aid = self.asym_id[ti];
+            for (cyclic_chains) |cc| {
+                if (aid == cc and aid < ch_lens.len and ch_lens[aid] > 1) {
+                    cp[ti] = @floatFromInt(ch_lens[aid]);
+                    any_cyc = true;
+                    break;
+                }
+            }
+        }
+        if (!any_cyc) return;
+
+        // Recompute d_residue one-hot slice (cols 0..65) in rel_pos_feats_buf with cyclic wrap
+        const rpf = self.rel_pos_feats_buf.slice(f32);
+        for (0..T) |i| {
+            const pi = cp[i];
+            for (0..T) |j| {
+                const base = (i * T + j) * 139;
+                if (self.asym_id[i] != self.asym_id[j]) continue;
+                var d_res_f: f32 = @floatFromInt(@as(i64, self.residue_index[i]) - @as(i64, self.residue_index[j]));
+                if (pi > 0.0) {
+                    d_res_f = d_res_f - pi * @round(d_res_f / pi);
+                }
+                const d_bin: usize = @intCast(std.math.clamp(@as(i64, @intFromFloat(@round(d_res_f))) + 32, 0, 64));
+                @memset(rpf[base .. base + 66], 0.0);
+                rpf[base + d_bin] = 1.0;
+            }
+        }
     }
 
     /// Inject symmetric covalent bonds (e.g. disulfide, covalent ligand, cyclic peptide)
@@ -1045,7 +1524,7 @@ pub const Boltz2Input = struct {
                 .protein => |seq| {
                     if (c_idx == 0) first_protein_len = seq.len;
                     for (seq) |ch| {
-                        const tmpl = aa.lookup(ch) orelse return error.UnknownAminoAcid;
+                        const tmpl = aa.lookupOrUnk(ch) orelse return error.UnknownAminoAcid;
                         const keep = if (keep_token_mask) |km| km[full_total_tokens] else true;
                         full_total_tokens += 1;
                         if (keep) {
@@ -1222,7 +1701,7 @@ pub const Boltz2Input = struct {
             switch (ch_in) {
                 .protein => |seq| {
                     for (seq, 0..) |ch, r_idx| {
-                        const tmpl = aa.lookup(ch).?;
+                        const tmpl = aa.lookupOrUnk(ch).?;
                         const keep = if (keep_token_mask) |km| km[orig_t_idx] else true;
                         const cur_orig_t = orig_t_idx;
                         orig_t_idx += 1;
@@ -1598,6 +2077,16 @@ fn aaCharToBoltzToken(ch: u8) u32 {
     return 22; // UNK
 }
 
+fn naCharToBoltzToken(ch: u8, is_dna: bool) u32 {
+    if (ch == '-') return 1;
+    if (is_dna) {
+        if (na.getDna(ch)) |t| return t.token_id;
+        return 32; // DN
+    }
+    if (na.getRna(ch)) |t| return t.token_id;
+    return 27; // N
+}
+
 // ============================================================================
 // Full Boltz-2 Model Weights & Forward Passes
 // ============================================================================
@@ -1636,6 +2125,8 @@ pub const Boltz2 = struct {
     res_type_encoding: gpu.Linear, // [384, 33]
     msa_profile_encoding: gpu.Linear, // [384, 34]
     in_const_s_table: metal.Buffer, // [4, 384] = method[1] + modified[0] + mol_type[0..3]
+    cyclic_cond_lin: ?gpu.Linear = null, // [384, 1] input_embedder.cyclic_conditioning_init
+    template_module: ?TemplateV2Module = null,
 
     // 2. Trunk init & recycle
     s_init_lin: gpu.Linear,
@@ -1730,7 +2221,16 @@ pub const Boltz2 = struct {
         }
         const in_atom_to_token = try eng.loadLinear(store, "input_embedder.atom_attention_encoder.atom_to_token_trans.0", false, prefer_bf16);
         const res_type_encoding = try eng.loadLinear(store, "input_embedder.res_type_encoding", false, prefer_bf16);
+        errdefer res_type_encoding.deinit();
         const msa_profile_encoding = try eng.loadLinear(store, "input_embedder.msa_profile_encoding", false, prefer_bf16);
+        errdefer msa_profile_encoding.deinit();
+        const cyclic_cond_lin: ?gpu.Linear = if (store.get("input_embedder.cyclic_conditioning_init.weight") != null)
+            try eng.loadLinear(store, "input_embedder.cyclic_conditioning_init", false, false)
+        else
+            null;
+        errdefer if (cyclic_cond_lin) |cl| cl.deinit();
+        const template_module = try TemplateV2Module.load(eng, store, prefer_bf16);
+        errdefer if (template_module) |tm| tm.deinit();
 
         // Pre-sum constant conditioning vectors per mol_type (0=PROTEIN, 1=DNA, 2=RNA, 3=NONPOLYMER)
         const in_const_s_table = try eng.allocF32(4 * token_s);
@@ -1887,6 +2387,8 @@ pub const Boltz2 = struct {
             .res_type_encoding = res_type_encoding,
             .msa_profile_encoding = msa_profile_encoding,
             .in_const_s_table = in_const_s_table,
+            .cyclic_cond_lin = cyclic_cond_lin,
+            .template_module = template_module,
             .s_init_lin = s_init_lin,
             .z_init_1 = z_init_1,
             .z_init_2 = z_init_2,
@@ -1963,6 +2465,8 @@ pub const Boltz2 = struct {
         self.res_type_encoding.deinit();
         self.msa_profile_encoding.deinit();
         self.in_const_s_table.deinit();
+        if (self.cyclic_cond_lin) |cl| cl.deinit();
+        if (self.template_module) |tm| tm.deinit();
         self.s_init_lin.deinit();
         self.z_init_1.deinit();
         self.z_init_2.deinit();
@@ -2146,6 +2650,17 @@ pub const Boltz2 = struct {
         const prof_buf = if (use_affinity_profile) inp.msa_profile_aff_buf else inp.msa_profile_buf;
         eng.gemmNT(&enc, prof_buf, self.msa_profile_encoding.w, null, s_inputs, T, token_s, num_tokens + 1, true);
         eng.gatherAddMasked(&enc, s_inputs, self.in_const_s_table, inp.mol_type_buf, inp.token_ones_buf, T, token_s);
+        var cyc_buf_opt: ?metal.Buffer = null;
+        defer if (cyc_buf_opt) |cbuf| cbuf.deinit();
+        if (self.cyclic_cond_lin) |cl| {
+            if (inp.cyclic_period) |cp| {
+                const cbuf = try eng.allocF32(T);
+                const cs = cbuf.slice(f32);
+                for (0..T) |ti| cs[ti] = std.math.clamp(cp[ti], 0.0, 1.0);
+                cyc_buf_opt = cbuf;
+                eng.gemmNT(&enc, cbuf, cl.w, null, s_inputs, T, token_s, 1, true);
+            }
+        }
 
         enc.end();
         cb.commit();
@@ -2153,8 +2668,18 @@ pub const Boltz2 = struct {
         return s_inputs;
     }
 
-    /// Run InputEmbedder + Recycling Trunk (MSAModule + 64-block Pairformer) + Distogram.
+    /// Run InputEmbedder + Recycling Trunk (TemplateV2Module + MSAModule + 64-block Pairformer) + Distogram.
     pub fn runTrunk(self: *const Boltz2, eng: *gpu.Engine, inp: *const Boltz2Input, recycles: u32) !TrunkOutput {
+        return self.runTrunkWithTemplates(eng, inp, recycles, &.{});
+    }
+
+    pub fn runTrunkWithTemplates(
+        self: *const Boltz2,
+        eng: *gpu.Engine,
+        inp: *const Boltz2Input,
+        recycles: u32,
+        templates: []const Boltz2Template,
+    ) !TrunkOutput {
         const T = inp.n_tokens;
         const TT = T * T;
         const N_pad = inp.n_atoms_pad;
@@ -2239,6 +2764,17 @@ pub const Boltz2 = struct {
             eng.gemmNT(&enc, inp.res_type_oh_buf, self.res_type_encoding.w, null, s_inputs, T, token_s, num_tokens, true);
             eng.gemmNT(&enc, inp.msa_profile_buf, self.msa_profile_encoding.w, null, s_inputs, T, token_s, num_tokens + 1, true);
             eng.gatherAddMasked(&enc, s_inputs, self.in_const_s_table, inp.mol_type_buf, inp.token_ones_buf, T, token_s);
+            var cyc_buf_opt: ?metal.Buffer = null;
+            defer if (cyc_buf_opt) |cbuf| cbuf.deinit();
+            if (self.cyclic_cond_lin) |cl| {
+                if (inp.cyclic_period) |cp| {
+                    const cbuf = try eng.allocF32(T);
+                    const cs = cbuf.slice(f32);
+                    for (0..T) |ti| cs[ti] = std.math.clamp(cp[ti], 0.0, 1.0);
+                    cyc_buf_opt = cbuf;
+                    eng.gemmNT(&enc, cbuf, cl.w, null, s_inputs, T, token_s, 1, true);
+                }
+            }
 
             eng.linear(&enc, s_inputs, self.s_init_lin, s_init, T);
             eng.linear(&enc, inp.rel_pos_feats_buf, self.rel_pos_lin, rel_pos_enc, TT);
@@ -2353,6 +2889,13 @@ pub const Boltz2 = struct {
                 enc.end();
                 cb.commit();
                 try cb.wait(&eng.diag);
+            }
+
+            // Optional TemplateV2Module update before pairformer (runs on recycled z_trunk)
+            if (self.template_module) |tm| {
+                if (templates.len > 0) {
+                    try tm.forwardAdd(eng, z_trunk, templates, T, pf_sc.z_norm);
+                }
             }
 
             // 64 Pairformer blocks (chunk command buffers by 8 blocks to stay responsive on large T)
@@ -2825,6 +3368,8 @@ pub const Boltz2 = struct {
                 lrd_state.resetFixed(coords[0..N_real3]);
 
                 for (0..plan.opts.lrd_steps) |step| {
+                    const step_pool = metal.AutoreleasePool.push();
+                    defer step_pool.pop();
                     const sigma_tm = lrd_sigmas[step];
                     const sigma_t = lrd_sigmas[step + 1];
                     const gamma: f32 = if (sigma_t > gamma_min) gamma_0 else 0.0;
@@ -2836,6 +3381,9 @@ pub const Boltz2 = struct {
                     try self.denoiseStep(eng, inp, dc, &dsc, noisy, t_hat, denoised);
                     if (guidance.rgi) |re| {
                         try re.minimize(denoised[0..N_real3], t_hat);
+                    }
+                    if (guidance.sym_glue) |sg| {
+                        try sg.project(denoised[0..N_real3], t_hat);
                     }
                     lrd_state.syncRigidAlign(noisy[0..N_real3], denoised[0..N_real3]);
 
@@ -3137,7 +3685,7 @@ pub const Boltz2 = struct {
         const gpde: f32 = if (pde_den > 0.0) @floatCast(pde_num / pde_den) else 0.0;
 
         // Boltz-2 confidence_score = (4 * complex_plddt + (iptm if multi else ptm)) / 5
-        const tm_term = if (has_multi_chain) iptm else ptm;
+        const tm_term = if (has_multi_chain and iptm > 0.0) iptm else ptm;
         const ranking: f32 = @floatCast((4.0 * (@as(f64, mean_plddt) / 100.0) + tm_term) / 5.0);
 
         // Compute Dunbrack ipSAE / pDockQ / pDockQ2 / LIS from expected PAE matrix when multi-chain

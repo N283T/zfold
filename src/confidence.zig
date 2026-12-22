@@ -124,6 +124,7 @@ pub const ConfidenceMetrics = struct {
     pdockq2: f32 = 0.0,
     lis: f32 = 0.0,
     gpde: f32,
+    fraction_disordered: f32 = 0.0,
     has_clash: bool,
     ranking_score: f32,
 
@@ -357,11 +358,12 @@ pub const ConfidenceHead = struct {
         const D = self.hidden_size;
         const C = self.pair_rank;
         const H = self.num_heads;
-        const TT: u32 = T * T;
+        const TT: u32 = @intCast(@as(usize, T) * T);
+        const TT_u: usize = @as(usize, T) * T;
         const n_dist_bins: u32 = @intCast(self.distance_bins.len + 1);
 
         // 1. Compute distance_bin_idx [T, T] on CPU from representative atom coords (in Angstrom)
-        const dist_bin_buf = try eng.allocU32(TT);
+        const dist_bin_buf = try eng.allocU32(TT_u);
         defer dist_bin_buf.deinit();
         {
             const bins_dst = dist_bin_buf.slice(u32);
@@ -581,6 +583,7 @@ pub const ConfidenceHead = struct {
 
         // pTM & ipTM from pAE logits [T, T, 64] on [0, 32]
         const nb_pae: usize = self.num_pae_bins;
+        if (nb_pae > 128) return error.UnsupportedConfig;
         const ptm_norm: f64 = 1.24 * std.math.pow(f64, @floatFromInt(@max(T, 19) - 15), 1.0 / 3.0) - 1.8;
         const bw_pae: f64 = 32.0 / @as(f64, @floatFromInt(nb_pae));
         var bin_w: [128]f64 = undefined;
@@ -591,7 +594,7 @@ pub const ConfidenceHead = struct {
         }
 
         const pae_raw = pae_logits_buf.slice(f32);
-        const pae_mat: ?[]f32 = if (pf.chains.len > 1) try allocator.alloc(f32, T * T) else null;
+        const pae_mat: ?[]f32 = if (pf.chains.len > 1) try allocator.alloc(f32, TT_u) else null;
         defer if (pae_mat) |pm| allocator.free(pm);
         var bin_centers: [128]f64 = undefined;
         for (0..nb_pae) |bi| bin_centers[bi] = (@as(f64, @floatFromInt(bi)) + 0.5) * bw_pae;
@@ -754,8 +757,50 @@ pub const ConfidenceHead = struct {
             }
         }
 
+        // Approximate AF3 fraction_disordered using relative solvent exposure (Shrake-Rupley proxy on representative atoms)
+        const n_sphere: usize = 32;
+        var sphere_pts: [n_sphere][3]f32 = undefined;
+        const golden: f32 = std.math.pi * (3.0 - @sqrt(5.0));
+        for (0..n_sphere) |si| {
+            const y: f32 = 1.0 - (2.0 * @as(f32, @floatFromInt(si)) + 1.0) / @as(f32, @floatFromInt(n_sphere));
+            const r: f32 = @sqrt(@max(0.0, 1.0 - y * y));
+            const theta: f32 = golden * @as(f32, @floatFromInt(si));
+            sphere_pts[si] = .{ @cos(theta) * r, y, @sin(theta) * r };
+        }
+        const probe_r: f32 = 3.2; // effective residue Cβ+probe radius (Å)
+        const occ_r2: f32 = 5.2 * 5.2;
+        var n_disordered: usize = 0;
+        for (0..T) |i| {
+            const ri = pf.token_rep_atom_idxs[i];
+            const xi = coords[ri * 3 + 0];
+            const yi = coords[ri * 3 + 1];
+            const zi = coords[ri * 3 + 2];
+            var exposed: usize = 0;
+            for (sphere_pts) |sp| {
+                const px = xi + probe_r * sp[0];
+                const py = yi + probe_r * sp[1];
+                const pz = zi + probe_r * sp[2];
+                var blocked = false;
+                for (0..T) |j| {
+                    if (j == i) continue;
+                    const rj = pf.token_rep_atom_idxs[j];
+                    const dx = px - coords[rj * 3 + 0];
+                    const dy = py - coords[rj * 3 + 1];
+                    const dz = pz - coords[rj * 3 + 2];
+                    if (dx * dx + dy * dy + dz * dz < occ_r2) {
+                        blocked = true;
+                        break;
+                    }
+                }
+                if (!blocked) exposed += 1;
+            }
+            const rasa: f32 = @as(f32, @floatFromInt(exposed)) / @as(f32, @floatFromInt(n_sphere));
+            if (rasa > 0.583) n_disordered += 1;
+        }
+        const fraction_disordered: f32 = if (T > 0) @as(f32, @floatFromInt(n_disordered)) / @as(f32, @floatFromInt(T)) else 0.0;
+
         const base_score: f64 = if (pf.chains.len <= 1) best_ptm else 0.8 * best_iptm + 0.2 * best_ptm;
-        const ranking_score: f32 = @floatCast(base_score - (if (has_clash) @as(f64, 100.0) else 0.0));
+        const ranking_score: f32 = @floatCast(base_score + 0.5 * @as(f64, fraction_disordered) - (if (has_clash) @as(f64, 100.0) else 0.0));
 
         return .{
             .allocator = allocator,
@@ -768,6 +813,7 @@ pub const ConfidenceHead = struct {
             .pdockq2 = pdockq2_v,
             .lis = lis_v,
             .gpde = gpde,
+            .fraction_disordered = fraction_disordered,
             .has_clash = has_clash,
             .ranking_score = ranking_score,
         };

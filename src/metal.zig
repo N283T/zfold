@@ -148,8 +148,10 @@ pub const Buffer = struct {
     len: usize,
     base_off: usize = 0,
     cpu_alloc_len: usize = 0,
+    is_sub: bool = false,
 
     pub fn deinit(self: Buffer) void {
+        if (self.is_sub) return;
         if (self.obj) |o| {
             if (comptime enabled) release(o);
         } else if (self.cpu_alloc_len > 0) {
@@ -166,6 +168,7 @@ pub const Buffer = struct {
             .len = len,
             .base_off = self.base_off + byte_off,
             .cpu_alloc_len = 0,
+            .is_sub = true,
         };
     }
 

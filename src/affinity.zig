@@ -121,6 +121,7 @@ pub fn cropPocket(
         atom_num: usize,
         is_nonpolymer: bool,
         is_target_ligand: bool,
+        resolved: bool,
         center: [3]f32,
     };
 
@@ -161,7 +162,8 @@ pub fn cropPocket(
                 for (seq, 0..) |ch, r_idx| {
                     const tmpl = aa.lookup(ch) orelse return error.UnknownAminoAcid;
                     const key = makeAtomKeyParts(ch_char, @intCast(r_idx + 1), false, "CA");
-                    const coord: [3]f32 = if (atom_map.get(key)) |ai|
+                    const ai_opt = atom_map.get(key);
+                    const coord: [3]f32 = if (ai_opt) |ai|
                         .{ src_coords[@as(usize, ai) * 3 + 0], src_coords[@as(usize, ai) * 3 + 1], src_coords[@as(usize, ai) * 3 + 2] }
                     else
                         .{ 0, 0, 0 };
@@ -171,6 +173,7 @@ pub fn cropPocket(
                         .atom_num = tmpl.atoms.len,
                         .is_nonpolymer = false,
                         .is_target_ligand = false,
+                        .resolved = ai_opt != null,
                         .center = coord,
                     });
                     total_atoms += tmpl.atoms.len;
@@ -183,7 +186,8 @@ pub fn cropPocket(
                     const tmpl = (if (is_dna) na.getDna(ch) else na.getRna(ch)) orelse return error.UnknownNucleotide;
                     const center_name = tmpl.atoms[tmpl.center_idx].name;
                     const key = makeAtomKeyParts(ch_char, @intCast(r_idx + 1), false, center_name);
-                    const coord: [3]f32 = if (atom_map.get(key)) |ai|
+                    const ai_opt = atom_map.get(key);
+                    const coord: [3]f32 = if (ai_opt) |ai|
                         .{ src_coords[@as(usize, ai) * 3 + 0], src_coords[@as(usize, ai) * 3 + 1], src_coords[@as(usize, ai) * 3 + 2] }
                     else
                         .{ 0, 0, 0 };
@@ -193,6 +197,7 @@ pub fn cropPocket(
                         .atom_num = tmpl.atoms.len,
                         .is_nonpolymer = false,
                         .is_target_ligand = false,
+                        .resolved = ai_opt != null,
                         .center = coord,
                     });
                     total_atoms += tmpl.atoms.len;
@@ -216,6 +221,7 @@ pub fn cropPocket(
                         .atom_num = 1,
                         .is_nonpolymer = true,
                         .is_target_ligand = (c_idx == target_ligand_chain),
+                        .resolved = true,
                         .center = coord,
                     });
                     total_atoms += 1;
@@ -258,6 +264,10 @@ pub fn cropPocket(
     const sorted = try allocator.alloc(IdxDist, T_full);
     defer allocator.free(sorted);
     for (tokens.items, 0..) |tk, ti| {
+        if (!tk.resolved) {
+            sorted[ti] = .{ .idx = ti, .dist = std.math.inf(f32) };
+            continue;
+        }
         var best_d2: f32 = std.math.inf(f32);
         for (lig_centers.items) |lc| {
             const dx = tk.center[0] - lc[0];

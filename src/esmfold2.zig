@@ -623,7 +623,8 @@ pub const Ef2Input = struct {
         }.z;
 
         // Track entities for sym_id / entity_id
-        var ent_tags: std.ArrayList([]const u8) = .empty;
+        const EntKey = struct { kind: u8, val: []const u8 };
+        var ent_tags: std.ArrayList(EntKey) = .empty;
         defer ent_tags.deinit(allocator);
         var ent_counts: std.ArrayList(u32) = .empty;
         defer ent_counts.deinit(allocator);
@@ -634,7 +635,13 @@ pub const Ef2Input = struct {
         for (chains, 0..) |ch, ci| {
             const chain_letter: u8 = if (ci < 26) @intCast('A' + ci) else @intCast('a' + (ci - 26) % 26);
 
-            // Identify entity key
+            // Identify entity key (include chain kind so protein "A" != RNA "A" != DNA "A")
+            const ent_kind: u8 = switch (ch) {
+                .protein => 0,
+                .dna => 1,
+                .rna => 2,
+                .ligand => 3,
+            };
             const key_slice: []const u8 = switch (ch) {
                 .protein => |s| s,
                 .dna => |s| s,
@@ -645,7 +652,7 @@ pub const Ef2Input = struct {
             var sym_id: u32 = 0;
             var found_ent = false;
             for (ent_tags.items, 0..) |tag, ei| {
-                if (std.mem.eql(u8, tag, key_slice)) {
+                if (tag.kind == ent_kind and std.mem.eql(u8, tag.val, key_slice)) {
                     ent_id = @intCast(ei);
                     sym_id = ent_counts.items[ei];
                     ent_counts.items[ei] += 1;
@@ -656,7 +663,7 @@ pub const Ef2Input = struct {
             if (!found_ent) {
                 ent_id = @intCast(ent_tags.items.len);
                 sym_id = 0;
-                try ent_tags.append(allocator, key_slice);
+                try ent_tags.append(allocator, .{ .kind = ent_kind, .val = key_slice });
                 try ent_counts.append(allocator, 1);
             }
 
@@ -980,7 +987,7 @@ pub const Ef2Input = struct {
                     @intCast(std.math.clamp(@as(i32, @intCast(i)) - @as(i32, @intCast(j)) + rb, 0, 2 * rb))
                 else
                     2 * rb + 1;
-                const d_ch: usize = if (same_chain)
+                const d_ch: usize = if (!same_ent)
                     2 * cb + 1
                 else
                     @intCast(std.math.clamp(@as(i32, @intCast(sym_list.items[i])) - @as(i32, @intCast(sym_list.items[j])) + cb, 0, 2 * cb));
@@ -1934,12 +1941,13 @@ pub const Model = struct {
                 st_i.injectNoise(x_noisy, t_hat, rng);
             }
 
+            const real3 = @as(usize, inp.n_atoms_real) * 3;
             try self.denoiseStep(eng, inp, prep, x_noisy, t_hat, x_den, &sc);
             if (guidance.rgi) |re| {
-                try re.minimize(x_den, t_hat);
+                try re.minimize(x_den[0..real3], t_hat);
             }
             if (guidance.sym_glue) |sg| {
-                try sg.project(x_den, t_hat);
+                try sg.project(x_den[0..real3], t_hat);
             }
 
             if (inp_state) |*st_i| {
@@ -1982,14 +1990,19 @@ pub const Model = struct {
                     for (0..A3) |i| x_noisy[i] = x[i] + eps_std * rng.floatNorm(f32);
                     lrd_state.injectNoise(x_noisy, t_hat, rng);
 
+                    const real3 = @as(usize, inp.n_atoms_real) * 3;
                     try self.denoiseStep(eng, inp, prep, x_noisy, t_hat, x_den, &sc);
                     if (guidance.rgi) |re| {
-                        try re.minimize(x_den, t_hat);
+                        try re.minimize(x_den[0..real3], t_hat);
+                    }
+                    if (guidance.sym_glue) |sg| {
+                        try sg.project(x_den[0..real3], t_hat);
                     }
                     lrd_state.syncRigidAlign(x_noisy, x_den);
 
                     const f = step_scale * (sig_t - t_hat) / t_hat;
-                    for (0..A3) |i| x[i] = x_noisy[i] + f * (x_noisy[i] - x_den[i]);
+                    for (0..real3) |i| x[i] = x_noisy[i] + f * (x_noisy[i] - x_den[i]);
+                    for (real3..A3) |i| x[i] = 0.0;
                     lrd_state.resetFixed(x);
                 }
             }

@@ -225,8 +225,24 @@ fn parseScalar(arena: Allocator, raw: []const u8) !Value {
     if (std.mem.eql(u8, s, "false") or std.mem.eql(u8, s, "False") or std.mem.eql(u8, s, "FALSE")) {
         return .{ .bool_val = false };
     }
-    // Check flow array/object
-    if (s[0] == '[') return try parseFlowArray(arena, s);
+    // Check flow array/object (only treat as flow array if it ends with ']' and isn't a bare SMILES like `[Zn+2]` or `[C@@H](C)N`)
+    if (s[0] == '[') {
+        if (s[s.len - 1] == ']') {
+            // Try parsing as YAML flow array; fall back to literal string for single-bracket SMILES like `[Zn+2]`
+            if (parseFlowArray(arena, s)) |arr| {
+                if (arr == .array and arr.array.len == 1 and arr.array[0] == .string) {
+                    const inner = arr.array[0].string;
+                    if (std.mem.indexOfAny(u8, inner, "+-@#") != null and std.mem.indexOfScalar(u8, inner, ',') == null) {
+                        return .{ .string = try arena.dupe(u8, s) };
+                    }
+                }
+                return arr;
+            } else |_| {
+                return .{ .string = try arena.dupe(u8, s) };
+            }
+        }
+        return .{ .string = try arena.dupe(u8, s) };
+    }
     if (s[0] == '{') return try parseFlowObject(arena, s);
 
     if (std.fmt.parseInt(i64, s, 10)) |iv| {
@@ -833,9 +849,12 @@ fn decodeRootValue(arena: Allocator, io: ?std.Io, root_val: Value, is_json: bool
                         if (vp.asString()) |ps| {
                             if (ps.len > 0) msa_path = try resolvePath(arena, io, base_dir, ps);
                         }
-                    } else if (pv.get("pairedMsaPath")) |vp| {
-                        if (vp.asString()) |ps| {
-                            if (ps.len > 0) msa_path = try resolvePath(arena, io, base_dir, ps);
+                    }
+                    if (msa_path == null) {
+                        if (pv.get("pairedMsaPath")) |vp| {
+                            if (vp.asString()) |ps| {
+                                if (ps.len > 0) msa_path = try resolvePath(arena, io, base_dir, ps);
+                            }
                         }
                     }
                 }

@@ -669,7 +669,9 @@ pub const Model = struct {
                 @memcpy(row[0..37], pf.res_feat[t * 37 ..][0..37]);
                 @memcpy(row[37 .. 37 + e1.hidden_size], e1_mix[t * e1.hidden_size ..][0..e1.hidden_size]);
                 @memcpy(row[37 + e1.hidden_size .. 37 + e1.hidden_size + esmc.d_model], esmc_mix[t * esmc.d_model ..][0..esmc.d_model]);
-                // tail 260 (token_bonds_laplacian 256 + token_chiral_feats 4) stay 0.0
+                if (res_in_dim >= 4137) row[res_in_dim - 4] = 1.0;
+                // tail 260 (token_bonds_laplacian 256 + token_chiral_feats 4): set no_chiral = 1.0
+                if (res_in_dim >= 4137) row[res_in_dim - 4] = 1.0;
             }
         }
 
@@ -1258,6 +1260,7 @@ pub const Model = struct {
                 @memcpy(row[0..37], pf.res_feat[t * 37 ..][0..37]);
                 @memcpy(row[37 .. 37 + e1.hidden_size], e1_mix[t * e1.hidden_size ..][0..e1.hidden_size]);
                 @memcpy(row[37 + e1.hidden_size .. 37 + e1.hidden_size + esmc.d_model], esmc_mix[t * esmc.d_model ..][0..esmc.d_model]);
+                if (res_in_dim >= 4137) row[res_in_dim - 4] = 1.0;
             }
         }
 
@@ -1405,10 +1408,26 @@ pub const Model = struct {
         var done: usize = 0;
         errdefer for (flow_latents[0..done]) |fl| allocator.free(fl);
 
-        const n3 = @as(usize, N) * 3;
         for (coords_list, 0..) |coords, si| {
             const y_dst = y_pos_buf.slice(f32);
-            for (0..n3) |k| y_dst[k] = coords[k] / feat.coord_scale;
+            // Subtract centroid before scaling by feat.coord_scale to match centered training coords
+            var cx: f64 = 0.0;
+            var cy: f64 = 0.0;
+            var cz: f64 = 0.0;
+            for (0..N) |ai| {
+                cx += coords[ai * 3 + 0];
+                cy += coords[ai * 3 + 1];
+                cz += coords[ai * 3 + 2];
+            }
+            const inv_n: f64 = 1.0 / @as(f64, @floatFromInt(@max(N, 1)));
+            const mx: f32 = @floatCast(cx * inv_n);
+            const my: f32 = @floatCast(cy * inv_n);
+            const mz: f32 = @floatCast(cz * inv_n);
+            for (0..N) |ai| {
+                y_dst[ai * 3 + 0] = (coords[ai * 3 + 0] - mx) / feat.coord_scale;
+                y_dst[ai * 3 + 1] = (coords[ai * 3 + 1] - my) / feat.coord_scale;
+                y_dst[ai * 3 + 2] = (coords[ai * 3 + 2] - mz) / feat.coord_scale;
+            }
 
             const cb = try eng.dev.commandBuffer(&eng.diag);
             const enc = try cb.encoder(&eng.diag);
