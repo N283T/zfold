@@ -212,70 +212,150 @@ pub const Store = struct {
         return data[info.offset .. info.offset + info.len];
     }
 
-    /// Copy tensor into `dst` as f32 (converting from BF16 or F16 if needed).
+    fn runParallel(n: usize, comptime Ctx: type, ctx: Ctx, comptime worker: fn (Ctx, usize, usize) void) void {
+        const min_chunk: usize = 262_144;
+        if (n < min_chunk * 2) {
+            worker(ctx, 0, n);
+            return;
+        }
+        const max_threads: usize = 8;
+        const n_threads = @min(max_threads, n / min_chunk);
+        const chunk = ((n + n_threads - 1) / n_threads + 7) & ~@as(usize, 7);
+        var threads: [max_threads - 1]std.Thread = undefined;
+        var spawned: usize = 0;
+        for (1..n_threads) |t| {
+            const start = t * chunk;
+            if (start >= n) break;
+            const end = @min(start + chunk, n);
+            if (std.Thread.spawn(.{}, worker, .{ ctx, start, end })) |th| {
+                threads[spawned] = th;
+                spawned += 1;
+            } else |_| {
+                worker(ctx, start, end);
+            }
+        }
+        worker(ctx, 0, @min(chunk, n));
+        for (threads[0..spawned]) |th| {
+            th.join();
+        }
+    }
+
+    /// Copy tensor into `dst` as f32 (converting from BF16 or F16 if needed, SIMD + multi-threaded).
     pub fn copyAsF32(self: *const Store, name: []const u8, dst: []f32) !void {
         const info = self.tensors.get(name) orelse return error.MissingTensor;
         const n = info.numel();
         if (dst.len != n) return error.ShapeMismatch;
         const raw = self.rawBytes(info);
+        const Ctx = struct { raw: []const u8, dst: []f32 };
+        const ctx: Ctx = .{ .raw = raw, .dst = dst };
         switch (info.dtype) {
             .f32 => {
-                @memcpy(std.mem.sliceAsBytes(dst), raw);
+                runParallel(n, Ctx, ctx, struct {
+                    fn work(c: Ctx, s: usize, e: usize) void {
+                        @memcpy(std.mem.sliceAsBytes(c.dst[s..e]), c.raw[s * 4 .. e * 4]);
+                    }
+                }.work);
             },
             .bf16 => {
-                for (dst, 0..) |*d, i| {
-                    const bits: u32 = @as(u32, std.mem.readInt(u16, raw[i * 2 ..][0..2], .little)) << 16;
-                    d.* = @bitCast(bits);
-                }
+                runParallel(n, Ctx, ctx, struct {
+                    fn work(c: Ctx, s: usize, e: usize) void {
+                        var i = s;
+                        while (i + 8 <= e) : (i += 8) {
+                            var v16: @Vector(8, u16) = undefined;
+                            @memcpy(std.mem.asBytes(&v16), c.raw[i * 2 ..][0..16]);
+                            const v32: @Vector(8, u32) = @as(@Vector(8, u32), v16) << @splat(16);
+                            const vf: @Vector(8, f32) = @bitCast(v32);
+                            c.dst[i..][0..8].* = vf;
+                        }
+                        while (i < e) : (i += 1) {
+                            const bits: u32 = @as(u32, std.mem.readInt(u16, c.raw[i * 2 ..][0..2], .little)) << 16;
+                            c.dst[i] = @bitCast(bits);
+                        }
+                    }
+                }.work);
             },
             .f16 => {
-                for (dst, 0..) |*d, i| {
-                    const h: f16 = @bitCast(std.mem.readInt(u16, raw[i * 2 ..][0..2], .little));
-                    d.* = @floatCast(h);
-                }
+                runParallel(n, Ctx, ctx, struct {
+                    fn work(c: Ctx, s: usize, e: usize) void {
+                        var i = s;
+                        while (i + 8 <= e) : (i += 8) {
+                            var vh: @Vector(8, f16) = undefined;
+                            @memcpy(std.mem.asBytes(&vh), c.raw[i * 2 ..][0..16]);
+                            const vf: @Vector(8, f32) = @floatCast(vh);
+                            c.dst[i..][0..8].* = vf;
+                        }
+                        while (i < e) : (i += 1) {
+                            const h: f16 = @bitCast(std.mem.readInt(u16, c.raw[i * 2 ..][0..2], .little));
+                            c.dst[i] = @floatCast(h);
+                        }
+                    }
+                }.work);
             },
             else => return error.UnsupportedDType,
         }
     }
 
-    /// Copy tensor into `dst` as raw BF16 u16 words (converting from F32 with round-to-nearest-even if needed).
+    /// Copy tensor into `dst` as raw BF16 u16 words (converting from F32/F16 with round-to-nearest-even, SIMD + multi-threaded).
     pub fn copyAsBf16(self: *const Store, name: []const u8, dst: []u16) !void {
         const info = self.tensors.get(name) orelse return error.MissingTensor;
         const n = info.numel();
         if (dst.len != n) return error.ShapeMismatch;
         const raw = self.rawBytes(info);
+        const Ctx = struct { raw: []const u8, dst: []u16 };
+        const ctx: Ctx = .{ .raw = raw, .dst = dst };
         switch (info.dtype) {
             .bf16 => {
-                @memcpy(std.mem.sliceAsBytes(dst), raw);
+                runParallel(n, Ctx, ctx, struct {
+                    fn work(c: Ctx, s: usize, e: usize) void {
+                        @memcpy(std.mem.sliceAsBytes(c.dst[s..e]), c.raw[s * 2 .. e * 2]);
+                    }
+                }.work);
             },
             .f32 => {
-                var i: usize = 0;
-                while (i + 8 <= n) : (i += 8) {
-                    var v: @Vector(8, u32) = undefined;
-                    inline for (0..8) |lane| {
-                        v[lane] = std.mem.readInt(u32, raw[(i + lane) * 4 ..][0..4], .little);
+                runParallel(n, Ctx, ctx, struct {
+                    fn work(c: Ctx, s: usize, e: usize) void {
+                        var i = s;
+                        while (i + 8 <= e) : (i += 8) {
+                            var v: @Vector(8, u32) = undefined;
+                            @memcpy(std.mem.asBytes(&v), c.raw[i * 4 ..][0..32]);
+                            const lsb = (v >> @splat(16)) & @as(@Vector(8, u32), @splat(1));
+                            const rounded = v +% @as(@Vector(8, u32), @splat(0x7FFF)) +% lsb;
+                            const out_v: @Vector(8, u16) = @intCast(rounded >> @splat(16));
+                            c.dst[i..][0..8].* = out_v;
+                        }
+                        while (i < e) : (i += 1) {
+                            const bits = std.mem.readInt(u32, c.raw[i * 4 ..][0..4], .little);
+                            const lsb = (bits >> 16) & 1;
+                            const rounded = bits +% 0x7FFF +% lsb;
+                            c.dst[i] = @intCast(rounded >> 16);
+                        }
                     }
-                    const lsb = (v >> @splat(16)) & @as(@Vector(8, u32), @splat(1));
-                    const rounded = v +% @as(@Vector(8, u32), @splat(0x7FFF)) +% lsb;
-                    const out_v: @Vector(8, u16) = @intCast(rounded >> @splat(16));
-                    dst[i..][0..8].* = out_v;
-                }
-                while (i < n) : (i += 1) {
-                    const bits = std.mem.readInt(u32, raw[i * 4 ..][0..4], .little);
-                    const lsb = (bits >> 16) & 1;
-                    const rounded = bits +% 0x7FFF +% lsb;
-                    dst[i] = @intCast(rounded >> 16);
-                }
+                }.work);
             },
             .f16 => {
-                for (dst, 0..) |*d, i| {
-                    const h: f16 = @bitCast(std.mem.readInt(u16, raw[i * 2 ..][0..2], .little));
-                    const f: f32 = @floatCast(h);
-                    const bits: u32 = @bitCast(f);
-                    const lsb = (bits >> 16) & 1;
-                    const rounded = bits +% 0x7FFF +% lsb;
-                    d.* = @intCast(rounded >> 16);
-                }
+                runParallel(n, Ctx, ctx, struct {
+                    fn work(c: Ctx, s: usize, e: usize) void {
+                        var i = s;
+                        while (i + 8 <= e) : (i += 8) {
+                            var vh: @Vector(8, f16) = undefined;
+                            @memcpy(std.mem.asBytes(&vh), c.raw[i * 2 ..][0..16]);
+                            const vf: @Vector(8, f32) = @floatCast(vh);
+                            const v: @Vector(8, u32) = @bitCast(vf);
+                            const lsb = (v >> @splat(16)) & @as(@Vector(8, u32), @splat(1));
+                            const rounded = v +% @as(@Vector(8, u32), @splat(0x7FFF)) +% lsb;
+                            const out_v: @Vector(8, u16) = @intCast(rounded >> @splat(16));
+                            c.dst[i..][0..8].* = out_v;
+                        }
+                        while (i < e) : (i += 1) {
+                            const h: f16 = @bitCast(std.mem.readInt(u16, c.raw[i * 2 ..][0..2], .little));
+                            const f: f32 = @floatCast(h);
+                            const bits: u32 = @bitCast(f);
+                            const lsb = (bits >> 16) & 1;
+                            const rounded = bits +% 0x7FFF +% lsb;
+                            c.dst[i] = @intCast(rounded >> 16);
+                        }
+                    }
+                }.work);
             },
             else => return error.UnsupportedDType,
         }

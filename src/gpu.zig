@@ -130,6 +130,8 @@ pub const Engine = struct {
     // Cached compute pipelines
     p_gemm_f32_nt: metal.Pipeline,
     p_gemm_bf16_nt: metal.Pipeline,
+    p_gemm_f32_nt_small: metal.Pipeline,
+    p_gemm_bf16_nt_small: metal.Pipeline,
     p_layer_norm: metal.Pipeline,
     p_rms_norm: metal.Pipeline,
     p_modulate_ln: metal.Pipeline,
@@ -214,6 +216,8 @@ pub const Engine = struct {
             .dummy = dummy,
             .p_gemm_f32_nt = try dev.pipeline("gemm_f32_nt", &diag),
             .p_gemm_bf16_nt = try dev.pipeline("gemm_bf16_nt", &diag),
+            .p_gemm_f32_nt_small = try dev.pipeline("gemm_f32_nt_small", &diag),
+            .p_gemm_bf16_nt_small = try dev.pipeline("gemm_bf16_nt_small", &diag),
             .p_layer_norm = try dev.pipeline("layer_norm", &diag),
             .p_rms_norm = try dev.pipeline("rms_norm", &diag),
             .p_modulate_ln = try dev.pipeline("modulate_ln", &diag),
@@ -286,6 +290,8 @@ pub const Engine = struct {
     pub fn deinit(self: *Engine) void {
         self.p_gemm_f32_nt.deinit();
         self.p_gemm_bf16_nt.deinit();
+        self.p_gemm_f32_nt_small.deinit();
+        self.p_gemm_bf16_nt_small.deinit();
         self.p_layer_norm.deinit();
         self.p_rms_norm.deinit();
         self.p_modulate_ln.deinit();
@@ -438,11 +444,19 @@ pub const Engine = struct {
             const buf = try self.dev.bufferUninit(n * @sizeOf(u16), &self.diag);
             errdefer buf.deinit();
             const dst = buf.slice(u16)[0..n];
-            for (w_f32, dst) |v, *d| {
-                const bits: u32 = @bitCast(v);
-                // Round-to-nearest-even F32 -> BF16
+            var i: usize = 0;
+            while (i + 8 <= n) : (i += 8) {
+                const vf: @Vector(8, f32) = w_f32[i..][0..8].*;
+                const v: @Vector(8, u32) = @bitCast(vf);
+                const lsb = (v >> @splat(16)) & @as(@Vector(8, u32), @splat(1));
+                const rounded = v +% @as(@Vector(8, u32), @splat(0x7fff)) +% lsb;
+                const out_v: @Vector(8, u16) = @intCast(rounded >> @splat(16));
+                dst[i..][0..8].* = out_v;
+            }
+            while (i < n) : (i += 1) {
+                const bits: u32 = @bitCast(w_f32[i]);
                 const rounding: u32 = 0x7fff + ((bits >> 16) & 1);
-                d.* = @truncate((bits +% rounding) >> 16);
+                dst[i] = @truncate((bits +% rounding) >> 16);
             }
             break :blk .{ .buf = buf, .is_bf16 = true };
         } else blk: {
@@ -480,21 +494,32 @@ pub const Engine = struct {
         k: u32,
         accumulate: bool,
     ) void {
-        enc.setPipeline(if (w.is_bf16) self.p_gemm_bf16_nt else self.p_gemm_f32_nt);
-        enc.setBuffer(x, 0, 0);
-        enc.setBuffer(w.buf, 0, 1);
-        enc.setBuffer(bias orelse self.dummy, 0, 2);
-        enc.setBuffer(y, 0, 3);
-        const mode: u32 = (@as(u32, @intFromBool(bias != null))) | (@as(u32, @intFromBool(accumulate)) << 1);
-        enc.setValue(GemmParams{ .M = m, .N = n, .K = k, .has_bias = mode }, 4);
-        const gx = (n + 63) / 64;
-        const gy = (m + 63) / 64;
-        enc.dispatchGroups(.{ .width = gx, .height = gy }, .{ .width = 128 });
+        const gx64 = (n + 63) / 64;
+        const gy64 = (m + 63) / 64;
+        const use_small = (m <= 48) or (m <= 128 and gx64 * gy64 < 48);
+        if (use_small) {
+            enc.setPipeline(if (w.is_bf16) self.p_gemm_bf16_nt_small else self.p_gemm_f32_nt_small);
+            enc.setBuffer(x, 0, 0);
+            enc.setBuffer(w.buf, 0, 1);
+            enc.setBuffer(bias orelse self.dummy, 0, 2);
+            enc.setBuffer(y, 0, 3);
+            const mode: u32 = (@as(u32, @intFromBool(bias != null))) | (@as(u32, @intFromBool(accumulate)) << 1);
+            enc.setValue(GemmParams{ .M = m, .N = n, .K = k, .has_bias = mode }, 4);
+            enc.dispatchGroups(.{ .width = (n + 31) / 32, .height = (m + 15) / 16 }, .{ .width = 64 });
+        } else {
+            enc.setPipeline(if (w.is_bf16) self.p_gemm_bf16_nt else self.p_gemm_f32_nt);
+            enc.setBuffer(x, 0, 0);
+            enc.setBuffer(w.buf, 0, 1);
+            enc.setBuffer(bias orelse self.dummy, 0, 2);
+            enc.setBuffer(y, 0, 3);
+            const mode: u32 = (@as(u32, @intFromBool(bias != null))) | (@as(u32, @intFromBool(accumulate)) << 1);
+            enc.setValue(GemmParams{ .M = m, .N = n, .K = k, .has_bias = mode }, 4);
+            enc.dispatchGroups(.{ .width = gx64, .height = gy64 }, .{ .width = 128 });
+        }
     }
 
     fn normThreads(dim: u32) usize {
-        if (dim <= 64) return 32;
-        if (dim <= 256) return 128;
+        if (dim <= 256) return 32;
         return 256;
     }
 
@@ -748,7 +773,7 @@ pub const Engine = struct {
         enc.setBuffer(b, 0, 1);
         enc.setBuffer(out, 0, 2);
         enc.setValue(TriMulParams{ .T = T, .C = C, .outgoing = @intFromBool(outgoing) }, 3);
-        enc.dispatchThreads(.{ .width = C, .height = T, .depth = T }, .{ .width = @min(C, 32), .height = @min(T, 8), .depth = 1 });
+        enc.dispatchGroups(.{ .width = (C + 15) / 16, .height = (T + 15) / 16, .depth = (T + 15) / 16 }, .{ .width = 256 });
     }
 
     pub fn pairSymAdd(self: *const Engine, enc: *const metal.Encoder, src: metal.Buffer, out: metal.Buffer, T: u32, C: u32) void {
@@ -776,7 +801,7 @@ pub const Engine = struct {
         enc.setBuffer(ab, 0, 0);
         enc.setBuffer(out, 0, 1);
         enc.setValue(TriMulParams{ .T = T, .C = C, .outgoing = @intFromBool(outgoing) }, 2);
-        enc.dispatchThreads(.{ .width = C, .height = T, .depth = T }, .{ .width = @min(C, 32), .height = @min(T, 8), .depth = 1 });
+        enc.dispatchGroups(.{ .width = (C + 15) / 16, .height = (T + 15) / 16, .depth = (T + 15) / 16 }, .{ .width = 256 });
     }
 
     pub fn triAttn(self: *const Engine, enc: *const metal.Encoder, q: metal.Buffer, k: metal.Buffer, v: metal.Buffer, g: metal.Buffer, b: metal.Buffer, out: metal.Buffer, T: u32, H: u32, D: u32, starting: bool) void {
@@ -789,7 +814,7 @@ pub const Engine = struct {
         enc.setBuffer(out, 0, 5);
         const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(D)));
         enc.setValue(TriAttnParams{ .T = T, .H = H, .D = D, .scale = scale, .starting = @intFromBool(starting) }, 6);
-        enc.dispatchGroups(.{ .width = T, .height = T, .depth = H }, .{ .width = 32 });
+        enc.dispatchGroups(.{ .width = (T + 31) / 32, .height = T, .depth = H }, .{ .width = 128 });
     }
 
     pub fn pairSoftmaxJ(self: *const Engine, enc: *const metal.Encoder, b: metal.Buffer, T: u32, H: u32) void {
@@ -806,8 +831,7 @@ pub const Engine = struct {
         enc.setBuffer(w, 0, 2);
         enc.setBuffer(out, 0, 3);
         enc.setValue(MsaPwaParams{ .S = S, .T = T, .H = H, .D = D }, 4);
-        const hd = H * D;
-        enc.dispatchThreads(.{ .width = hd, .height = T, .depth = S }, .{ .width = @min(hd, 64), .height = @min(T, 4), .depth = 1 });
+        enc.dispatchGroups(.{ .width = (D + 31) / 32, .height = (T + 7) / 8, .depth = S * H }, .{ .width = 256 });
     }
 
     pub fn outerProductMean(self: *const Engine, enc: *const metal.Encoder, a: metal.Buffer, b: metal.Buffer, mask: metal.Buffer, out: metal.Buffer, S: u32, T: u32, C: u32) void {
@@ -817,8 +841,7 @@ pub const Engine = struct {
         enc.setBuffer(mask, 0, 2);
         enc.setBuffer(out, 0, 3);
         enc.setValue(OpmParams{ .S = S, .T = T, .C = C }, 4);
-        const cc = C * C;
-        enc.dispatchThreads(.{ .width = cc, .height = T, .depth = T }, .{ .width = @min(cc, 64), .height = @min(T, 4), .depth = 1 });
+        enc.dispatchGroups(.{ .width = T, .height = T }, .{ .width = 128 });
     }
 
     pub fn sigmoidFma(self: *const Engine, enc: *const metal.Encoder, scale: metal.Buffer, a_norm: metal.Buffer, bias: metal.Buffer, out: metal.Buffer, n: u32) void {
@@ -850,7 +873,7 @@ pub const Engine = struct {
         enc.setBuffer(out, 0, 5);
         const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(D)));
         enc.setValue(SdpaBiasGatedParams{ .T = T, .H = H, .D = D, .scale = scale, .bias_stride = bias_stride, .bias_off = bias_off }, 6);
-        enc.dispatchGroups(.{ .width = T, .height = H }, .{ .width = 32 });
+        enc.dispatchGroups(.{ .width = (T + 31) / 32, .height = H }, .{ .width = 128 });
     }
 
     pub fn atomPairInit(self: *const Engine, enc: *const metal.Encoder, ref_pos: metal.Buffer, atom_mask: metal.Buffer, atom_uid: metal.Buffer, w_pos: metal.Buffer, w_dist: metal.Buffer, w_mask: metal.Buffer, out_p: metal.Buffer, N_pad: u32, atom_z: u32) void {
@@ -917,7 +940,7 @@ pub const Engine = struct {
         enc.setBuffer(out, 0, 7);
         const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(D)));
         enc.setValue(AtomWindowSdpaParams{ .N_pad = N_pad, .H = H, .D = D, .scale = scale, .bias_stride = bias_stride, .bias_off = bias_off }, 8);
-        enc.dispatchGroups(.{ .width = N_pad, .height = H }, .{ .width = 32 });
+        enc.dispatchGroups(.{ .width = (N_pad + 31) / 32, .height = H }, .{ .width = 128 });
     }
 
     pub fn chaiOpm8Head(self: *const Engine, enc: *const metal.Encoder, a: metal.Buffer, b: metal.Buffer, out: metal.Buffer, S: u32, T: u32) void {
@@ -926,7 +949,7 @@ pub const Engine = struct {
         enc.setBuffer(b, 0, 1);
         enc.setBuffer(out, 0, 2);
         enc.setValue(ChaiOpmParams{ .S = S, .T = T }, 3);
-        enc.dispatchThreads(.{ .width = 512, .height = T, .depth = T }, .{ .width = 64, .height = @min(T, 4), .depth = 1 });
+        enc.dispatchGroups(.{ .width = T, .height = T }, .{ .width = 256 });
     }
 
     pub fn chaiPairTranspose(self: *const Engine, enc: *const metal.Encoder, src: metal.Buffer, dst: metal.Buffer, T: u32, C: u32) void {
@@ -975,7 +998,7 @@ pub const Engine = struct {
         enc.setBuffer(out, 0, 6);
         const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(D)));
         enc.setValue(AtomWindowSdpaParams{ .N_pad = N_pad, .H = H, .D = D, .scale = scale, .bias_stride = bias_stride, .bias_off = bias_off }, 7);
-        enc.dispatchGroups(.{ .width = N_pad, .height = H }, .{ .width = 32 });
+        enc.dispatchGroups(.{ .width = (N_pad + 31) / 32, .height = H }, .{ .width = 128 });
     }
 
     pub fn pairOuterAddPair(self: *const Engine, enc: *const metal.Encoder, z: metal.Buffer, a: metal.Buffer, b: metal.Buffer, T: u32, C: u32) void {
@@ -1096,7 +1119,7 @@ pub const Engine = struct {
         enc.setBuffer(mask, 0, 5);
         enc.setBuffer(o, 0, 6);
         enc.setValue(Af2MsaAttnParams{ .S = S, .L = L, .H = H, .D = D, .scale = 1.0 / @sqrt(@as(f32, @floatFromInt(D))) }, 7);
-        enc.dispatchGroups(.{ .width = L, .height = S, .depth = H }, .{ .width = 32 });
+        enc.dispatchGroups(.{ .width = (L + 31) / 32, .height = S, .depth = H }, .{ .width = 128 });
     }
 
     pub fn af2MsaColAttn(self: *const Engine, enc: *const metal.Encoder, q: metal.Buffer, k: metal.Buffer, v: metal.Buffer, g: metal.Buffer, mask: metal.Buffer, o: metal.Buffer, S: u32, L: u32, H: u32, D: u32) void {
@@ -1108,7 +1131,7 @@ pub const Engine = struct {
         enc.setBuffer(mask, 0, 4);
         enc.setBuffer(o, 0, 5);
         enc.setValue(Af2MsaAttnParams{ .S = S, .L = L, .H = H, .D = D, .scale = 1.0 / @sqrt(@as(f32, @floatFromInt(D))) }, 6);
-        enc.dispatchGroups(.{ .width = S, .height = L, .depth = H }, .{ .width = 32 });
+        enc.dispatchGroups(.{ .width = (S + 31) / 32, .height = L, .depth = H }, .{ .width = 128 });
     }
 
     pub fn af2MaskedColMean(self: *const Engine, enc: *const metal.Encoder, x: metal.Buffer, mask: metal.Buffer, y: metal.Buffer, S: u32, L: u32, C: u32) void {
@@ -1140,8 +1163,7 @@ pub const Engine = struct {
         enc.setBuffer(o, 0, 3);
         enc.setBuffer(norm, 0, 4);
         enc.setValue(Af2OpmParams{ .S = S, .L = L, .C = C }, 5);
-        const cc = C * C;
-        enc.dispatchThreads(.{ .width = cc, .height = L, .depth = L }, .{ .width = @min(cc, 64), .height = @min(L, 4), .depth = 1 });
+        enc.dispatchGroups(.{ .width = L, .height = L }, .{ .width = 128 });
     }
 
     pub fn af2DivAddPair(self: *const Engine, enc: *const metal.Encoder, z: metal.Buffer, y: metal.Buffer, norm: metal.Buffer, L: u32, C: u32) void {
@@ -1325,9 +1347,19 @@ test "GPU GEMM (F32 & BF16), LayerNorm, RMSNorm, and SDPA match CPU reference" {
     for (0..M) |m| {
         for (0..N) |n| {
             var ref: f32 = bs[n];
-            for (0..K) |k| ref += xs[m * K + k] * ws[n * K + k];
+            var ref_bf: f32 = bs[n];
+            for (0..K) |k| {
+                const x_v = xs[m * K + k];
+                const w_v = ws[n * K + k];
+                ref += x_v * w_v;
+                // Hardware simdgroup_bfloat8x8 rounds X to BF16 on tile load (round-to-nearest-even)
+                const xb: u32 = @bitCast(x_v);
+                const x_bf_u16: u16 = @truncate((xb +% 0x7fff +% ((xb >> 16) & 1)) >> 16);
+                const x_bf: f32 = @bitCast(@as(u32, x_bf_u16) << 16);
+                ref_bf += x_bf * w_v;
+            }
             try std.testing.expectApproxEqAbs(ref, yf[m * N + n], 1e-4);
-            try std.testing.expectApproxEqAbs(ref, yb[m * N + n], 1e-4);
+            try std.testing.expectApproxEqAbs(ref_bf, yb[m * N + n], 2e-3);
         }
     }
 
@@ -1903,6 +1935,342 @@ test "GPU GEMM (F32 & BF16), LayerNorm, RMSNorm, and SDPA match CPU reference" {
                     };
                     const gv = 1.0 / (1.0 + @exp(-ags[qb + d]));
                     try std.testing.expectApproxEqAbs(gv * acc, aos[qb + d], 1e-4);
+                }
+            }
+        }
+    }
+
+    // 7. Test tiled & MMA fast paths on non-tile-multiple dimensions:
+    //    triMulPacked (out & in), outerProductMean (C=32 MMA), af2OpmRaw (C=32 MMA),
+    //    chaiOpm8Head (8-head MMA), af2MsaRowAttn, af2MsaColAttn, sdpaPairBiasGated.
+    {
+        const T_m: u32 = 19;
+        const C_m: u32 = 21;
+        const ab_buf = try eng.allocF32(T_m * T_m * 2 * C_m);
+        defer ab_buf.deinit();
+        const o_pout = try eng.allocF32(T_m * T_m * C_m);
+        defer o_pout.deinit();
+        const o_pin = try eng.allocF32(T_m * T_m * C_m);
+        defer o_pin.deinit();
+        for (ab_buf.slice(f32)[0 .. T_m * T_m * 2 * C_m]) |*x| x.* = (rng.float(f32) - 0.5);
+
+        const S_opm: u32 = 21;
+        const T_opm: u32 = 7;
+        const C_32: u32 = 32;
+        const oa32 = try eng.allocF32(S_opm * T_opm * C_32);
+        defer oa32.deinit();
+        const ob32 = try eng.allocF32(S_opm * T_opm * C_32);
+        defer ob32.deinit();
+        const om32 = try eng.allocF32(S_opm * T_opm);
+        defer om32.deinit();
+        const oo32 = try eng.allocF32(T_opm * T_opm * C_32 * C_32);
+        defer oo32.deinit();
+        const af_oo = try eng.allocF32(T_opm * T_opm * C_32 * C_32);
+        defer af_oo.deinit();
+        const af_nm = try eng.allocF32(T_opm * T_opm);
+        defer af_nm.deinit();
+        for (oa32.slice(f32)[0 .. S_opm * T_opm * C_32]) |*x| x.* = (rng.float(f32) - 0.5);
+        for (ob32.slice(f32)[0 .. S_opm * T_opm * C_32]) |*x| x.* = (rng.float(f32) - 0.5);
+        for (om32.slice(f32)[0 .. S_opm * T_opm], 0..) |*x, idx| x.* = if (idx % 4 == 0) 0.0 else 1.0;
+
+        const ca64 = try eng.allocF32(S_opm * T_opm * 64);
+        defer ca64.deinit();
+        const cb64 = try eng.allocF32(S_opm * T_opm * 64);
+        defer cb64.deinit();
+        const co512 = try eng.allocF32(T_opm * T_opm * 512);
+        defer co512.deinit();
+        for (ca64.slice(f32)[0 .. S_opm * T_opm * 64]) |*x| x.* = (rng.float(f32) - 0.5);
+        for (cb64.slice(f32)[0 .. S_opm * T_opm * 64]) |*x| x.* = (rng.float(f32) - 0.5);
+
+        const S_a: u32 = 19;
+        const L_a: u32 = 11;
+        const H_a: u32 = 2;
+        const D_a: u32 = 32;
+        const aq_m = try eng.allocF32(S_a * L_a * H_a * D_a);
+        defer aq_m.deinit();
+        const ak_m = try eng.allocF32(S_a * L_a * H_a * D_a);
+        defer ak_m.deinit();
+        const av_m = try eng.allocF32(S_a * L_a * H_a * D_a);
+        defer av_m.deinit();
+        const ag_m = try eng.allocF32(S_a * L_a * H_a * D_a);
+        defer ag_m.deinit();
+        const ab_m = try eng.allocF32(L_a * L_a * H_a);
+        defer ab_m.deinit();
+        const am_m = try eng.allocF32(S_a * L_a);
+        defer am_m.deinit();
+        const ao_row = try eng.allocF32(S_a * L_a * H_a * D_a);
+        defer ao_row.deinit();
+        const ao_col = try eng.allocF32(S_a * L_a * H_a * D_a);
+        defer ao_col.deinit();
+        for (aq_m.slice(f32)[0 .. S_a * L_a * H_a * D_a]) |*x| x.* = (rng.float(f32) - 0.5);
+        for (ak_m.slice(f32)[0 .. S_a * L_a * H_a * D_a]) |*x| x.* = (rng.float(f32) - 0.5);
+        for (av_m.slice(f32)[0 .. S_a * L_a * H_a * D_a]) |*x| x.* = (rng.float(f32) - 0.5);
+        for (ag_m.slice(f32)[0 .. S_a * L_a * H_a * D_a]) |*x| x.* = (rng.float(f32) - 0.5);
+        for (ab_m.slice(f32)[0 .. L_a * L_a * H_a]) |*x| x.* = (rng.float(f32) - 0.5);
+        for (am_m.slice(f32)[0 .. S_a * L_a], 0..) |*x, idx| x.* = if (idx % 7 == 0) 0.0 else 1.0;
+
+        const cb7 = try eng.dev.commandBuffer(&eng.diag);
+        const enc7 = try cb7.encoder(&eng.diag);
+        eng.triMulPacked(&enc7, ab_buf, o_pout, T_m, C_m, true);
+        eng.triMulPacked(&enc7, ab_buf, o_pin, T_m, C_m, false);
+        eng.outerProductMean(&enc7, oa32, ob32, om32, oo32, S_opm, T_opm, C_32);
+        eng.af2OpmRaw(&enc7, oa32, ob32, om32, af_oo, af_nm, S_opm, T_opm, C_32);
+        eng.chaiOpm8Head(&enc7, ca64, cb64, co512, S_opm, T_opm);
+        eng.af2MsaRowAttn(&enc7, aq_m, ak_m, av_m, ag_m, ab_m, am_m, ao_row, S_a, L_a, H_a, D_a);
+        eng.af2MsaColAttn(&enc7, aq_m, ak_m, av_m, ag_m, am_m, ao_col, S_a, L_a, H_a, D_a);
+        enc7.end();
+        cb7.commit();
+        try cb7.wait(&eng.diag);
+
+        // Verify triMulPacked
+        const abs = ab_buf.slice(f32);
+        const pouts = o_pout.slice(f32);
+        const pins = o_pin.slice(f32);
+        for (0..T_m) |i| {
+            for (0..T_m) |j| {
+                for (0..C_m) |c| {
+                    var ro: f32 = 0;
+                    var ri: f32 = 0;
+                    for (0..T_m) |k| {
+                        ro += abs[(i * T_m + k) * (2 * C_m) + c] * abs[(j * T_m + k) * (2 * C_m) + C_m + c];
+                        ri += abs[(k * T_m + i) * (2 * C_m) + c] * abs[(k * T_m + j) * (2 * C_m) + C_m + c];
+                    }
+                    try std.testing.expectApproxEqAbs(ro, pouts[(i * T_m + j) * C_m + c], 1e-5);
+                    try std.testing.expectApproxEqAbs(ri, pins[(i * T_m + j) * C_m + c], 1e-5);
+                }
+            }
+        }
+
+        // Verify C=32 MMA outerProductMean & af2OpmRaw
+        const oa32s = oa32.slice(f32);
+        const ob32s = ob32.slice(f32);
+        const om32s = om32.slice(f32);
+        const oo32s = oo32.slice(f32);
+        const afoos = af_oo.slice(f32);
+        const afnms = af_nm.slice(f32);
+        for (0..T_opm) |i| {
+            for (0..T_opm) |j| {
+                var den: f32 = 0;
+                for (0..S_opm) |s| den += om32s[s * T_opm + i] * om32s[s * T_opm + j];
+                try std.testing.expectApproxEqAbs(den + 1e-3, afnms[i * T_opm + j], 1e-5);
+                for (0..C_32) |c| {
+                    for (0..C_32) |d| {
+                        var num: f32 = 0;
+                        for (0..S_opm) |s| {
+                            num += (oa32s[(s * T_opm + i) * C_32 + c] * om32s[s * T_opm + i]) *
+                                (ob32s[(s * T_opm + j) * C_32 + d] * om32s[s * T_opm + j]);
+                        }
+                        try std.testing.expectApproxEqAbs(num / @max(den, 1.0), oo32s[(i * T_opm + j) * 1024 + c * 32 + d], 1e-5);
+                        try std.testing.expectApproxEqAbs(num, afoos[(i * T_opm + j) * 1024 + c * 32 + d], 1e-5);
+                    }
+                }
+            }
+        }
+
+        // Verify chaiOpm8Head MMA
+        const ca64s = ca64.slice(f32);
+        const cb64s = cb64.slice(f32);
+        const co512s = co512.slice(f32);
+        for (0..T_opm) |i| {
+            for (0..T_opm) |j| {
+                for (0..8) |h| {
+                    for (0..8) |a| {
+                        for (0..8) |b| {
+                            var acc: f32 = 0;
+                            for (0..S_opm) |s| {
+                                acc += ca64s[(s * T_opm + i) * 64 + h * 8 + a] * cb64s[(s * T_opm + j) * 64 + h * 8 + b];
+                            }
+                            try std.testing.expectApproxEqAbs(acc, co512s[(i * T_opm + j) * 512 + h * 64 + a * 8 + b], 1e-5);
+                        }
+                    }
+                }
+            }
+        }
+
+        // Verify af2MsaRowAttn & af2MsaColAttn
+        const qms = aq_m.slice(f32);
+        const kms = ak_m.slice(f32);
+        const vms = av_m.slice(f32);
+        const gms = ag_m.slice(f32);
+        const bms = ab_m.slice(f32);
+        const mms = am_m.slice(f32);
+        const orows = ao_row.slice(f32);
+        const ocols = ao_col.slice(f32);
+        const sc_m: f32 = 1.0 / @sqrt(@as(f32, D_a));
+        for ([_]usize{ 0, 5, 18 }) |s| {
+            for ([_]usize{ 0, 7, 10 }) |i| {
+                for (0..H_a) |h| {
+                    const qb = ((s * L_a + i) * H_a + h) * D_a;
+                    // Row attn
+                    var rsc: [L_a]f32 = undefined;
+                    var rmx: f32 = -std.math.inf(f32);
+                    for (0..L_a) |k| {
+                        const kvb = ((s * L_a + k) * H_a + h) * D_a;
+                        var dot: f32 = 0;
+                        for (0..D_a) |d| dot += qms[qb + d] * kms[kvb + d];
+                        rsc[k] = dot * sc_m + bms[(i * L_a + k) * H_a + h] + (1.0 - mms[s * L_a + k]) * (-1e9);
+                        rmx = @max(rmx, rsc[k]);
+                    }
+                    var rse: f32 = 0;
+                    for (0..L_a) |k| {
+                        rsc[k] = @exp(rsc[k] - rmx);
+                        rse += rsc[k];
+                    }
+                    for (0..D_a) |d| {
+                        var acc: f32 = 0;
+                        for (0..L_a) |k| acc += (rsc[k] / rse) * vms[((s * L_a + k) * H_a + h) * D_a + d];
+                        const gv = 1.0 / (1.0 + @exp(-gms[qb + d]));
+                        try std.testing.expectApproxEqAbs(gv * acc, orows[qb + d], 1e-4);
+                    }
+                    // Col attn
+                    var csc: [S_a]f32 = undefined;
+                    var cmx: f32 = -std.math.inf(f32);
+                    for (0..S_a) |k| {
+                        const kvb = ((k * L_a + i) * H_a + h) * D_a;
+                        var dot: f32 = 0;
+                        for (0..D_a) |d| dot += qms[qb + d] * kms[kvb + d];
+                        csc[k] = dot * sc_m + (1.0 - mms[k * L_a + i]) * (-1e9);
+                        cmx = @max(cmx, csc[k]);
+                    }
+                    var cse: f32 = 0;
+                    for (0..S_a) |k| {
+                        csc[k] = @exp(csc[k] - cmx);
+                        cse += csc[k];
+                    }
+                    for (0..D_a) |d| {
+                        var acc: f32 = 0;
+                        for (0..S_a) |k| acc += (csc[k] / cse) * vms[((k * L_a + i) * H_a + h) * D_a + d];
+                        const gv = 1.0 / (1.0 + @exp(-gms[qb + d]));
+                        try std.testing.expectApproxEqAbs(gv * acc, ocols[qb + d], 1e-4);
+                    }
+                }
+            }
+        }
+
+        // Verify D=64 triAttn (Chai-1 FlashAttn-2 MMA path) & D=48 sdpaPairBiasGated (Diffusion Token Transformer)
+        const T_64: u32 = 9;
+        const H_64: u32 = 2;
+        const D_64: u32 = 64;
+        const q64 = try eng.allocF32(T_64 * T_64 * H_64 * D_64);
+        defer q64.deinit();
+        const k64 = try eng.allocF32(T_64 * T_64 * H_64 * D_64);
+        defer k64.deinit();
+        const v64 = try eng.allocF32(T_64 * T_64 * H_64 * D_64);
+        defer v64.deinit();
+        const g64 = try eng.allocF32(T_64 * T_64 * H_64 * D_64);
+        defer g64.deinit();
+        const b64 = try eng.allocF32(T_64 * T_64 * H_64);
+        defer b64.deinit();
+        const o64_s = try eng.allocF32(T_64 * T_64 * H_64 * D_64);
+        defer o64_s.deinit();
+        const o64_e = try eng.allocF32(T_64 * T_64 * H_64 * D_64);
+        defer o64_e.deinit();
+        for (q64.slice(f32)[0 .. T_64 * T_64 * H_64 * D_64]) |*x| x.* = (rng.float(f32) - 0.5);
+        for (k64.slice(f32)[0 .. T_64 * T_64 * H_64 * D_64]) |*x| x.* = (rng.float(f32) - 0.5);
+        for (v64.slice(f32)[0 .. T_64 * T_64 * H_64 * D_64]) |*x| x.* = (rng.float(f32) - 0.5);
+        for (g64.slice(f32)[0 .. T_64 * T_64 * H_64 * D_64]) |*x| x.* = (rng.float(f32) - 0.5);
+        for (b64.slice(f32)[0 .. T_64 * T_64 * H_64]) |*x| x.* = (rng.float(f32) - 0.5);
+
+        const T_48: u32 = 35;
+        const H_48: u32 = 2;
+        const D_48: u32 = 48;
+        const q48 = try eng.allocF32(T_48 * H_48 * D_48);
+        defer q48.deinit();
+        const k48 = try eng.allocF32(T_48 * H_48 * D_48);
+        defer k48.deinit();
+        const v48 = try eng.allocF32(T_48 * H_48 * D_48);
+        defer v48.deinit();
+        const g48 = try eng.allocF32(T_48 * H_48 * D_48);
+        defer g48.deinit();
+        const b48 = try eng.allocF32(T_48 * T_48 * H_48);
+        defer b48.deinit();
+        const o48 = try eng.allocF32(T_48 * H_48 * D_48);
+        defer o48.deinit();
+        for (q48.slice(f32)[0 .. T_48 * H_48 * D_48]) |*x| x.* = (rng.float(f32) - 0.5);
+        for (k48.slice(f32)[0 .. T_48 * H_48 * D_48]) |*x| x.* = (rng.float(f32) - 0.5);
+        for (v48.slice(f32)[0 .. T_48 * H_48 * D_48]) |*x| x.* = (rng.float(f32) - 0.5);
+        for (g48.slice(f32)[0 .. T_48 * H_48 * D_48]) |*x| x.* = (rng.float(f32) - 0.5);
+        for (b48.slice(f32)[0 .. T_48 * T_48 * H_48]) |*x| x.* = (rng.float(f32) - 0.5);
+
+        const cb8 = try eng.dev.commandBuffer(&eng.diag);
+        const enc8 = try cb8.encoder(&eng.diag);
+        eng.triAttn(&enc8, q64, k64, v64, g64, b64, o64_s, T_64, H_64, D_64, true);
+        eng.triAttn(&enc8, q64, k64, v64, g64, b64, o64_e, T_64, H_64, D_64, false);
+        eng.sdpaPairBiasGated(&enc8, q48, k48, v48, g48, b48, o48, T_48, H_48, D_48, H_48, 0);
+        enc8.end();
+        cb8.commit();
+        try cb8.wait(&eng.diag);
+
+        const q64s = q64.slice(f32);
+        const k64s = k64.slice(f32);
+        const v64s = v64.slice(f32);
+        const g64s = g64.slice(f32);
+        const b64s = b64.slice(f32);
+        const sc64: f32 = 1.0 / @sqrt(@as(f32, D_64));
+        for ([_]bool{ true, false }) |st_flag| {
+            const got = if (st_flag) o64_s.slice(f32) else o64_e.slice(f32);
+            for ([_]usize{ 0, 4, 8 }) |i| {
+                for ([_]usize{ 0, 5, 8 }) |j| {
+                    for (0..H_64) |h| {
+                        var scs: [T_64]f32 = undefined;
+                        var mx: f32 = -std.math.inf(f32);
+                        const qb = (i * T_64 + j) * (H_64 * D_64) + h * D_64;
+                        for (0..T_64) |kk| {
+                            const kvb = if (st_flag) ((i * T_64 + kk) * (H_64 * D_64) + h * D_64) else ((kk * T_64 + j) * (H_64 * D_64) + h * D_64);
+                            const bi = if (st_flag) ((j * T_64 + kk) * H_64 + h) else ((kk * T_64 + i) * H_64 + h);
+                            var dot: f32 = 0;
+                            for (0..D_64) |d| dot += q64s[qb + d] * k64s[kvb + d];
+                            scs[kk] = dot * sc64 + b64s[bi];
+                            mx = @max(mx, scs[kk]);
+                        }
+                        var se: f32 = 0;
+                        for (0..T_64) |kk| {
+                            scs[kk] = @exp(scs[kk] - mx);
+                            se += scs[kk];
+                        }
+                        for (0..D_64) |d| {
+                            var acc: f32 = 0;
+                            for (0..T_64) |kk| {
+                                const kvb = if (st_flag) ((i * T_64 + kk) * (H_64 * D_64) + h * D_64) else ((kk * T_64 + j) * (H_64 * D_64) + h * D_64);
+                                acc += (scs[kk] / se) * v64s[kvb + d];
+                            }
+                            const gv = 1.0 / (1.0 + @exp(-g64s[qb + d]));
+                            try std.testing.expectApproxEqAbs(gv * acc, got[qb + d], 1e-4);
+                        }
+                    }
+                }
+            }
+        }
+
+        const q48s = q48.slice(f32);
+        const k48s = k48.slice(f32);
+        const v48s = v48.slice(f32);
+        const g48s = g48.slice(f32);
+        const b48s = b48.slice(f32);
+        const o48s = o48.slice(f32);
+        const sc48: f32 = 1.0 / @sqrt(@as(f32, D_48));
+        for ([_]usize{ 0, 17, 31, 34 }) |i| {
+            for (0..H_48) |h| {
+                var scs: [T_48]f32 = undefined;
+                var mx: f32 = -std.math.inf(f32);
+                const qb = (i * H_48 + h) * D_48;
+                for (0..T_48) |kk| {
+                    const kvb = (kk * H_48 + h) * D_48;
+                    var dot: f32 = 0;
+                    for (0..D_48) |d| dot += q48s[qb + d] * k48s[kvb + d];
+                    scs[kk] = dot * sc48 + b48s[(i * T_48 + kk) * H_48 + h];
+                    mx = @max(mx, scs[kk]);
+                }
+                var se: f32 = 0;
+                for (0..T_48) |kk| {
+                    scs[kk] = @exp(scs[kk] - mx);
+                    se += scs[kk];
+                }
+                for (0..D_48) |d| {
+                    var acc: f32 = 0;
+                    for (0..T_48) |kk| acc += (scs[kk] / se) * v48s[(kk * H_48 + h) * D_48 + d];
+                    const gv = 1.0 / (1.0 + @exp(-g48s[qb + d]));
+                    try std.testing.expectApproxEqAbs(gv * acc, o48s[qb + d], 1e-4);
                 }
             }
         }

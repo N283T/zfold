@@ -38,9 +38,9 @@ Everything runs inside a single native Zig binary (`~1.5 MB`), with `zchem` as i
    - Standalone 36-layer `ESM2-3B` (`C=2560, H=40, D=64`, split-half RoPE, exact GELU) + `FeatureEmbedding` (`ATOM`, `ATOM_PAIR`, `TOKEN`, `TOKEN_PAIR`, `MSA` + ligand bond projection) + `TokenEmbedder` (3-block parallel `AtomTransformer` with same-ref-space mask) + recycled Trunk (4-block `MSAModule` with 8-head 8×8 OPM & outer residual + 48-block parallel `PairformerStack`) + 16-block `DiffusionModule` (2nd-order Heun EDM sampler) + 4-block `ConfidenceHead` (ATOM37 per-atom `pLDDT`, `PAE`, `pTM`, `ipTM`).
 9. **SimpleFold2 Stack** (`src/e1.zig`, `src/esmc.zig`, `src/sf2.zig`, `src/confidence.zig`)
    - Profluent-Bio `E1-600M` (30 layers), Biohub `ESMC-6B` (80 layers, 6-shard `mmap`), `BioMoleculeFlowTransformer` (`155m..3b`), and `SimpleFold2-Confidence`.
-10. **Native Apple Metal Compute Engine** (`src/metal.zig`, `src/gpu.zig`, `src/shaders/ops.metal`)
+10. **Native Apple Metal Compute Engine** (`src/metal.zig`, `src/gpu.zig`, `src/shaders/ops.metal`, `src/safetensors.zig`)
     - Runtime `dlopen` of `Metal.framework` + embedded MSL 3.1 kernels (`fastMathEnabled = false`, native `bfloat`).
-    - Custom `simdgroup_float8x8` F32/BF16 GEMM (with fused bias + accumulation), O(1)-memory online-softmax SDPA (global, block-local, sequence-ID, pair-biased gated, MSA row/col/global, SWA 3D+UID RoPE, and `W=32, H=128` windowed atom SDPA), packed `TriMul`, `TriAttn`, MSA `PairWeightedAveraging` & `OuterProductMean`, IPA & `QuatRigid`, mapped `AdaLN-Zero` & `GatedAdd`, race-free `LayerNorm` / `RMSNorm`, 1D/4D RoPE, row-attention pooling, and token pooling.
+    - Hardware-accelerated `simdgroup_bfloat8x8` (BF16) / `simdgroup_float8x8` (FP32) tiled GEMMs (`BM=64, BN=64, BK=32` + specialized small-M `16×32` tile, `float4` loads, hardware-transposed `simdgroup_load`, direct `simdgroup_store`), **FlashAttention-2 `simdgroup_float8x8` MMA** (`BQ=32, BK=32`, `D ≤ 64`) for `TriAttn`, AF2 MSA Row/Col Attention, Pair-Biased Gated SDPA, and `W=32/H=128` Windowed Atom SDPA, `16×16×16` SMEM + `4×4` register-blocked `TriMul` (separate & packed), `simdgroup_float8x8` MMA `OuterProductMean` (`32×32` & Chai-1 8-head `8×8`), tiled SMEM MSA `PairWeightedAveraging`, single-pass register-cached `LayerNorm` / `RMSNorm` / `ModulateLN`, and 8-thread NEON SIMD `safetensors` weight loading.
 11. **Biomolecular Structure Output** (`src/cif_writer.zig`, `src/af2.zig`)
    - Writes standard mmCIF (`.cif`) or PDB (`.pdb`) all-atom coordinates for proteins (`ATOM`), DNA/RNA (`ATOM` with `DA/DG/DC/DT/A/G/C/U`), and small-molecule ligands (`HETATM` with element symbols and per-atom pLDDT B-factors).
 
@@ -80,7 +80,18 @@ All seven model families achieve exact numerical parity against upstream FP32 CP
 | `1UBQ` (Ubiquitin) | 76 | zero MSA | — | — | **1.84 Å (0.937)** (15.5 s) | — | 1.96 Å (0.924) (30.2 s) |
 | `1QYS` (Top7) | 91 | zero MSA | **2.95 Å (0.740)** (`pTM=0.809`, **1.2 s**) | — | 3.36 Å (0.692) (15.9 s) | — | **1.19 Å (0.919)** (29.7 s) |
 | `1BRS` (Barnase–Barstar) | 195 | zero MSA (2 chains) | **0.59 Å (0.990)** (`ipTM=0.946`, **3.1 s**) | — | 15.50 Å (needs MSA) | — | **0.37 Å (0.995)** (35.8 s) |
-| `5CAJ` + `5caj-a.a3m` | 261 | A3M MSA | — | **1.81 Å (0.962)** (`pLDDT=94.2`, `pTM=0.907`, 28.6 s) | **1.66 Å (0.965)** (`pTM=0.912`, 35.8 s) | — | 1.79 Å (0.968, 155M, 11.3 s) |
+| `5CAJ` + `5caj-a.a3m` | 261 | A3M MSA | — | **1.81 Å (0.962)** (`pLDDT=94.0`, `pTM=0.906`, **5.35 s**) | **1.66 Å (0.965)** (`pTM=0.912`, 35.8 s) | — | 1.79 Å (0.968, 155M, 11.3 s) |
+
+### 4. Apple M5 Ultra Metal Throughput (`--bf16`, FP32 Oracle Parity Preserved)
+
+| Model & Target | Workload | Compute (Trunk / Fold) | Diffusion + Conf | Total Wall |
+|---|---|---:|---:|---:|
+| **AlphaFold 2** `6MRR` (`L=68`) | 3 recycles | **0.33 s** | — | **0.72 s** |
+| **AlphaFold 2** `5CAJ+MSA` (`L=261`) | 128/1024 MSA, 3 recycles | **5.35 s** | — | **5.40 s** |
+| **Boltz-2** `6MRR` (`L=68`) | 3 recycles, 50 steps | **0.36 s** | **0.85 s** | **2.86 s** |
+| **Protenix-2** `5CAJ+MSA` (`L=261`) | 128 MSA, 4 cycles, 50 steps | **7.05 s** | **1.56 s** | **8.78 s** |
+| **Chai-1** `5CAJ+MSA` (`L=261`) | ESM2-3B + 128 MSA, 3 recycles, 50 steps | **4.71 s** | **2.60 s** | **8.34 s** |
+| **ESMFold2** `6MRR` (`L=68`) | ESMC-6B + 4×24 Trunk + Karras EDM | **0.44 s** | **0.11 s** | **7.58 s** |
 
 ## Build & Usage
 
