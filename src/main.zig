@@ -9,12 +9,14 @@ const usage_text =
     \\  - SimpleFold2 (`155m`, `410m`, `850m`, `3b` + E1-600M + ESMC-6B + Confidence)
     \\  - Boltz-2 (`boltz2` — Protein, DNA, RNA, SMILES/CCD Ligands via zchem)
     \\  - BioEmu2 (`bioemu2` — Equilibrium ensembles & structure prediction via PairMixer + Dual-Stream EDM)
+    \\  - AlphaFold 2 (`af2`, `af2-multimer` — Evoformer + IPA Structure Module + pLDDT/pTM/ipTM)
     \\
     \\USAGE:
     \\  zfold --sequence <SEQ[:SEQ2...]> -o <output.cif|output.pdb> [OPTIONS]
     \\  zfold --fasta <input.fa> -o <output.cif|output.pdb> [OPTIONS]
     \\  zfold --model boltz2 --sequence <PROT> --smiles <SMI> -o complex.cif
     \\  zfold --model bioemu2 --sequence <PROT> --num-samples 5 -o ensemble.cif
+    \\  zfold --model af2 --sequence <PROT> -o af2.cif
     \\
     \\OPTIONS:
     \\      --sequence SEQ       Protein amino-acid sequence (use ':' to separate chains)
@@ -27,8 +29,8 @@ const usage_text =
     \\      --msa PATH[:PATH2]   Per-chain A3M MSA file(s)
     \\      --n-msa N            Homologous MSA rows (E1 default: 8; Boltz-2/BioEmu2 max: 1024)
     \\  -o, --out PATH           Output structure file (.cif or .pdb, default: fold.cif)
-    \\      --model NAME         Model: 155m, 410m, 850m, 3b, boltz2, or bioemu2 (default: 155m)
-    \\      --recycles N         Trunk recycling iterations for Boltz-2 / BioEmu2 (default: 3)
+    \\      --model NAME         Model: 155m, 410m, 850m, 3b, boltz2, bioemu2, af2, af2-multimer (default: 155m)
+    \\      --recycles N         Trunk recycling iterations for Boltz-2 / BioEmu2 / AF2 (default: 3)
     \\      --steps N            Sampling steps (default: 200)
     \\      --seed N             Random seed (default: 42)
     \\      --num-samples K      Generate K samples (seeds seed..seed+K-1, default: 1)
@@ -43,6 +45,8 @@ const usage_text =
     \\      --boltz2-oracle DIR  Run stage-by-stage Boltz-2 oracle verification dump into DIR
     \\      --bioemu2-dir DIR    Override BioEmu2 safetensors directory (default: ~/.cache/zfold/bioemu2)
     \\      --bioemu2-oracle DIR Run stage-by-stage BioEmu2 oracle verification dump into DIR
+    \\      --af2-weights PATH   Override AF2 .safetensors file (default: ~/.cache/zfold/af2/model_1_ptm.safetensors)
+    \\      --af2-oracle DIR     Run stage-by-stage AF2 FP32 oracle verification against DIR
     \\      --e1-dir DIR         Override E1-600M safetensors directory
     \\      --esmc-dir DIR       Override ESMC-6B safetensors directory
     \\      --sf2-dir DIR        Override SimpleFold2 safetensors directory
@@ -83,6 +87,8 @@ const Config = struct {
     bioemu2_dir: ?[]const u8 = null,
     bioemu2_oracle: ?[]const u8 = null,
     bioemu2_mode: zfold.bioemu2.Mode = .equilibrium,
+    af2_weights: ?[]const u8 = null,
+    af2_oracle: ?[]const u8 = null,
     step_scale: ?f32 = null,
     e1_dir: ?[]const u8 = null,
     esmc_dir: ?[]const u8 = null,
@@ -155,6 +161,10 @@ fn parseArgs(arena: std.mem.Allocator, args: []const []const u8) !Config {
             c.bioemu2_dir = nextVal(args, &i, a);
         } else if (std.mem.eql(u8, a, "--bioemu2-oracle")) {
             c.bioemu2_oracle = nextVal(args, &i, a);
+        } else if (std.mem.eql(u8, a, "--af2-weights")) {
+            c.af2_weights = nextVal(args, &i, a);
+        } else if (std.mem.eql(u8, a, "--af2-oracle")) {
+            c.af2_oracle = nextVal(args, &i, a);
         } else if (std.mem.eql(u8, a, "--bioemu2-mode")) {
             const v = nextVal(args, &i, a);
             if (std.mem.eql(u8, v, "equilibrium")) {
@@ -294,6 +304,10 @@ pub fn main(init: std.process.Init) !void {
     }
     if (std.mem.eql(u8, cfg.model, "bioemu2")) {
         try runBioEmu2(arena, gpa, io, &eng, &cfg, home, t_start);
+        return;
+    }
+    if (std.mem.eql(u8, cfg.model, "af2") or std.mem.eql(u8, cfg.model, "af2-multimer")) {
+        try runAf2(arena, gpa, io, &eng, &cfg, home, t_start);
         return;
     }
 
@@ -1026,5 +1040,105 @@ fn runBioEmu2(
     if (!cfg.quiet) {
         std.debug.print("      Diffusion done in {d:.0} ms\n", .{elapsedMs(t2b, t3)});
         std.debug.print("Wrote {s} ({d} atoms, {d} sample(s)) in {d:.2} s total.\n", .{ cfg.out_path, inp.n_atoms_real, K, elapsedMs(t_start, t3) / 1000.0 });
+    }
+}
+
+fn runAf2(
+    arena: std.mem.Allocator,
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    eng: *zfold.gpu.Engine,
+    cfg: *const Config,
+    home: []const u8,
+    t_start: std.Io.Timestamp,
+) !void {
+    if (cfg.dna != null or cfg.rna != null or cfg.smiles_list.len > 0 or cfg.ccd_list.len > 0) {
+        fail("AlphaFold 2 supports protein chains only (use --model boltz2 or --model bioemu2 for nucleic acids/ligands)", .{});
+    }
+    const seq_spec: []const u8 = if (cfg.sequence) |s|
+        s
+    else if (cfg.fasta) |fp|
+        try readFasta(arena, io, fp)
+    else
+        fail("AlphaFold 2 requires --sequence or --fasta", .{});
+
+    var chain_list: std.ArrayList([]const u8) = .empty;
+    defer chain_list.deinit(arena);
+    var sit = std.mem.splitScalar(u8, seq_spec, ':');
+    while (sit.next()) |raw| {
+        const s = std.mem.trim(u8, raw, " \t\r\n");
+        if (s.len > 0) try chain_list.append(arena, s);
+    }
+    if (chain_list.items.len == 0) fail("empty sequence", .{});
+
+    const want_multimer = std.mem.eql(u8, cfg.model, "af2-multimer") or chain_list.items.len > 1;
+    const default_fname = if (want_multimer) "model_1_multimer_v3.safetensors" else "model_1_ptm.safetensors";
+    const weights_path = cfg.af2_weights orelse try std.fs.path.join(arena, &.{ home, ".cache", "zfold", "af2", default_fname });
+
+    var store = try zfold.safetensors.Store.open(gpa, weights_path);
+    defer store.deinit();
+
+    const t1 = std.Io.Clock.awake.now(io);
+    if (!cfg.quiet) std.debug.print("[1/2] Loading AlphaFold 2 weights ({s})...\n", .{weights_path});
+    var model = try zfold.af2.AlphaFold2.load(gpa, eng, &store, cfg.bf16);
+    defer model.deinit();
+    const t2 = std.Io.Clock.awake.now(io);
+    if (!cfg.quiet) std.debug.print("      AF2 ({s}, {d} extra + {d} evoformer blocks) loaded in {d:.0} ms\n", .{
+        if (model.is_multimer) "multimer" else "monomer",
+        model.extra_blocks.len,
+        model.evo_blocks.len,
+        elapsedMs(t1, t2),
+    });
+
+    // Optional A3M MSA
+    var parsed_msa: ?zfold.msa.Msa = null;
+    defer if (parsed_msa) |*m| m.deinit();
+    if (cfg.msa_spec) |spec| {
+        const path = std.mem.trim(u8, spec, " \t\r\n");
+        if (path.len > 0) {
+            parsed_msa = zfold.msa.Msa.readA3mFile(gpa, io, path, zfold.msa.max_msa_rows) catch |err|
+                fail("MSA load ({s}): {s}", .{ path, @errorName(err) });
+        }
+    }
+
+    const max_msa: usize = if (cfg.n_msa_set) cfg.n_msa else 512;
+    var inp = try zfold.af2.Af2Input.build(
+        gpa,
+        eng,
+        chain_list.items,
+        if (parsed_msa) |*m| m else null,
+        model.is_multimer,
+        max_msa,
+        1024,
+    );
+    defer inp.deinit();
+
+    if (!cfg.quiet) {
+        std.debug.print("[2/2] Folding L={d} ({d} chain(s), MSA={d}, extra={d}, recycles={d})...\n", .{
+            inp.L, inp.n_chains, inp.S, inp.E, cfg.recycles,
+        });
+    }
+
+    var res = try model.predict(&inp, cfg.recycles, cfg.af2_oracle, io);
+    defer res.deinit();
+
+    try zfold.af2.writeStructure(gpa, io, cfg.out_path, &inp, &res);
+
+    const t3 = std.Io.Clock.awake.now(io);
+    if (!cfg.quiet) {
+        if (res.has_tm and inp.n_chains > 1) {
+            std.debug.print("      Done in {d:.0} ms | pLDDT={d:.2}  pTM={d:.4}  ipTM={d:.4}  ranking={d:.4}\n", .{
+                elapsedMs(t2, t3), res.mean_plddt, res.ptm, res.iptm, res.ranking_score,
+            });
+        } else if (res.has_tm) {
+            std.debug.print("      Done in {d:.0} ms | pLDDT={d:.2}  pTM={d:.4}\n", .{
+                elapsedMs(t2, t3), res.mean_plddt, res.ptm,
+            });
+        } else {
+            std.debug.print("      Done in {d:.0} ms | pLDDT={d:.2}\n", .{
+                elapsedMs(t2, t3), res.mean_plddt,
+            });
+        }
+        std.debug.print("Wrote {s} in {d:.2} s total.\n", .{ cfg.out_path, elapsedMs(t_start, t3) / 1000.0 });
     }
 }

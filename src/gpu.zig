@@ -52,6 +52,34 @@ pub const BroadcastAddParams = extern struct { rows: u32, dim: u32, period: u32 
 pub const AdaLnMappedParams = extern struct { rows: u32, dim: u32, cond_stride: u32, alpha_off: u32, beta_off: u32, use_map: u32, eps: f32 };
 pub const GatedAddMappedParams = extern struct { rows: u32, dim: u32, cond_stride: u32, gamma_off: u32, use_map: u32 };
 pub const GatherColsParams = extern struct { rows: u32, cols: u32, dst_stride: u32, dst_off: u32, use_mask: u32 };
+pub const Af2MsaAttnParams = extern struct { S: u32, L: u32, H: u32, D: u32, scale: f32 };
+pub const Af2ColMeanParams = extern struct { S: u32, L: u32, C: u32 };
+pub const Af2OpmParams = extern struct { S: u32, L: u32, C: u32 };
+pub const Af2DivAddParams = extern struct { L: u32, C: u32 };
+pub const Af2PtsGlobalParams = extern struct { L: u32, H: u32, P: u32, stride: u32, off: u32, is_multimer: u32 };
+pub const Af2IpaAttnParams = extern struct {
+    L: u32,
+    H: u32,
+    Cs: u32,
+    Pq: u32,
+    q_stride: u32,
+    q_head_stride: u32,
+    k_stride: u32,
+    k_off: u32,
+    k_head_stride: u32,
+    q_scale: f32,
+};
+pub const Af2IpaOutParams = extern struct {
+    L: u32,
+    H: u32,
+    Cs: u32,
+    Pv: u32,
+    Cz: u32,
+    v_stride: u32,
+    v_off: u32,
+    v_head_stride: u32,
+};
+pub const Af2RigidUpdateParams = extern struct { L: u32 };
 
 pub const SdpaMaskMode = enum(u32) {
     none = 0,
@@ -131,6 +159,16 @@ pub const Engine = struct {
     p_adaln_zero_mapped: metal.Pipeline,
     p_gated_add_mapped: metal.Pipeline,
     p_gather_cols_masked: metal.Pipeline,
+    p_af2_msa_row_attn: metal.Pipeline,
+    p_af2_msa_col_attn: metal.Pipeline,
+    p_af2_masked_col_mean: metal.Pipeline,
+    p_af2_global_col_sdpa: metal.Pipeline,
+    p_af2_opm_raw: metal.Pipeline,
+    p_af2_div_add_pair: metal.Pipeline,
+    p_af2_pts_global: metal.Pipeline,
+    p_af2_ipa_attn: metal.Pipeline,
+    p_af2_ipa_out: metal.Pipeline,
+    p_af2_rigid_update: metal.Pipeline,
 
     pub fn init() !Engine {
         var diag: metal.Diag = .{};
@@ -190,6 +228,16 @@ pub const Engine = struct {
             .p_adaln_zero_mapped = try dev.pipeline("adaln_zero_mapped", &diag),
             .p_gated_add_mapped = try dev.pipeline("gated_add_mapped", &diag),
             .p_gather_cols_masked = try dev.pipeline("gather_cols_masked", &diag),
+            .p_af2_msa_row_attn = try dev.pipeline("af2_msa_row_attn", &diag),
+            .p_af2_msa_col_attn = try dev.pipeline("af2_msa_col_attn", &diag),
+            .p_af2_masked_col_mean = try dev.pipeline("af2_masked_col_mean", &diag),
+            .p_af2_global_col_sdpa = try dev.pipeline("af2_global_col_sdpa", &diag),
+            .p_af2_opm_raw = try dev.pipeline("af2_opm_raw", &diag),
+            .p_af2_div_add_pair = try dev.pipeline("af2_div_add_pair", &diag),
+            .p_af2_pts_global = try dev.pipeline("af2_pts_global", &diag),
+            .p_af2_ipa_attn = try dev.pipeline("af2_ipa_attn", &diag),
+            .p_af2_ipa_out = try dev.pipeline("af2_ipa_out", &diag),
+            .p_af2_rigid_update = try dev.pipeline("af2_rigid_update", &diag),
         };
     }
 
@@ -237,6 +285,16 @@ pub const Engine = struct {
         self.p_adaln_zero_mapped.deinit();
         self.p_gated_add_mapped.deinit();
         self.p_gather_cols_masked.deinit();
+        self.p_af2_msa_row_attn.deinit();
+        self.p_af2_msa_col_attn.deinit();
+        self.p_af2_masked_col_mean.deinit();
+        self.p_af2_global_col_sdpa.deinit();
+        self.p_af2_opm_raw.deinit();
+        self.p_af2_div_add_pair.deinit();
+        self.p_af2_pts_global.deinit();
+        self.p_af2_ipa_attn.deinit();
+        self.p_af2_ipa_out.deinit();
+        self.p_af2_rigid_update.deinit();
         self.dummy.deinit();
         self.dev.deinit();
     }
@@ -370,7 +428,7 @@ pub const Engine = struct {
         enc.setBuffer(w.buf, 0, 1);
         enc.setBuffer(bias orelse self.dummy, 0, 2);
         enc.setBuffer(y, 0, 3);
-        const mode: u32 = if (accumulate) 2 else if (bias != null) 1 else 0;
+        const mode: u32 = (@as(u32, @intFromBool(bias != null))) | (@as(u32, @intFromBool(accumulate)) << 1);
         enc.setValue(GemmParams{ .M = m, .N = n, .K = k, .has_bias = mode }, 4);
         const gx = (n + 63) / 64;
         const gy = (m + 63) / 64;
@@ -883,6 +941,118 @@ pub const Engine = struct {
             .use_mask = @intFromBool(mask != null),
         }, 4);
         enc.dispatchThreads(.{ .width = cols, .height = rows }, .{ .width = @min(cols, 64), .height = @min(rows, 4) });
+    }
+
+    pub fn af2MsaRowAttn(self: *const Engine, enc: *const metal.Encoder, q: metal.Buffer, k: metal.Buffer, v: metal.Buffer, g: metal.Buffer, bias: metal.Buffer, mask: metal.Buffer, o: metal.Buffer, S: u32, L: u32, H: u32, D: u32) void {
+        enc.setPipeline(self.p_af2_msa_row_attn);
+        enc.setBuffer(q, 0, 0);
+        enc.setBuffer(k, 0, 1);
+        enc.setBuffer(v, 0, 2);
+        enc.setBuffer(g, 0, 3);
+        enc.setBuffer(bias, 0, 4);
+        enc.setBuffer(mask, 0, 5);
+        enc.setBuffer(o, 0, 6);
+        enc.setValue(Af2MsaAttnParams{ .S = S, .L = L, .H = H, .D = D, .scale = 1.0 / @sqrt(@as(f32, @floatFromInt(D))) }, 7);
+        enc.dispatchGroups(.{ .width = L, .height = S, .depth = H }, .{ .width = 32 });
+    }
+
+    pub fn af2MsaColAttn(self: *const Engine, enc: *const metal.Encoder, q: metal.Buffer, k: metal.Buffer, v: metal.Buffer, g: metal.Buffer, mask: metal.Buffer, o: metal.Buffer, S: u32, L: u32, H: u32, D: u32) void {
+        enc.setPipeline(self.p_af2_msa_col_attn);
+        enc.setBuffer(q, 0, 0);
+        enc.setBuffer(k, 0, 1);
+        enc.setBuffer(v, 0, 2);
+        enc.setBuffer(g, 0, 3);
+        enc.setBuffer(mask, 0, 4);
+        enc.setBuffer(o, 0, 5);
+        enc.setValue(Af2MsaAttnParams{ .S = S, .L = L, .H = H, .D = D, .scale = 1.0 / @sqrt(@as(f32, @floatFromInt(D))) }, 6);
+        enc.dispatchGroups(.{ .width = S, .height = L, .depth = H }, .{ .width = 32 });
+    }
+
+    pub fn af2MaskedColMean(self: *const Engine, enc: *const metal.Encoder, x: metal.Buffer, mask: metal.Buffer, y: metal.Buffer, S: u32, L: u32, C: u32) void {
+        enc.setPipeline(self.p_af2_masked_col_mean);
+        enc.setBuffer(x, 0, 0);
+        enc.setBuffer(mask, 0, 1);
+        enc.setBuffer(y, 0, 2);
+        enc.setValue(Af2ColMeanParams{ .S = S, .L = L, .C = C }, 3);
+        enc.dispatchThreads(.{ .width = C, .height = L }, .{ .width = @min(C, 64), .height = @min(L, 4) });
+    }
+
+    pub fn af2GlobalColSdpa(self: *const Engine, enc: *const metal.Encoder, q: metal.Buffer, k: metal.Buffer, v: metal.Buffer, g: metal.Buffer, mask: metal.Buffer, o: metal.Buffer, S: u32, L: u32, H: u32, D: u32) void {
+        enc.setPipeline(self.p_af2_global_col_sdpa);
+        enc.setBuffer(q, 0, 0);
+        enc.setBuffer(k, 0, 1);
+        enc.setBuffer(v, 0, 2);
+        enc.setBuffer(g, 0, 3);
+        enc.setBuffer(mask, 0, 4);
+        enc.setBuffer(o, 0, 5);
+        enc.setValue(Af2MsaAttnParams{ .S = S, .L = L, .H = H, .D = D, .scale = 1.0 / @sqrt(@as(f32, @floatFromInt(D))) }, 6);
+        enc.dispatchGroups(.{ .width = L, .height = H }, .{ .width = 32 });
+    }
+
+    pub fn af2OpmRaw(self: *const Engine, enc: *const metal.Encoder, a: metal.Buffer, b: metal.Buffer, mask: metal.Buffer, o: metal.Buffer, norm: metal.Buffer, S: u32, L: u32, C: u32) void {
+        enc.setPipeline(self.p_af2_opm_raw);
+        enc.setBuffer(a, 0, 0);
+        enc.setBuffer(b, 0, 1);
+        enc.setBuffer(mask, 0, 2);
+        enc.setBuffer(o, 0, 3);
+        enc.setBuffer(norm, 0, 4);
+        enc.setValue(Af2OpmParams{ .S = S, .L = L, .C = C }, 5);
+        const cc = C * C;
+        enc.dispatchThreads(.{ .width = cc, .height = L, .depth = L }, .{ .width = @min(cc, 64), .height = @min(L, 4), .depth = 1 });
+    }
+
+    pub fn af2DivAddPair(self: *const Engine, enc: *const metal.Encoder, z: metal.Buffer, y: metal.Buffer, norm: metal.Buffer, L: u32, C: u32) void {
+        enc.setPipeline(self.p_af2_div_add_pair);
+        enc.setBuffer(z, 0, 0);
+        enc.setBuffer(y, 0, 1);
+        enc.setBuffer(norm, 0, 2);
+        enc.setValue(Af2DivAddParams{ .L = L, .C = C }, 3);
+        const pairs = L * L;
+        enc.dispatchThreads(.{ .width = C, .height = pairs }, .{ .width = @min(C, 64), .height = @min(pairs, 4) });
+    }
+
+    pub fn af2PtsGlobal(self: *const Engine, enc: *const metal.Encoder, proj: metal.Buffer, rig: metal.Buffer, out: metal.Buffer, L: u32, H: u32, P: u32, stride: u32, off: u32, is_multimer: bool) void {
+        enc.setPipeline(self.p_af2_pts_global);
+        enc.setBuffer(proj, 0, 0);
+        enc.setBuffer(rig, 0, 1);
+        enc.setBuffer(out, 0, 2);
+        enc.setValue(Af2PtsGlobalParams{ .L = L, .H = H, .P = P, .stride = stride, .off = off, .is_multimer = @intFromBool(is_multimer) }, 3);
+        enc.dispatchThreads(.{ .width = P, .height = H, .depth = L }, .{ .width = @min(P, 8), .height = @min(H, 12), .depth = 1 });
+    }
+
+    pub fn af2IpaAttn(self: *const Engine, enc: *const metal.Encoder, q_sc: metal.Buffer, k_sc: metal.Buffer, q_pt: metal.Buffer, k_pt: metal.Buffer, b2d: metal.Buffer, pw: metal.Buffer, seq_mask: metal.Buffer, attn: metal.Buffer, params: Af2IpaAttnParams) void {
+        enc.setPipeline(self.p_af2_ipa_attn);
+        enc.setBuffer(q_sc, 0, 0);
+        enc.setBuffer(k_sc, 0, 1);
+        enc.setBuffer(q_pt, 0, 2);
+        enc.setBuffer(k_pt, 0, 3);
+        enc.setBuffer(b2d, 0, 4);
+        enc.setBuffer(pw, 0, 5);
+        enc.setBuffer(seq_mask, 0, 6);
+        enc.setBuffer(attn, 0, 7);
+        enc.setValue(params, 8);
+        enc.dispatchGroups(.{ .width = params.L, .height = params.H }, .{ .width = 32 });
+    }
+
+    pub fn af2IpaOut(self: *const Engine, enc: *const metal.Encoder, attn: metal.Buffer, v_sc: metal.Buffer, v_pt: metal.Buffer, z: metal.Buffer, rig: metal.Buffer, fin: metal.Buffer, params: Af2IpaOutParams) void {
+        enc.setPipeline(self.p_af2_ipa_out);
+        enc.setBuffer(attn, 0, 0);
+        enc.setBuffer(v_sc, 0, 1);
+        enc.setBuffer(v_pt, 0, 2);
+        enc.setBuffer(z, 0, 3);
+        enc.setBuffer(rig, 0, 4);
+        enc.setBuffer(fin, 0, 5);
+        enc.setValue(params, 6);
+        const fw = params.H * params.Cs + 4 * params.H * params.Pv + params.H * params.Cz;
+        enc.dispatchThreads(.{ .width = fw, .height = params.L }, .{ .width = @min(fw, 64), .height = @min(params.L, 4) });
+    }
+
+    pub fn af2RigidUpdate(self: *const Engine, enc: *const metal.Encoder, rig: metal.Buffer, upd: metal.Buffer, L: u32) void {
+        enc.setPipeline(self.p_af2_rigid_update);
+        enc.setBuffer(rig, 0, 0);
+        enc.setBuffer(upd, 0, 1);
+        enc.setValue(Af2RigidUpdateParams{ .L = L }, 2);
+        enc.dispatchThreads(.{ .width = L }, .{ .width = @min(L, 64) });
     }
 };
 

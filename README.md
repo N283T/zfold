@@ -9,6 +9,7 @@ Standalone multi-model biomolecular structure prediction & equilibrium ensemble 
 | **Apple SimpleFold2** | `--model 155m\|410m\|850m\|3b` | up to **9.6B** | Protein monomers & multimers, A3M MSA (`E1-600M` + `ESMC-6B` + `BioMoleculeFlowTransformer` + `ConfidenceHead`) |
 | **Boltz-2** | `--model boltz2` | **521M** | **Proteins, DNA, RNA, SMILES & wwPDB CCD ligands** (pure-Zig 3D ETKDGv3/UFF conformers via [`zchem`](https://github.com/N283T/zchem)), A3M MSA, 64-block Pairformer trunk + EDM `AtomDiffusion` + 8-block `ConfidenceModule` (`pLDDT`, `pTM`, `ipTM`, `ligand_ipTM`, `gPDE`) |
 | **Microsoft BioEmu2** (`bioemu2-preview`) | `--model bioemu2` | **512M** | **Equilibrium structural ensembles & structure prediction** (`--bioemu2-mode equilibrium\|structure`, `--num-samples K`) across proteins, DNA/RNA, and SMILES/CCD ligands; `PairMixerSequenceEmbedder` (4 MSA + 48 PairMixer blocks) + 16-layer dual-stream EDM denoiser |
+| **DeepMind AlphaFold 2** (`model_1_ptm`, `model_1_multimer_v3`) | `--model af2\|af2-multimer` | **93M** | **Fast single-pass Evoformer + Invariant Point Attention (IPA) Structure Module** (monomer & multimer v3 auto-detected from `.safetensors`), A3M MSA + ExtraMSA stack, rigid-body torsion all-atom (`atom14 -> atom37`) reconstruction, `pLDDT`, `pTM`, `ipTM` |
 
 ## Architecture
 
@@ -24,12 +25,14 @@ Everything runs inside a single native Zig binary (`~1.5 MB`), with `zchem` as i
    - Full `InputEmbedder` (`AtomEncoder` + 3-layer windowed `W=32, H=128` `AtomAttentionEncoder` + per-token `mol_type` conditioning), `RelativePositionEncoder`, `ContactConditioning`, `token_bonds` / `token_bonds_type`, 4-block `MSAModule`, 64-block `PairformerModule` with recycling, `DistogramModule`, `DiffusionConditioning`, EDM `AtomDiffusion` (SO(3) augmentation + pure-Zig 3×3 Jacobi SVD Kabsch `weightedRigidAlign`), and 8-block `ConfidenceModule` (with dynamic nonpolymer frames and `ligand_iptm`).
 4. **BioEmu2 Engine** (`src/bioemu2.zig`)
    - Full `bioemu2-preview` `InputEmbedder` (`s_inputs [T, 455]`), `PairMixerSequenceEmbedder` (method conditioning `4=equilibrium` / `7=structure`, 4 MSA layers + 48 PairMixer blocks × 4 passes), 64-bin `DistogramModule`, and 16-layer dual-stream `BioMoaCModel` EDM denoiser (windowed atom transformer `q [N, 128]`, global token transformer `a [T, 768]`, bidirectional adaLN-Zero SwiGLU coupling `896 -> 128/768`, dual-stream readout).
-5. **SimpleFold2 Stack** (`src/e1.zig`, `src/esmc.zig`, `src/sf2.zig`, `src/confidence.zig`)
+5. **AlphaFold 2 Engine** (`src/af2.zig`, `src/af2_constants.zig`)
+   - Unified monomer (`model_1..5_ptm`) and multimer (`model_1..5_multimer_v3`) graph: `InputEmbedder` + `RecyclingEmbedder` (15-bin pseudo-beta distogram), 4-block `ExtraMSAStack` (Global Column Attention), 48-block `EvoformerStack` (Row/Col Attention, OuterProductMean, Triangle Multiplication & Attention), 8-iteration shared-weight IPA + `QuatRigid` Structure Module, torsion `AngleResnet` + canonical `atom14 -> atom37` reconstruction, and `pLDDT` / `PAE` / `pTM` / `ipTM` heads.
+6. **SimpleFold2 Stack** (`src/e1.zig`, `src/esmc.zig`, `src/sf2.zig`, `src/confidence.zig`)
    - Profluent-Bio `E1-600M` (30 layers), Biohub `ESMC-6B` (80 layers, 6-shard `mmap`), `BioMoleculeFlowTransformer` (`155m..3b`), and `SimpleFold2-Confidence`.
-6. **Native Apple Metal Compute Engine** (`src/metal.zig`, `src/gpu.zig`, `src/shaders/ops.metal`)
+7. **Native Apple Metal Compute Engine** (`src/metal.zig`, `src/gpu.zig`, `src/shaders/ops.metal`)
    - Runtime `dlopen` of `Metal.framework` + embedded MSL 3.1 kernels (`fastMathEnabled = false`, native `bfloat`).
-   - Custom `simdgroup_float8x8` F32/BF16 GEMM, O(1)-memory online-softmax SDPA (global, block-local, sequence-ID, pair-biased gated, and `W=32, H=128` windowed atom SDPA), packed `TriMul`, `TriAttn`, MSA `PairWeightedAveraging` & `OuterProductMean`, mapped `AdaLN-Zero` & `GatedAdd`, race-free `LayerNorm` / `RMSNorm`, 1D/4D RoPE, and token pooling.
-7. **Biomolecular Structure Output** (`src/cif_writer.zig`)
+   - Custom `simdgroup_float8x8` F32/BF16 GEMM (with fused bias + accumulation), O(1)-memory online-softmax SDPA (global, block-local, sequence-ID, pair-biased gated, MSA row/col/global, and `W=32, H=128` windowed atom SDPA), packed `TriMul`, `TriAttn`, MSA `PairWeightedAveraging` & `OuterProductMean`, IPA & `QuatRigid`, mapped `AdaLN-Zero` & `GatedAdd`, race-free `LayerNorm` / `RMSNorm`, 1D/4D RoPE, and token pooling.
+8. **Biomolecular Structure Output** (`src/cif_writer.zig`, `src/af2.zig`)
    - Writes standard mmCIF (`.cif`) or PDB (`.pdb`) all-atom coordinates for proteins (`ATOM`), DNA/RNA (`ATOM` with `DA/DG/DC/DT/A/G/C/U`), and small-molecule ligands (`HETATM` with element symbols and per-atom pLDDT B-factors).
 
 ## Verification & Benchmarks (Apple M5 Ultra, 96 GiB)
@@ -43,6 +46,8 @@ All three model families achieve `~1e-7` to `~1e-6` relative L2 parity against u
 | **Boltz-2** (`1L2Y`, 3 recycles) | `6.40e-8` | `1.07e-6` | `3.30e-7` | **`1.95e-6`** (`0.000019 Å`) | `pLDDT 96.14 vs 96.14`, `pTM 0.5007 vs 0.5007` |
 | **Boltz-2 4-Entity Complex** (`Prot + DNA + RNA + CCD GOL`) | `1.37e-7` | `1.02e-6` | `4.58e-7` | **`2.08e-6`** (`0.000018 Å`) | `pLDDT 68.33 vs 68.33`, `pTM 0.3076`, `ipTM 0.2042`, `gPDE 0.4923` (exact 4-digit match) |
 | **BioEmu2** (`1L2Y`, equilibrium, 2 passes) | `1.49e-7` | `3.22e-8` | `2.92e-7` | **`6.52e-6`** (`0.000038 Å`) | `ctx_q0 = 0.00e+00`, bitwise `0`-byte diff across runs |
+| **AlphaFold 2 Monomer** (`model_1_ptm`, `1L2Y`, 4 passes) | `3.94e-8` (`m_init`) | `3.13e-7` (`single`) | `3.77e-7` (`pair`) | **`1.73e-6`** (`pos37`, `0.000004 Å`) | `pLDDT 88.42 vs 88.42`, `pTM 0.1142 vs 0.1142` (`0.64 s`) |
+| **AlphaFold 2 Multimer** (`model_1_multimer_v3`, `1L2Y`, 4 passes) | `3.21e-8` (`m_init`) | `4.27e-7` (`single`) | `5.42e-7` (`pair`) | **`6.26e-7`** (`pos37`, `0.000001 Å`) | `pLDDT 66.96 vs 66.96`, `pTM 0.0656 vs 0.0656` (`0.63 s`) |
 | **SimpleFold2-155M** (`1L2Y` vs IEEE FP32) | — | — | — | `6.33e-6` (vel0) | 20-step Kabsch RMSD **`0.00053 Å`**, `pLDDT` RMSE `0.0030` |
 
 ### 2. Biomolecular Complexes (DNA, RNA, SMILES Ligands — Boltz-2 `--bf16 --steps 200`)
@@ -55,15 +60,15 @@ All three model families achieve `~1e-7` to `~1e-6` relative L2 parity against u
 
 ### 3. Experimental Crystal / NMR Folding & BioEmu2 Ensembles (`--bf16 --steps 200 --seed 42`)
 
-| Target | Len | Mode | **Boltz-2 Cα RMSD (TM)** | **BioEmu2 Cα RMSD (TM)** | **SF2-3B Cα RMSD (TM)** |
-|---|---:|---|---:|---:|---:|
-| `1L2Y` (Trp-cage) | 20 | zero MSA | **0.55 Å (0.527)** (13.2 s) | **0.30 Å (0.765)** (14.5 s); eq 5-sample `0.58–1.94 Å` (diversity `1.71 Å`) | 0.67 Å (0.485) (41.0 s) |
-| `6MRR` (de novo NTF2) | 68 | zero MSA | **0.46 Å (0.978)** (15.3 s) | **1.61 Å (0.912)** (16.8 s) | **0.32 Å (0.988)** (44.5 s) |
-| `2GB1` (Protein G) | 56 | zero MSA | **1.00 Å (0.870)** (17.8 s) | 3.06 Å (0.627) (19.0 s) | **0.96 Å (0.876)** (47.8 s) |
-| `1UBQ` (Ubiquitin) | 76 | zero MSA | **1.84 Å (0.937)** (15.5 s) | — | 1.96 Å (0.924) (30.2 s) |
-| `1QYS` (Top7) | 91 | zero MSA | 3.36 Å (0.692) (15.9 s) | — | **1.19 Å (0.919)** (29.7 s) |
-| `1BRS` (Barnase–Barstar) | 197 | zero MSA (2 chains) | 15.50 Å (needs MSA) | — | **0.37 Å (0.995)** (35.8 s) |
-| `5CAJ` + `5caj-a.a3m` | 261 | A3M MSA | **1.66 Å (0.965)** (`pTM=0.912`, 35.8 s) | — | 1.79 Å (0.968, 155M, 11.3 s) |
+| Target | Len | Mode | **AlphaFold 2 Cα RMSD (TM)** | **Boltz-2 Cα RMSD (TM)** | **BioEmu2 Cα RMSD (TM)** | **SF2-3B Cα RMSD (TM)** |
+|---|---:|---|---:|---:|---:|---:|
+| `1L2Y` (Trp-cage) | 20 | zero MSA | **0.61 Å** (`pLDDT=88.4`, **1.0 s**) | **0.55 Å (0.527)** (13.2 s) | **0.30 Å (0.765)** (14.5 s); eq 5-sample `0.58–1.94 Å` (diversity `1.71 Å`) | 0.67 Å (0.485) (41.0 s) |
+| `6MRR` (de novo NTF2) | 68 | zero MSA | **1.89 Å (0.857)** (`pLDDT=85.1`, **0.83 s**); multimer **1.84 Å** (**0.87 s**) | **0.46 Å (0.978)** (15.3 s) | **1.61 Å (0.912)** (16.8 s) | **0.32 Å (0.988)** (44.5 s) |
+| `2GB1` (Protein G) | 56 | zero MSA | — | **1.00 Å (0.870)** (17.8 s) | 3.06 Å (0.627) (19.0 s) | **0.96 Å (0.876)** (47.8 s) |
+| `1UBQ` (Ubiquitin) | 76 | zero MSA | — | **1.84 Å (0.937)** (15.5 s) | — | 1.96 Å (0.924) (30.2 s) |
+| `1QYS` (Top7) | 91 | zero MSA | — | 3.36 Å (0.692) (15.9 s) | — | **1.19 Å (0.919)** (29.7 s) |
+| `1BRS` (Barnase–Barstar) | 197 | zero MSA (2 chains) | — | 15.50 Å (needs MSA) | — | **0.37 Å (0.995)** (35.8 s) |
+| `5CAJ` + `5caj-a.a3m` | 261 | A3M MSA | **1.81 Å (0.962)** (`pLDDT=94.2`, `pTM=0.907`, 28.6 s) | **1.66 Å (0.965)** (`pTM=0.912`, 35.8 s) | — | 1.79 Å (0.968, 155M, 11.3 s) |
 
 ## Build & Usage
 
@@ -76,6 +81,7 @@ zig build test --summary all
 
 ### Model Weights
 
+- **AlphaFold 2** (`~/.cache/zfold/af2/model_1_ptm.safetensors`, `model_1_multimer_v3.safetensors`, or `--af2-weights`): standard `.safetensors` directly from [`biofold-jl/alphafold2`](https://huggingface.co/biofold-jl/alphafold2) (DeepMind CC BY 4.0 weights)
 - **Boltz-2** (`~/.cache/zfold/boltz2/model.safetensors`): exported from `boltz-community/boltz-2` `boltz2_conf.ckpt` via `scripts/export_boltz2_safetensors.py`
 - **BioEmu2** (`~/.cache/zfold/bioemu2/model.safetensors`): exported from `microsoft/bioemu2` `checkpoints/bioemu2-preview/checkpoint.ckpt` via `scripts/export_bioemu2_safetensors.py`
 - **SimpleFold2** (`~/.cache/simplefold2/` or `--cache-dir`): `e1-600m`, `esmc-6b`, `simplefold2_{155m,410m,850m,3b}`, `simplefold2_confidence`
@@ -83,6 +89,10 @@ zig build test --summary all
 ### Examples
 
 ```bash
+# AlphaFold 2 (monomer or multimer, ~0.8 s for 68 aa on M5 Ultra)
+./zig-out/bin/zfold --model af2 --bf16 --sequence GWSTELEKHREELKEFLKKEGITNVEIRIDNGRLEVRVEGGTERLKRFLEELRQKLEKKGYTVDIKIE -o 6mrr_af2.cif
+./zig-out/bin/zfold --model af2 --bf16 --fasta target.fa --msa target.a3m -o target_af2.pdb
+
 # Boltz-2 protein + SMILES ligand (pure Zig 3D conformer via zchem, zero Python/RDKit)
 ./zig-out/bin/zfold --model boltz2 --bf16 \
   --sequence EAGITGTWYNQLGSTFIVTAGADGALTGTYESAVGNAESRYVLTGRYDSAPATDGSGTALGWTVAWKNNYRNAHSATTWSGQYVGGAEARINTQWLLTSGTTEANAWKSTLVGHDTFTKVKPSAAS \
@@ -106,4 +116,4 @@ zig build test --summary all
 
 ## License
 
-MIT (see [LICENSE](LICENSE)). Reference architectures and pretrained model weights are copyright their respective authors (MIT Boltz team, Microsoft Research BioEmu team, Apple Inc., Profluent Bio, Chan Zuckerberg Biohub).
+MIT (see [LICENSE](LICENSE)). Reference architectures and pretrained model weights are copyright their respective authors (Google DeepMind AlphaFold 2 CC BY 4.0, MIT Boltz team, Microsoft Research BioEmu team, Apple Inc., Profluent Bio, Chan Zuckerberg Biohub).

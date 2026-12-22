@@ -15,6 +15,8 @@ pub const confidence = @import("confidence.zig");
 pub const pairformer = @import("pairformer.zig");
 pub const boltz2 = @import("boltz2.zig");
 pub const bioemu2 = @import("bioemu2.zig");
+pub const af2_constants = @import("af2_constants.zig");
+pub const af2 = @import("af2.zig");
 pub const cif_writer = @import("cif_writer.zig");
 
 test {
@@ -26,4 +28,5 @@ test {
     _ = ligand;
     _ = boltz2;
     _ = bioemu2;
+    _ = af2;
 }

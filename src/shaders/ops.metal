@@ -103,8 +103,8 @@ inline void gemm_nt_impl(
                 const uint n = n0 + sn + j * 8 + q % 8;
                 if (m < p.M && n < p.N) {
                     float v = st[q];
-                    if (p.has_bias == 1) v += bias[n];
-                    else if (p.has_bias == 2) v += Y[(ulong)m * p.N + n];
+                    if (p.has_bias & 1u) v += bias[n];
+                    if (p.has_bias & 2u) v += Y[(ulong)m * p.N + n];
                     Y[(ulong)m * p.N + n] = v;
                 }
             }
@@ -1388,4 +1388,488 @@ kernel void gather_cols_masked(
         v = src[(ulong)idx[r] * p.cols + c];
     }
     dst[(ulong)r * p.dst_stride + p.dst_off + c] = v;
+}
+
+// ============================================================================
+// 10. AlphaFold 2 kernels: MSA Row/Col/Global Attention, OPM, IPA, Rigid Update
+// ============================================================================
+
+struct Af2MsaAttnParams {
+    uint S;
+    uint L;
+    uint H;
+    uint D;
+    float scale;
+};
+
+// MSA Row Attention with Pair Bias + fused sigmoid gate:
+// Q, K, V, G, O: [S, L, H*D], B: [L, L, H], mask: [S, L].
+// 1 simdgroup (32 threads) per (i, s, h).
+kernel void af2_msa_row_attn(
+    device const float *Q [[buffer(0)]],
+    device const float *K [[buffer(1)]],
+    device const float *V [[buffer(2)]],
+    device const float *G [[buffer(3)]],
+    device const float *B [[buffer(4)]],
+    device const float *mask [[buffer(5)]],
+    device float *O [[buffer(6)]],
+    constant Af2MsaAttnParams &p [[buffer(7)]],
+    uint3 tg [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_threadgroup]]
+) {
+    const uint i = tg.x;
+    const uint s = tg.y;
+    const uint h = tg.z;
+    if (i >= p.L || s >= p.S || h >= p.H) return;
+
+    const ulong hd = (ulong)p.H * p.D;
+    const ulong q_base = ((ulong)s * p.L + i) * hd + (ulong)h * p.D;
+    float q_reg[8];
+    float acc[8];
+    const uint chunks = (p.D + 31) / 32;
+    for (uint c = 0; c < chunks; c++) {
+        const uint d = lane + c * 32;
+        q_reg[c] = (d < p.D) ? Q[q_base + d] : 0.0f;
+        acc[c] = 0.0f;
+    }
+
+    float m_i = -INFINITY;
+    float l_i = 0.0f;
+    for (uint k = 0; k < p.L; k++) {
+        const ulong kv_base = ((ulong)s * p.L + k) * hd + (ulong)h * p.D;
+        float partial = 0.0f;
+        for (uint c = 0; c < chunks; c++) {
+            const uint d = lane + c * 32;
+            if (d < p.D) partial += q_reg[c] * K[kv_base + d];
+        }
+        const float m_bias = (1.0f - mask[(ulong)s * p.L + k]) * (-1e9f);
+        const float score = simd_sum(partial) * p.scale + B[((ulong)i * p.L + k) * p.H + h] + m_bias;
+        const float m_new = max(m_i, score);
+        const float alpha = (m_i == -INFINITY) ? 0.0f : exp(m_i - m_new);
+        const float prob = exp(score - m_new);
+        l_i = l_i * alpha + prob;
+        for (uint c = 0; c < chunks; c++) {
+            const uint d = lane + c * 32;
+            if (d < p.D) acc[c] = acc[c] * alpha + prob * V[kv_base + d];
+        }
+        m_i = m_new;
+    }
+
+    const float inv_l = (l_i > 0.0f) ? (1.0f / l_i) : 0.0f;
+    for (uint c = 0; c < chunks; c++) {
+        const uint d = lane + c * 32;
+        if (d < p.D) {
+            O[q_base + d] = sigmoid_f(G[q_base + d]) * (acc[c] * inv_l);
+        }
+    }
+}
+
+// MSA Column Attention + fused sigmoid gate:
+// Q, K, V, G, O: [S, L, H*D], mask: [S, L]. Attends over k in 0..S-1 for fixed column i.
+// 1 simdgroup (32 threads) per (s, i, h).
+kernel void af2_msa_col_attn(
+    device const float *Q [[buffer(0)]],
+    device const float *K [[buffer(1)]],
+    device const float *V [[buffer(2)]],
+    device const float *G [[buffer(3)]],
+    device const float *mask [[buffer(4)]],
+    device float *O [[buffer(5)]],
+    constant Af2MsaAttnParams &p [[buffer(6)]],
+    uint3 tg [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_threadgroup]]
+) {
+    const uint s = tg.x;
+    const uint i = tg.y;
+    const uint h = tg.z;
+    if (s >= p.S || i >= p.L || h >= p.H) return;
+
+    const ulong hd = (ulong)p.H * p.D;
+    const ulong q_base = ((ulong)s * p.L + i) * hd + (ulong)h * p.D;
+    float q_reg[8];
+    float acc[8];
+    const uint chunks = (p.D + 31) / 32;
+    for (uint c = 0; c < chunks; c++) {
+        const uint d = lane + c * 32;
+        q_reg[c] = (d < p.D) ? Q[q_base + d] : 0.0f;
+        acc[c] = 0.0f;
+    }
+
+    float m_i = -INFINITY;
+    float l_i = 0.0f;
+    for (uint k = 0; k < p.S; k++) {
+        const ulong kv_base = ((ulong)k * p.L + i) * hd + (ulong)h * p.D;
+        float partial = 0.0f;
+        for (uint c = 0; c < chunks; c++) {
+            const uint d = lane + c * 32;
+            if (d < p.D) partial += q_reg[c] * K[kv_base + d];
+        }
+        const float m_bias = (1.0f - mask[(ulong)k * p.L + i]) * (-1e9f);
+        const float score = simd_sum(partial) * p.scale + m_bias;
+        const float m_new = max(m_i, score);
+        const float alpha = (m_i == -INFINITY) ? 0.0f : exp(m_i - m_new);
+        const float prob = exp(score - m_new);
+        l_i = l_i * alpha + prob;
+        for (uint c = 0; c < chunks; c++) {
+            const uint d = lane + c * 32;
+            if (d < p.D) acc[c] = acc[c] * alpha + prob * V[kv_base + d];
+        }
+        m_i = m_new;
+    }
+
+    const float inv_l = (l_i > 0.0f) ? (1.0f / l_i) : 0.0f;
+    for (uint c = 0; c < chunks; c++) {
+        const uint d = lane + c * 32;
+        if (d < p.D) {
+            O[q_base + d] = sigmoid_f(G[q_base + d]) * (acc[c] * inv_l);
+        }
+    }
+}
+
+// Masked column mean: Y[i, c] = (sum_s mask[s, i] * X[s, i, c]) / (sum_s mask[s, i] + 1e-10)
+struct Af2ColMeanParams { uint S; uint L; uint C; };
+kernel void af2_masked_col_mean(
+    device const float *X [[buffer(0)]],
+    device const float *mask [[buffer(1)]],
+    device float *Y [[buffer(2)]],
+    constant Af2ColMeanParams &p [[buffer(3)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    const uint c = gid.x;
+    const uint i = gid.y;
+    if (c >= p.C || i >= p.L) return;
+    float acc = 0.0f;
+    float msum = 0.0f;
+    for (uint s = 0; s < p.S; s++) {
+        const float m = mask[(ulong)s * p.L + i];
+        acc += m * X[((ulong)s * p.L + i) * p.C + c];
+        msum += m;
+    }
+    Y[(ulong)i * p.C + c] = acc / (msum + 1e-10f);
+}
+
+// ExtraMSA Global Column Attention:
+// Q: [L, H*D], K: [S, L, D] (shared across heads), V: [S, L, D], G: [S, L, H*D], mask: [S, L], O: [S, L, H*D].
+// 1 simdgroup (32 threads) per (i, h).
+kernel void af2_global_col_sdpa(
+    device const float *Q [[buffer(0)]],
+    device const float *K [[buffer(1)]],
+    device const float *V [[buffer(2)]],
+    device const float *G [[buffer(3)]],
+    device const float *mask [[buffer(4)]],
+    device float *O [[buffer(5)]],
+    constant Af2MsaAttnParams &p [[buffer(6)]],
+    uint2 tg [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_threadgroup]]
+) {
+    const uint i = tg.x;
+    const uint h = tg.y;
+    if (i >= p.L || h >= p.H) return;
+
+    const ulong hd = (ulong)p.H * p.D;
+    const ulong q_base = (ulong)i * hd + (ulong)h * p.D;
+    float q_reg[4];
+    float acc[4];
+    const uint chunks = (p.D + 31) / 32;
+    for (uint c = 0; c < chunks; c++) {
+        const uint d = lane + c * 32;
+        q_reg[c] = (d < p.D) ? Q[q_base + d] : 0.0f;
+        acc[c] = 0.0f;
+    }
+
+    float m_i = -INFINITY;
+    float l_i = 0.0f;
+    for (uint s = 0; s < p.S; s++) {
+        const ulong kv_base = ((ulong)s * p.L + i) * p.D;
+        float partial = 0.0f;
+        for (uint c = 0; c < chunks; c++) {
+            const uint d = lane + c * 32;
+            if (d < p.D) partial += q_reg[c] * K[kv_base + d];
+        }
+        const float m_bias = (1.0f - mask[(ulong)s * p.L + i]) * (-1e9f);
+        const float score = simd_sum(partial) * p.scale + m_bias;
+        const float m_new = max(m_i, score);
+        const float alpha = (m_i == -INFINITY) ? 0.0f : exp(m_i - m_new);
+        const float prob = exp(score - m_new);
+        l_i = l_i * alpha + prob;
+        for (uint c = 0; c < chunks; c++) {
+            const uint d = lane + c * 32;
+            if (d < p.D) acc[c] = acc[c] * alpha + prob * V[kv_base + d];
+        }
+        m_i = m_new;
+    }
+
+    const float inv_l = (l_i > 0.0f) ? (1.0f / l_i) : 0.0f;
+    for (uint c = 0; c < chunks; c++) acc[c] *= inv_l;
+
+    for (uint s = 0; s < p.S; s++) {
+        const ulong out_base = ((ulong)s * p.L + i) * hd + (ulong)h * p.D;
+        for (uint c = 0; c < chunks; c++) {
+            const uint d = lane + c * 32;
+            if (d < p.D) {
+                O[out_base + d] = sigmoid_f(G[out_base + d]) * acc[c];
+            }
+        }
+    }
+}
+
+// AF2 OuterProductMean raw sum + norm:
+// A, B: [S, L, C], mask: [S, L] -> O: [L, L, C*C], norm: [L, L] (1e-3 + sum_s mask[s,i]*mask[s,j]).
+struct Af2OpmParams { uint S; uint L; uint C; };
+kernel void af2_opm_raw(
+    device const float *A [[buffer(0)]],
+    device const float *B [[buffer(1)]],
+    device const float *mask [[buffer(2)]],
+    device float *O [[buffer(3)]],
+    device float *norm [[buffer(4)]],
+    constant Af2OpmParams &p [[buffer(5)]],
+    uint3 gid [[thread_position_in_grid]]
+) {
+    const uint cd = gid.x;
+    const uint j = gid.y;
+    const uint i = gid.z;
+    const uint CC = p.C * p.C;
+    if (cd >= CC || j >= p.L || i >= p.L) return;
+    const uint c = cd / p.C;
+    const uint d = cd % p.C;
+    float num = 0.0f;
+    float den = 0.0f;
+    for (uint s = 0; s < p.S; s++) {
+        const float mi = mask[(ulong)s * p.L + i];
+        const float mj = mask[(ulong)s * p.L + j];
+        num += (A[((ulong)s * p.L + i) * p.C + c] * mi) * (B[((ulong)s * p.L + j) * p.C + d] * mj);
+        den += mi * mj;
+    }
+    const ulong ij = (ulong)i * p.L + j;
+    O[ij * CC + cd] = num;
+    if (cd == 0) norm[ij] = den + 1e-3f;
+}
+
+// Z[i, j, c] += Y[i, j, c] / norm[i, j]
+struct Af2DivAddParams { uint L; uint C; };
+kernel void af2_div_add_pair(
+    device float *Z [[buffer(0)]],
+    device const float *Y [[buffer(1)]],
+    device const float *norm [[buffer(2)]],
+    constant Af2DivAddParams &p [[buffer(3)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    const uint c = gid.x;
+    const uint ij = gid.y;
+    if (c >= p.C || ij >= p.L * p.L) return;
+    const ulong idx = (ulong)ij * p.C + c;
+    Z[idx] += Y[idx] / norm[ij];
+}
+
+// AF2 Structure Module: local points -> global points via rigid [L, 12]
+// is_multimer == 0: proj[i, off + xyz * (H*P) + h * P + p]
+// is_multimer == 1: proj[i, off + (h * 3 + xyz) * P + p]
+// out: [L, H, P, 3]
+struct Af2PtsGlobalParams { uint L; uint H; uint P; uint stride; uint off; uint is_multimer; };
+kernel void af2_pts_global(
+    device const float *proj [[buffer(0)]],
+    device const float *rig [[buffer(1)]],
+    device float *out [[buffer(2)]],
+    constant Af2PtsGlobalParams &p [[buffer(3)]],
+    uint3 gid [[thread_position_in_grid]]
+) {
+    const uint pt = gid.x;
+    const uint h = gid.y;
+    const uint i = gid.z;
+    if (pt >= p.P || h >= p.H || i >= p.L) return;
+
+    device const float *src = proj + (ulong)i * p.stride + p.off;
+    float lx, ly, lz;
+    if (p.is_multimer == 0) {
+        const uint hp = p.H * p.P;
+        const uint idx = h * p.P + pt;
+        lx = src[idx];
+        ly = src[hp + idx];
+        lz = src[2 * hp + idx];
+    } else {
+        const uint base = h * 3 * p.P;
+        lx = src[base + pt];
+        ly = src[base + p.P + pt];
+        lz = src[base + 2 * p.P + pt];
+    }
+    device const float *r = rig + (ulong)i * 12;
+    device float *dst = out + (((ulong)i * p.H + h) * p.P + pt) * 3;
+    dst[0] = r[0] * lx + r[1] * ly + r[2] * lz + r[9];
+    dst[1] = r[3] * lx + r[4] * ly + r[5] * lz + r[10];
+    dst[2] = r[6] * lx + r[7] * ly + r[8] * lz + r[11];
+}
+
+// AF2 IPA Attention Weights: attn[q, k, h] = softmax_k(logits)
+// 1 simdgroup (32 threads) per (q, h).
+struct Af2IpaAttnParams {
+    uint L;
+    uint H;
+    uint Cs;
+    uint Pq;
+    uint q_stride;
+    uint q_head_stride;
+    uint k_stride;
+    uint k_off;
+    uint k_head_stride;
+    float q_scale;
+};
+kernel void af2_ipa_attn(
+    device const float *Q_sc [[buffer(0)]],
+    device const float *K_sc [[buffer(1)]],
+    device const float *Q_pt [[buffer(2)]],
+    device const float *K_pt [[buffer(3)]],
+    device const float *B2d [[buffer(4)]],
+    device const float *pw [[buffer(5)]],
+    device const float *seq_mask [[buffer(6)]],
+    device float *attn [[buffer(7)]],
+    constant Af2IpaAttnParams &p [[buffer(8)]],
+    uint2 tg [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_threadgroup]]
+) {
+    const uint q = tg.x;
+    const uint h = tg.y;
+    if (q >= p.L || h >= p.H) return;
+
+    device const float *q_s = Q_sc + (ulong)q * p.q_stride + (ulong)h * p.q_head_stride;
+    device const float *q_p = Q_pt + ((ulong)q * p.H + h) * p.Pq * 3;
+    const float w_h = pw[h];
+    const float mq = seq_mask[q];
+    const float inv_sqrt3 = 0.5773502691896258f;
+
+    float mx = -INFINITY;
+    for (uint k = lane; k < p.L; k += 32) {
+        device const float *k_s = K_sc + (ulong)k * p.k_stride + p.k_off + (ulong)h * p.k_head_stride;
+        float sc = 0.0f;
+        for (uint c = 0; c < p.Cs; c++) sc += (q_s[c] * p.q_scale) * k_s[c];
+        device const float *k_p = K_pt + ((ulong)k * p.H + h) * p.Pq * 3;
+        float d2 = 0.0f;
+        for (uint j = 0; j < p.Pq * 3; j++) {
+            float d = q_p[j] - k_p[j];
+            d2 += d * d;
+        }
+        float s = (sc + B2d[((ulong)q * p.L + k) * p.H + h] - 0.5f * w_h * d2 - 1e5f * (1.0f - mq * seq_mask[k])) * inv_sqrt3;
+        attn[((ulong)q * p.L + k) * p.H + h] = s;
+        mx = max(mx, s);
+    }
+    mx = simd_max(mx);
+    float sum = 0.0f;
+    for (uint k = lane; k < p.L; k += 32) {
+        float e = exp(attn[((ulong)q * p.L + k) * p.H + h] - mx);
+        attn[((ulong)q * p.L + k) * p.H + h] = e;
+        sum += e;
+    }
+    sum = simd_sum(sum);
+    const float inv = (sum > 0.0f) ? (1.0f / sum) : 0.0f;
+    for (uint k = lane; k < p.L; k += 32) {
+        attn[((ulong)q * p.L + k) * p.H + h] *= inv;
+    }
+}
+
+// AF2 IPA Output concat: fin[q, H*Cs | H*Pv (x) | H*Pv (y) | H*Pv (z) | H*Pv (norm) | H*Cz]
+struct Af2IpaOutParams {
+    uint L;
+    uint H;
+    uint Cs;
+    uint Pv;
+    uint Cz;
+    uint v_stride;
+    uint v_off;
+    uint v_head_stride;
+};
+kernel void af2_ipa_out(
+    device const float *attn [[buffer(0)]],
+    device const float *V_sc [[buffer(1)]],
+    device const float *V_pt [[buffer(2)]],
+    device const float *Z [[buffer(3)]],
+    device const float *rig [[buffer(4)]],
+    device float *fin [[buffer(5)]],
+    constant Af2IpaOutParams &p [[buffer(6)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    const uint col = gid.x;
+    const uint q = gid.y;
+    const uint n_sc = p.H * p.Cs;
+    const uint n_pt = p.H * p.Pv;
+    const uint n_pair = p.H * p.Cz;
+    const uint fw = n_sc + 4 * n_pt + n_pair;
+    if (q >= p.L || col >= fw) return;
+
+    device float *out = fin + (ulong)q * fw;
+    if (col < n_sc) {
+        const uint h = col / p.Cs;
+        const uint c = col % p.Cs;
+        float acc = 0.0f;
+        for (uint k = 0; k < p.L; k++) {
+            acc += attn[((ulong)q * p.L + k) * p.H + h] * V_sc[(ulong)k * p.v_stride + p.v_off + (ulong)h * p.v_head_stride + c];
+        }
+        out[col] = acc;
+    } else if (col < n_sc + n_pt) {
+        // Compute all 4 point components (x, y, z, norm) once per (h, pt)
+        const uint hp = col - n_sc;
+        const uint h = hp / p.Pv;
+        const uint pt = hp % p.Pv;
+        float gx = 0.0f, gy = 0.0f, gz = 0.0f;
+        for (uint k = 0; k < p.L; k++) {
+            const float a = attn[((ulong)q * p.L + k) * p.H + h];
+            device const float *vp = V_pt + (((ulong)k * p.H + h) * p.Pv + pt) * 3;
+            gx += a * vp[0];
+            gy += a * vp[1];
+            gz += a * vp[2];
+        }
+        device const float *r = rig + (ulong)q * 12;
+        const float dx = gx - r[9];
+        const float dy = gy - r[10];
+        const float dz = gz - r[11];
+        const float lx = r[0] * dx + r[3] * dy + r[6] * dz;
+        const float ly = r[1] * dx + r[4] * dy + r[7] * dz;
+        const float lz = r[2] * dx + r[5] * dy + r[8] * dz;
+        out[n_sc + hp] = lx;
+        out[n_sc + n_pt + hp] = ly;
+        out[n_sc + 2 * n_pt + hp] = lz;
+        out[n_sc + 3 * n_pt + hp] = sqrt(max(lx * lx + ly * ly + lz * lz, 1e-8f));
+    } else if (col >= n_sc + 4 * n_pt) {
+        const uint hc = col - (n_sc + 4 * n_pt);
+        const uint h = hc / p.Cz;
+        const uint c = hc % p.Cz;
+        float acc = 0.0f;
+        for (uint k = 0; k < p.L; k++) {
+            acc += attn[((ulong)q * p.L + k) * p.H + h] * Z[((ulong)q * p.L + k) * p.Cz + c];
+        }
+        out[col] = acc;
+    }
+}
+
+// AF2 QuatRigid update: rig[i] = rig[i] @ quat_rigid(upd[i])
+struct Af2RigidUpdateParams { uint L; };
+kernel void af2_rigid_update(
+    device float *rig [[buffer(0)]],
+    device const float *upd [[buffer(1)]],
+    constant Af2RigidUpdateParams &p [[buffer(2)]],
+    uint i [[thread_position_in_grid]]
+) {
+    if (i >= p.L) return;
+    device const float *u = upd + (ulong)i * 6;
+    float w = 1.0f, x = u[0], y = u[1], z = u[2];
+    float inv = rsqrt(max(1e-12f, w * w + x * x + y * y + z * z));
+    w *= inv; x *= inv; y *= inv; z *= inv;
+    float U[9] = {
+        1.0f - 2.0f * (y * y + z * z), 2.0f * (x * y - w * z),        2.0f * (x * z + w * y),
+        2.0f * (x * y + w * z),        1.0f - 2.0f * (x * x + z * z), 2.0f * (y * z - w * x),
+        2.0f * (x * z - w * y),        2.0f * (y * z + w * x),        1.0f - 2.0f * (x * x + y * y)
+    };
+    device float *r = rig + (ulong)i * 12;
+    float R[9];
+    for (int k = 0; k < 9; k++) R[k] = r[k];
+    float t_old[3] = { r[9], r[10], r[11] };
+    float C[9];
+    for (int row = 0; row < 3; row++) {
+        for (int col = 0; col < 3; col++) {
+            C[row * 3 + col] = R[row * 3 + 0] * U[0 * 3 + col]
+                             + R[row * 3 + 1] * U[1 * 3 + col]
+                             + R[row * 3 + 2] * U[2 * 3 + col];
+        }
+    }
+    for (int k = 0; k < 9; k++) r[k] = C[k];
+    r[9]  = R[0] * u[3] + R[1] * u[4] + R[2] * u[5] + t_old[0];
+    r[10] = R[3] * u[3] + R[4] * u[4] + R[5] * u[5] + t_old[1];
+    r[11] = R[6] * u[3] + R[7] * u[4] + R[8] * u[5] + t_old[2];
 }
