@@ -15,6 +15,7 @@ pub const DType = enum {
     f16,
     i32,
     i64,
+    i8,
     u8,
     bool_,
 
@@ -24,6 +25,7 @@ pub const DType = enum {
         if (std.mem.eql(u8, s, "F16")) return .f16;
         if (std.mem.eql(u8, s, "I32")) return .i32;
         if (std.mem.eql(u8, s, "I64")) return .i64;
+        if (std.mem.eql(u8, s, "I8")) return .i8;
         if (std.mem.eql(u8, s, "U8")) return .u8;
         if (std.mem.eql(u8, s, "BOOL")) return .bool_;
         return null;
@@ -34,7 +36,7 @@ pub const DType = enum {
             .f32, .i32 => 4,
             .bf16, .f16 => 2,
             .i64 => 8,
-            .u8, .bool_ => 1,
+            .i8, .u8, .bool_ => 1,
         };
     }
 };
@@ -359,6 +361,210 @@ pub const Store = struct {
             },
             else => return error.UnsupportedDType,
         }
+    }
+
+    /// Zero-conversion direct byte copy (used for pre-quantized I8 / U8 / F16 scale tensors).
+    pub fn copyRawBytes(self: *const Store, name: []const u8, dst: []u8) !void {
+        const info = self.tensors.get(name) orelse return error.MissingTensor;
+        const raw = self.rawBytes(info);
+        if (dst.len != raw.len) return error.ShapeMismatch;
+        const Ctx = struct { raw: []const u8, dst: []u8 };
+        runParallel(raw.len, Ctx, .{ .raw = raw, .dst = dst }, struct {
+            fn work(c: Ctx, s: usize, e: usize) void {
+                @memcpy(c.dst[s..e], c.raw[s..e]);
+            }
+        }.work);
+    }
+
+    fn readElemAsF32(dtype: DType, raw: []const u8, idx: usize) f32 {
+        return switch (dtype) {
+            .f32 => @bitCast(std.mem.readInt(u32, raw[idx * 4 ..][0..4], .little)),
+            .bf16 => @bitCast(@as(u32, std.mem.readInt(u16, raw[idx * 2 ..][0..2], .little)) << 16),
+            .f16 => @floatCast(@as(f16, @bitCast(std.mem.readInt(u16, raw[idx * 2 ..][0..2], .little)))),
+            else => 0.0,
+        };
+    }
+
+    fn runParallelRows(rows: usize, cols: usize, comptime Ctx: type, ctx: Ctx, comptime worker: fn (Ctx, usize, usize) void) void {
+        const min_elems: usize = 262_144;
+        if (rows < 8 or rows * cols < min_elems * 2) {
+            worker(ctx, 0, rows);
+            return;
+        }
+        const max_threads: usize = 8;
+        const n_threads = @min(max_threads, @min(rows / 4, (rows * cols) / min_elems));
+        if (n_threads <= 1) {
+            worker(ctx, 0, rows);
+            return;
+        }
+        const chunk = (rows + n_threads - 1) / n_threads;
+        var threads: [max_threads - 1]std.Thread = undefined;
+        var spawned: usize = 0;
+        for (1..n_threads) |t| {
+            const start = t * chunk;
+            if (start >= rows) break;
+            const end = @min(start + chunk, rows);
+            if (std.Thread.spawn(.{}, worker, .{ ctx, start, end })) |th| {
+                threads[spawned] = th;
+                spawned += 1;
+            } else |_| {
+                worker(ctx, start, end);
+            }
+        }
+        worker(ctx, 0, @min(chunk, rows));
+        for (threads[0..spawned]) |th| th.join();
+    }
+
+    /// Quantize an F32 slice `[rows, cols]` into group-wise (G=32) symmetric INT8 (`dst_q [rows, cols]`, `dst_scales [rows, (cols+31)/32]`).
+    pub fn quantizeF32ToQ8(src: []const f32, rows: usize, cols: usize, dst_q: []i8, dst_scales: []f32) void {
+        const n_groups = (cols + 31) / 32;
+        const Ctx = struct { src: []const f32, cols: usize, n_groups: usize, dst_q: []i8, dst_scales: []f32 };
+        runParallelRows(rows, cols, Ctx, .{ .src = src, .cols = cols, .n_groups = n_groups, .dst_q = dst_q, .dst_scales = dst_scales }, struct {
+            fn work(c: Ctx, r0: usize, r1: usize) void {
+                for (r0..r1) |r| {
+                    const rbase = r * c.cols;
+                    for (0..c.n_groups) |g| {
+                        const k0 = g * 32;
+                        const glen = @min(@as(usize, 32), c.cols - k0);
+                        var amax: f32 = 0.0;
+                        for (0..glen) |i| {
+                            const av = @abs(c.src[rbase + k0 + i]);
+                            if (av > amax) amax = av;
+                        }
+                        const sc: f32 = if (amax > 0.0) amax / 127.0 else 0.0;
+                        const inv: f32 = if (amax > 0.0) 127.0 / amax else 0.0;
+                        c.dst_scales[r * c.n_groups + g] = sc;
+                        for (0..glen) |i| {
+                            const qf = std.math.clamp(@round(c.src[rbase + k0 + i] * inv), -127.0, 127.0);
+                            c.dst_q[rbase + k0 + i] = @intFromFloat(qf);
+                        }
+                    }
+                }
+            }
+        }.work);
+    }
+
+    /// Quantize an F32 slice `[rows, cols]` (`cols % 32 == 0`) into group-wise (G=32) affine INT4
+    /// (`dst_q [rows, cols/2]`, `dst_scales_f16 [rows, cols/32, 2]` as `(scale, bias)` f16 pairs).
+    pub fn quantizeF32ToQ4(src: []const f32, rows: usize, cols: usize, dst_q: []u8, dst_scales_f16: []f16) void {
+        const n_groups = cols / 32;
+        const half_cols = cols / 2;
+        const Ctx = struct { src: []const f32, cols: usize, half_cols: usize, n_groups: usize, dst_q: []u8, dst_sc: []f16 };
+        runParallelRows(rows, cols, Ctx, .{ .src = src, .cols = cols, .half_cols = half_cols, .n_groups = n_groups, .dst_q = dst_q, .dst_sc = dst_scales_f16 }, struct {
+            fn work(c: Ctx, r0: usize, r1: usize) void {
+                for (r0..r1) |r| {
+                    const rbase = r * c.cols;
+                    const qbase = r * c.half_cols;
+                    for (0..c.n_groups) |g| {
+                        const k0 = g * 32;
+                        var vmin: f32 = std.math.inf(f32);
+                        var vmax: f32 = -std.math.inf(f32);
+                        for (0..32) |i| {
+                            const v = c.src[rbase + k0 + i];
+                            if (v < vmin) vmin = v;
+                            if (v > vmax) vmax = v;
+                        }
+                        const bias_h: f16 = @floatCast(vmin);
+                        const bias_f: f32 = @floatCast(bias_h);
+                        const rng = vmax - bias_f;
+                        const scale_h: f16 = if (rng > 0.0) @floatCast(rng / 15.0) else @as(f16, 0.0);
+                        const scale_f: f32 = @floatCast(scale_h);
+                        const inv: f32 = if (scale_f > 0.0) 1.0 / scale_f else 0.0;
+                        c.dst_sc[(r * c.n_groups + g) * 2 + 0] = scale_h;
+                        c.dst_sc[(r * c.n_groups + g) * 2 + 1] = bias_h;
+                        for (0..16) |p| {
+                            const v0 = c.src[rbase + k0 + 2 * p];
+                            const v1 = c.src[rbase + k0 + 2 * p + 1];
+                            const n0: u8 = @intFromFloat(std.math.clamp(@round((v0 - bias_f) * inv), 0.0, 15.0));
+                            const n1: u8 = @intFromFloat(std.math.clamp(@round((v1 - bias_f) * inv), 0.0, 15.0));
+                            c.dst_q[qbase + g * 16 + p] = n0 | (n1 << 4);
+                        }
+                    }
+                }
+            }
+        }.work);
+    }
+
+    /// Quantize a 2D tensor directly from mmap'd safetensors into group-wise (G=32) symmetric INT8.
+    pub fn copyAsQ8(self: *const Store, name: []const u8, rows: usize, cols: usize, dst_q: []i8, dst_scales: []f32) !void {
+        const info = self.tensors.get(name) orelse return error.MissingTensor;
+        if (info.numel() != rows * cols) return error.ShapeMismatch;
+        if (info.dtype != .f32 and info.dtype != .bf16 and info.dtype != .f16) return error.UnsupportedDType;
+        const n_groups = (cols + 31) / 32;
+        if (dst_q.len != rows * cols or dst_scales.len != rows * n_groups) return error.ShapeMismatch;
+        const raw = self.rawBytes(info);
+        const Ctx = struct { raw: []const u8, dtype: DType, cols: usize, n_groups: usize, dst_q: []i8, dst_scales: []f32 };
+        runParallelRows(rows, cols, Ctx, .{ .raw = raw, .dtype = info.dtype, .cols = cols, .n_groups = n_groups, .dst_q = dst_q, .dst_scales = dst_scales }, struct {
+            fn work(c: Ctx, r0: usize, r1: usize) void {
+                var vals: [32]f32 = undefined;
+                for (r0..r1) |r| {
+                    const rbase = r * c.cols;
+                    for (0..c.n_groups) |g| {
+                        const k0 = g * 32;
+                        const glen = @min(@as(usize, 32), c.cols - k0);
+                        var amax: f32 = 0.0;
+                        for (0..glen) |i| {
+                            const v = readElemAsF32(c.dtype, c.raw, rbase + k0 + i);
+                            vals[i] = v;
+                            const av = @abs(v);
+                            if (av > amax) amax = av;
+                        }
+                        const sc: f32 = if (amax > 0.0) amax / 127.0 else 0.0;
+                        const inv: f32 = if (amax > 0.0) 127.0 / amax else 0.0;
+                        c.dst_scales[r * c.n_groups + g] = sc;
+                        for (0..glen) |i| {
+                            const qf = std.math.clamp(@round(vals[i] * inv), -127.0, 127.0);
+                            c.dst_q[rbase + k0 + i] = @intFromFloat(qf);
+                        }
+                    }
+                }
+            }
+        }.work);
+    }
+
+    /// Quantize a 2D tensor (`cols % 32 == 0`) directly from mmap'd safetensors into group-wise (G=32) affine INT4.
+    pub fn copyAsQ4(self: *const Store, name: []const u8, rows: usize, cols: usize, dst_q: []u8, dst_scales_f16: []f16) !void {
+        const info = self.tensors.get(name) orelse return error.MissingTensor;
+        if (cols % 32 != 0 or info.numel() != rows * cols) return error.ShapeMismatch;
+        if (info.dtype != .f32 and info.dtype != .bf16 and info.dtype != .f16) return error.UnsupportedDType;
+        const n_groups = cols / 32;
+        const half_cols = cols / 2;
+        if (dst_q.len != rows * half_cols or dst_scales_f16.len != rows * n_groups * 2) return error.ShapeMismatch;
+        const raw = self.rawBytes(info);
+        const Ctx = struct { raw: []const u8, dtype: DType, cols: usize, half_cols: usize, n_groups: usize, dst_q: []u8, dst_sc: []f16 };
+        runParallelRows(rows, cols, Ctx, .{ .raw = raw, .dtype = info.dtype, .cols = cols, .half_cols = half_cols, .n_groups = n_groups, .dst_q = dst_q, .dst_sc = dst_scales_f16 }, struct {
+            fn work(c: Ctx, r0: usize, r1: usize) void {
+                var vals: [32]f32 = undefined;
+                for (r0..r1) |r| {
+                    const rbase = r * c.cols;
+                    const qbase = r * c.half_cols;
+                    for (0..c.n_groups) |g| {
+                        const k0 = g * 32;
+                        var vmin: f32 = std.math.inf(f32);
+                        var vmax: f32 = -std.math.inf(f32);
+                        for (0..32) |i| {
+                            const v = readElemAsF32(c.dtype, c.raw, rbase + k0 + i);
+                            vals[i] = v;
+                            if (v < vmin) vmin = v;
+                            if (v > vmax) vmax = v;
+                        }
+                        const bias_h: f16 = @floatCast(vmin);
+                        const bias_f: f32 = @floatCast(bias_h);
+                        const rng = vmax - bias_f;
+                        const scale_h: f16 = if (rng > 0.0) @floatCast(rng / 15.0) else @as(f16, 0.0);
+                        const scale_f: f32 = @floatCast(scale_h);
+                        const inv: f32 = if (scale_f > 0.0) 1.0 / scale_f else 0.0;
+                        c.dst_sc[(r * c.n_groups + g) * 2 + 0] = scale_h;
+                        c.dst_sc[(r * c.n_groups + g) * 2 + 1] = bias_h;
+                        for (0..16) |p| {
+                            const n0: u8 = @intFromFloat(std.math.clamp(@round((vals[2 * p] - bias_f) * inv), 0.0, 15.0));
+                            const n1: u8 = @intFromFloat(std.math.clamp(@round((vals[2 * p + 1] - bias_f) * inv), 0.0, 15.0));
+                            c.dst_q[qbase + g * 16 + p] = n0 | (n1 << 4);
+                        }
+                    }
+                }
+            }
+        }.work);
     }
 };
 

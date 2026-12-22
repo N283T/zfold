@@ -39,9 +39,9 @@ Everything runs inside a single native Zig binary (`~1.5 MB`), with `zchem` as i
    - Standalone 36-layer `ESM2-3B` (`C=2560, H=40, D=64`, split-half RoPE, exact GELU) + `FeatureEmbedding` (`ATOM`, `ATOM_PAIR`, `TOKEN`, `TOKEN_PAIR`, `MSA` + ligand bond projection) + `TokenEmbedder` (3-block parallel `AtomTransformer` with same-ref-space mask) + recycled Trunk (4-block `MSAModule` with 8-head 8×8 OPM & outer residual + 48-block parallel `PairformerStack`) + 16-block `DiffusionModule` (2nd-order Heun EDM sampler) + 4-block `ConfidenceHead` (ATOM37 per-atom `pLDDT`, `PAE`, `pTM`, `ipTM`).
 9. **SimpleFold2 Stack** (`src/e1.zig`, `src/esmc.zig`, `src/sf2.zig`, `src/confidence.zig`)
    - Profluent-Bio `E1-600M` (30 layers), Biohub `ESMC-6B` (80 layers, 6-shard `mmap`), `BioMoleculeFlowTransformer` (`155m..3b`), and `SimpleFold2-Confidence`.
-10. **Native Apple Metal Compute Engine** (`src/metal.zig`, `src/gpu.zig`, `src/shaders/ops.metal`, `src/safetensors.zig`)
+10. **Native Apple Metal Compute Engine & Fused Q8/Q4 Quantization** (`src/metal.zig`, `src/gpu.zig`, `src/shaders/ops.metal`, `src/safetensors.zig`)
     - Runtime `dlopen` of `Metal.framework` + embedded MSL 3.1 kernels (`fastMathEnabled = false`, native `bfloat`).
-    - Hardware-accelerated `simdgroup_bfloat8x8` (BF16) / `simdgroup_float8x8` (FP32) tiled GEMMs (`BM=64, BN=64, BK=32` + specialized small-M `16×32` tile, `float4` loads, hardware-transposed `simdgroup_load`, direct `simdgroup_store`), **FlashAttention-2 `simdgroup_float8x8` MMA** (`BQ=32, BK=32`, `D ≤ 64`) for `TriAttn`, AF2 MSA Row/Col Attention, Pair-Biased Gated SDPA, and `W=32/H=128` Windowed Atom SDPA, `16×16×16` SMEM + `4×4` register-blocked `TriMul` (separate & packed), `simdgroup_float8x8` MMA `OuterProductMean` (`32×32` & Chai-1 8-head `8×8`), tiled SMEM MSA `PairWeightedAveraging`, single-pass register-cached `LayerNorm` / `RMSNorm` / `ModulateLN`, and 8-thread NEON SIMD `safetensors` weight loading.
+    - Hardware-accelerated `simdgroup_bfloat8x8` (BF16) / `simdgroup_float8x8` (FP32) tiled GEMMs (`BM=64, BN=64, BK=32` + specialized small-M `16×32` tile, `float4` loads, hardware-transposed `simdgroup_load`, direct `simdgroup_store`), **fused on-the-fly dequantizing Q8 (`G=32` & `colabfold-metal`-compatible per-channel INT8) and Q4 (`G=32` affine `half2` INT4) `simdgroup_bfloat8x8` GEMMs** (`--q8`, `--q4`, plus auto-detected pre-quantized `.safetensors`), **FlashAttention-2 `simdgroup_float8x8` MMA** (`BQ=32, BK=32`, `D ≤ 64`) for `TriAttn`, AF2 MSA Row/Col Attention, Pair-Biased Gated SDPA, and `W=32/H=128` Windowed Atom SDPA, `16×16×16` SMEM + `4×4` register-blocked `TriMul` (separate & packed), `simdgroup_float8x8` MMA `OuterProductMean` (`32×32` & Chai-1 8-head `8×8`), tiled SMEM MSA `PairWeightedAveraging`, single-pass register-cached `LayerNorm` / `RMSNorm` / `ModulateLN`, and 8-thread NEON SIMD `safetensors` weight loading.
 11. **Biomolecular Structure Output** (`src/cif_writer.zig`, `src/af2.zig`)
    - Writes standard mmCIF (`.cif`) or PDB (`.pdb`) all-atom coordinates for proteins (`ATOM`), DNA/RNA (`ATOM` with `DA/DG/DC/DT/A/G/C/U`), and small-molecule ligands (`HETATM` with element symbols and per-atom pLDDT B-factors).
 
@@ -101,6 +101,18 @@ All seven model families achieve exact numerical parity against upstream FP32 CP
 | **Chai-1** `5CAJ+MSA` (`L=261`) | ESM2-3B + 128 MSA, 3 recycles, 50 steps | **4.71 s** | **2.60 s** | **8.34 s** |
 | **ESMFold2** `6MRR` (`L=68`) | ESMC-6B + 4×24 Trunk + Karras EDM | **0.44 s** | **0.11 s** | **7.58 s** |
 
+### 5. Fused INT8 (`--q8`) & INT4 (`--q4`) Quantized Inference (`6MRR` / `1STP`, Apple M5 Ultra)
+
+Fused on-the-fly dequantizing `simdgroup_bfloat8x8` Metal GEMM kernels work across all 7 model families (both on-the-fly from standard checkpoints via `--q8` / `--q4` and zero-conversion from pre-quantized `.safetensors` created by `scripts/quantize_safetensors.py`):
+
+| Model & Target | BF16 VRAM | **Q8 VRAM** | **Q8 vs BF16 Cα RMSD** | **Q4 VRAM** | **Q4 vs BF16 Cα RMSD** | Notes |
+|---|---:|---:|---:|---:|---:|---|
+| **ESMFold2 + ESMC-6B** (`6MRR`) | 12,441 MiB | **7,000 MiB** | **`0.054 Å`** (`pLDDT 81.16`) | **3,891 MiB** | **`0.635 Å`** (`pLDDT 79.56`) | **3.2× less VRAM**, trunk `472 -> 366 ms`, wall `2.00 s` |
+| **Chai-1 + ESM2-3B** (`6MRR`, 50 steps) | 6,000 MiB | **3,376 MiB** | **`0.052 Å`** (`pLDDT 72.43`) | **1,877 MiB** | `2.200 Å` (`pLDDT 68.87`) | **3.2× less VRAM**, wall `3.69 -> 2.19 s` |
+| **Boltz-2** (`6MRR`, 50 steps) | 965 MiB | **543 MiB** | **`0.066 Å`** (`pLDDT 95.05`) | **302 MiB** | **`0.226 Å`** (`pLDDT 94.77`) | Pre-quantized disk: `2.03 GB -> 742 MB (Q8) / 518 MB (Q4)` |
+| **Boltz-2 + Strep/Biotin + `--affinity`** | 993 MiB | **571 MiB** | **`0.034 Å`** (`lig_ipTM 0.973`) | **331 MiB** | `2.359 Å` (`lig_ipTM 0.962`) | Q8 affinity `0.132 / P=0.862` vs BF16 `0.140 / P=0.854` |
+| **AlphaFold 2** (`6MRR`) | 176 MiB | **100 MiB** | **`0.015 Å`** (`pLDDT 85.05`) | 56 MiB | `3.335 Å` | Q8 is lossless (`0.41 s` total); use Q8 for AF2 |
+
 ## Build & Usage
 
 Requires Zig `0.17.1` on Apple silicon macOS (`aarch64-macos`) with `../zchem` checked out alongside `zfold`.
@@ -132,9 +144,14 @@ zig build test --summary all
 ./zig-out/bin/zfold --model protenix2 --bf16 --sequence GWSTELEKHREELKEFLKKEGITNVEIRIDNGRLEVRVEGGTERLKRFLEELRQKLEKKGYTVDIKIE -o 6mrr_px2.cif
 ./zig-out/bin/zfold --model protenix2 --bf16 --dna CGCGAATTCGCG:CGCGAATTCGCG -o dna_px2.cif
 
-# ESMFold2 zero-MSA folding (~1.0 s compute for 68 aa, ~3.1 s for 195 aa heterodimer on M5 Ultra)
-./zig-out/bin/zfold --model esmfold2 --bf16 --sequence GWSTELEKHREELKEFLKKEGITNVEIRIDNGRLEVRVEGGTERLKRFLEELRQKLEKKGYTVDIKIE -o 6mrr_ef2.cif
-./zig-out/bin/zfold --model esmfold2 --bf16 --sequence "CHAIN_A:CHAIN_B" -o complex_ef2.pdb
+# ESMFold2 zero-MSA folding (BF16 ~12.4 GiB, Q8 ~7.0 GiB [0.05 A RMSD], Q4 ~3.9 GiB [0.64 A RMSD])
+./zig-out/bin/zfold --model esmfold2 --q8 --sequence GWSTELEKHREELKEFLKKEGITNVEIRIDNGRLEVRVEGGTERLKRFLEELRQKLEKKGYTVDIKIE -o 6mrr_ef2.cif
+./zig-out/bin/zfold --model esmfold2 --q4 --sequence "CHAIN_A:CHAIN_B" -o complex_ef2.pdb
+
+# Pre-quantize any safetensors checkpoint for 2.7x-3.9x smaller disk & faster cold loads (auto-detected)
+uv run --with torch --with safetensors --with numpy python3 scripts/quantize_safetensors.py \
+  ~/.cache/zfold/boltz2/model.safetensors ~/.cache/zfold/boltz2_q8/model.safetensors --bits 8
+./zig-out/bin/zfold --model boltz2 --boltz2-dir ~/.cache/zfold/boltz2_q8 --sequence ... -o out.cif
 
 # AlphaFold 2 (monomer or multimer, ~0.8 s for 68 aa on M5 Ultra)
 ./zig-out/bin/zfold --model af2 --bf16 --sequence GWSTELEKHREELKEFLKKEGITNVEIRIDNGRLEVRVEGGTERLKRFLEELRQKLEKKGYTVDIKIE -o 6mrr_af2.cif

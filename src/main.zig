@@ -45,7 +45,10 @@ const usage_text =
     \\      --confidence         Score & rank samples (writes pLDDT B-factors; always on for boltz2)
     \\      --confidence-dir DIR Override SimpleFold2-Confidence safetensors directory
     \\      --json-summary PATH  Write run metadata and confidence metrics as JSON
-    \\      --bf16               Store linear weights in BF16 (half memory)
+    \\      --bf16               Store linear weights in BF16 (2x smaller than FP32)
+    \\      --q8                 Quantize bulk linear weights to 8-bit INT8 (G=32, fused Metal GEMM, ~3.5x smaller than FP32)
+    \\      --q4                 Quantize bulk linear weights to 4-bit INT4 (G=32 affine, fused Metal GEMM, ~6.4x smaller than FP32)
+    \\      --quant MODE         Weight precision: none, bf16, q8, q4 (auto-detects pre-quantized safetensors)
     \\      --cache-dir DIR      Weight cache root (default: ~/.cache/simplefold2)
     \\      --boltz2-dir DIR     Override Boltz-2 safetensors directory (default: ~/.cache/zfold/boltz2)
     \\      --boltz2-aff PATH    Override Boltz-2 affinity safetensors path (default: ~/.cache/zfold/boltz2/affinity.safetensors)
@@ -104,6 +107,7 @@ const Config = struct {
     confidence_dir: ?[]const u8 = null,
     json_summary: ?[]const u8 = null,
     bf16: bool = false,
+    quant_mode: zfold.gpu.QuantMode = .none,
     cache_dir: ?[]const u8 = null,
     boltz2_dir: ?[]const u8 = null,
     boltz2_aff: ?[]const u8 = null,
@@ -257,6 +261,27 @@ fn parseArgs(arena: std.mem.Allocator, args: []const []const u8) !Config {
             c.json_summary = nextVal(args, &i, a);
         } else if (std.mem.eql(u8, a, "--bf16")) {
             c.bf16 = true;
+        } else if (std.mem.eql(u8, a, "--q8")) {
+            c.bf16 = true;
+            c.quant_mode = .q8;
+        } else if (std.mem.eql(u8, a, "--q4")) {
+            c.bf16 = true;
+            c.quant_mode = .q4;
+        } else if (std.mem.eql(u8, a, "--quant")) {
+            const v = nextVal(args, &i, a);
+            if (std.mem.eql(u8, v, "none") or std.mem.eql(u8, v, "f32") or std.mem.eql(u8, v, "fp32")) {
+                c.bf16 = false;
+                c.quant_mode = .none;
+            } else if (std.mem.eql(u8, v, "bf16")) {
+                c.bf16 = true;
+                c.quant_mode = .none;
+            } else if (std.mem.eql(u8, v, "q8") or std.mem.eql(u8, v, "int8")) {
+                c.bf16 = true;
+                c.quant_mode = .q8;
+            } else if (std.mem.eql(u8, v, "q4") or std.mem.eql(u8, v, "int4")) {
+                c.bf16 = true;
+                c.quant_mode = .q4;
+            } else fail("invalid --quant '{s}' (want none, bf16, q8, or q4)", .{v});
         } else if (std.mem.eql(u8, a, "--cache-dir")) {
             c.cache_dir = nextVal(args, &i, a);
         } else if (std.mem.eql(u8, a, "--e1-dir")) {
@@ -350,13 +375,27 @@ pub fn main(init: std.process.Init) !void {
 
     var eng = zfold.gpu.Engine.init() catch |err| fail("Metal GPU init: {s}", .{@errorName(err)});
     defer eng.deinit();
+    eng.quant_mode = cfg.quant_mode;
 
     if (!cfg.quiet) {
-        std.debug.print("zfold {s} on {s} ({d:.1} GiB working set)\n", .{
+        const q_label: []const u8 = switch (cfg.quant_mode) {
+            .q8 => "q8",
+            .q4 => "q4",
+            .none => if (cfg.bf16) "bf16" else "fp32",
+        };
+        std.debug.print("zfold {s} on {s} ({d:.1} GiB working set, weights={s})\n", .{
             build_options.version,
             eng.dev.name(),
             @as(f64, @floatFromInt(eng.dev.working_set)) / (1024.0 * 1024.0 * 1024.0),
+            q_label,
         });
+    }
+    defer {
+        if (!cfg.quiet and eng.weight_bytes > 0) {
+            std.debug.print("      GPU linear weights allocated: {d:.1} MiB\n", .{
+                @as(f64, @floatFromInt(eng.weight_bytes)) / (1024.0 * 1024.0),
+            });
+        }
     }
 
     const t_start = std.Io.Clock.awake.now(io);

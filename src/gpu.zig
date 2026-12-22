@@ -13,6 +13,7 @@ const st = @import("safetensors.zig");
 pub const shader_source: [:0]const u8 = @embedFile("shaders/ops.metal");
 
 pub const GemmParams = extern struct { M: u32, N: u32, K: u32, has_bias: u32 };
+pub const GemmQParams = extern struct { M: u32, N: u32, K: u32, has_bias: u32, n_groups: u32 };
 pub const NormParams = extern struct { rows: u32, dim: u32, eps: f32, flags: u32 };
 pub const ModParams = extern struct { rows: u32, dim: u32, eps: f32, shift_off: u32, scale_off: u32 };
 pub const SplitParams = extern struct { rows: u32, half_dim: u32 };
@@ -101,12 +102,28 @@ pub const SdpaMaskMode = enum(u32) {
     f32_bias = 4,
 };
 
+pub const QuantMode = enum {
+    none,
+    q8,
+    q4,
+};
+
+pub const WeightKind = enum(u8) {
+    f32,
+    bf16,
+    q8, // buf: [N, K] i8, scales: [N, n_groups] f32 (n_groups = 1 per-row or (K+31)/32 for G=32)
+    q4, // buf: [N, K/2] u8, scales: [N, n_groups, 2] f16 (half2(scale, bias) for G=32)
+};
+
 pub const WeightBuf = struct {
     buf: metal.Buffer,
-    is_bf16: bool,
+    scales: ?metal.Buffer = null,
+    kind: WeightKind = .f32,
+    n_groups: u32 = 0,
 
     pub fn deinit(self: WeightBuf) void {
         self.buf.deinit();
+        if (self.scales) |s| s.deinit();
     }
 };
 
@@ -126,12 +143,18 @@ pub const Engine = struct {
     dev: metal.Device,
     diag: metal.Diag = .{},
     dummy: metal.Buffer,
+    quant_mode: QuantMode = .none,
+    weight_bytes: usize = 0,
 
     // Cached compute pipelines
     p_gemm_f32_nt: metal.Pipeline,
     p_gemm_bf16_nt: metal.Pipeline,
     p_gemm_f32_nt_small: metal.Pipeline,
     p_gemm_bf16_nt_small: metal.Pipeline,
+    p_gemm_q8_nt: metal.Pipeline,
+    p_gemm_q8_nt_small: metal.Pipeline,
+    p_gemm_q4_nt: metal.Pipeline,
+    p_gemm_q4_nt_small: metal.Pipeline,
     p_layer_norm: metal.Pipeline,
     p_rms_norm: metal.Pipeline,
     p_modulate_ln: metal.Pipeline,
@@ -218,6 +241,10 @@ pub const Engine = struct {
             .p_gemm_bf16_nt = try dev.pipeline("gemm_bf16_nt", &diag),
             .p_gemm_f32_nt_small = try dev.pipeline("gemm_f32_nt_small", &diag),
             .p_gemm_bf16_nt_small = try dev.pipeline("gemm_bf16_nt_small", &diag),
+            .p_gemm_q8_nt = try dev.pipeline("gemm_q8_nt", &diag),
+            .p_gemm_q8_nt_small = try dev.pipeline("gemm_q8_nt_small", &diag),
+            .p_gemm_q4_nt = try dev.pipeline("gemm_q4_nt", &diag),
+            .p_gemm_q4_nt_small = try dev.pipeline("gemm_q4_nt_small", &diag),
             .p_layer_norm = try dev.pipeline("layer_norm", &diag),
             .p_rms_norm = try dev.pipeline("rms_norm", &diag),
             .p_modulate_ln = try dev.pipeline("modulate_ln", &diag),
@@ -292,6 +319,10 @@ pub const Engine = struct {
         self.p_gemm_bf16_nt.deinit();
         self.p_gemm_f32_nt_small.deinit();
         self.p_gemm_bf16_nt_small.deinit();
+        self.p_gemm_q8_nt.deinit();
+        self.p_gemm_q8_nt_small.deinit();
+        self.p_gemm_q4_nt.deinit();
+        self.p_gemm_q4_nt_small.deinit();
         self.p_layer_norm.deinit();
         self.p_rms_norm.deinit();
         self.p_modulate_ln.deinit();
@@ -386,24 +417,95 @@ pub const Engine = struct {
         return buf;
     }
 
-    /// Load a 2D weight matrix keeping BF16 natively if stored as BF16 (or converting to BF16 if requested),
-    /// otherwise keeping F32.
+    /// Load a 2D weight matrix:
+    ///   - Auto-detects pre-quantized `I8` (`<name>__q_scale`) or `U8` (`<name>__q_scale_bias`) tensors directly from `.safetensors`
+    ///   - When `self.quant_mode` is `.q8`/`.q4` and `prefer_bf16` is true on eligible bulk matrices (`N >= 64`, `K >= 64`, `K % 32 == 0`),
+    ///     quantizes on-the-fly in parallel into fused Q8 (G=32 symmetric) or Q4 (G=32 affine) GPU buffers
+    ///   - Otherwise keeps BF16 when `prefer_bf16` or stored as BF16, else FP32.
     pub fn loadWeight(self: *Engine, store: *const st.Store, name: []const u8, prefer_bf16: bool) !WeightBuf {
         const info = store.get(name) orelse {
             std.debug.print("Missing tensor: {s}\n", .{name});
             return error.MissingTensor;
         };
         const n = info.numel();
+
+        // 1. Pre-quantized I8 tensor (`<name>__q_scale`, shape [N] or [N, n_groups], F32)
+        if (info.dtype == .i8 and info.ndim == 2) {
+            var sc_buf_name: [320]u8 = undefined;
+            const sc_name = try std.fmt.bufPrint(&sc_buf_name, "{s}__q_scale", .{name});
+            const sc_info = store.get(sc_name) orelse return error.MissingTensor;
+            const rows = info.shape[0];
+            const n_groups: u32 = if (sc_info.ndim == 1) 1 else @intCast(sc_info.shape[1]);
+            const q_buf = try self.dev.bufferUninit(n, &self.diag);
+            errdefer q_buf.deinit();
+            try store.copyRawBytes(name, q_buf.slice(u8)[0..n]);
+            const sc_n = rows * n_groups;
+            const sc_buf = try self.dev.bufferUninit(sc_n * @sizeOf(f32), &self.diag);
+            errdefer sc_buf.deinit();
+            try store.copyAsF32(sc_name, sc_buf.slice(f32)[0..sc_n]);
+            self.weight_bytes += n + sc_n * @sizeOf(f32);
+            return .{ .buf = q_buf, .scales = sc_buf, .kind = .q8, .n_groups = n_groups };
+        }
+
+        // 2. Pre-quantized U8 Q4 tensor (`<name>__q_scale_bias`, shape [N, n_groups, 2], F16)
+        if (info.dtype == .u8 and info.ndim == 2) {
+            var sc_buf_name: [320]u8 = undefined;
+            const sc_name = try std.fmt.bufPrint(&sc_buf_name, "{s}__q_scale_bias", .{name});
+            const sc_info = store.get(sc_name) orelse return error.MissingTensor;
+            const rows = info.shape[0];
+            const n_groups: u32 = @intCast(sc_info.shape[1]);
+            const q_buf = try self.dev.bufferUninit(n, &self.diag);
+            errdefer q_buf.deinit();
+            try store.copyRawBytes(name, q_buf.slice(u8)[0..n]);
+            const sc_bytes = rows * n_groups * 2 * @sizeOf(f16);
+            const sc_buf = try self.dev.bufferUninit(sc_bytes, &self.diag);
+            errdefer sc_buf.deinit();
+            try store.copyRawBytes(sc_name, sc_buf.slice(u8)[0..sc_bytes]);
+            self.weight_bytes += n + sc_bytes;
+            return .{ .buf = q_buf, .scales = sc_buf, .kind = .q4, .n_groups = n_groups };
+        }
+
+        // 3. On-the-fly quantization for eligible bulk 2D matrices when `quant_mode != .none`
+        if (prefer_bf16 and self.quant_mode != .none and info.ndim == 2) {
+            const rows = info.shape[0];
+            const cols = info.shape[1];
+            if (rows >= 64 and cols >= 64 and cols % 32 == 0) {
+                const n_groups: u32 = @intCast(cols / 32);
+                if (self.quant_mode == .q8) {
+                    const q_buf = try self.dev.bufferUninit(n, &self.diag);
+                    errdefer q_buf.deinit();
+                    const sc_n = rows * n_groups;
+                    const sc_buf = try self.dev.bufferUninit(sc_n * @sizeOf(f32), &self.diag);
+                    errdefer sc_buf.deinit();
+                    try store.copyAsQ8(name, rows, cols, q_buf.slice(i8)[0..n], sc_buf.slice(f32)[0..sc_n]);
+                    self.weight_bytes += n + sc_n * @sizeOf(f32);
+                    return .{ .buf = q_buf, .scales = sc_buf, .kind = .q8, .n_groups = n_groups };
+                } else if (self.quant_mode == .q4) {
+                    const q_bytes = rows * (cols / 2);
+                    const q_buf = try self.dev.bufferUninit(q_bytes, &self.diag);
+                    errdefer q_buf.deinit();
+                    const sc_n = rows * n_groups * 2;
+                    const sc_buf = try self.dev.bufferUninit(sc_n * @sizeOf(f16), &self.diag);
+                    errdefer sc_buf.deinit();
+                    try store.copyAsQ4(name, rows, cols, q_buf.slice(u8)[0..q_bytes], sc_buf.slice(f16)[0..sc_n]);
+                    self.weight_bytes += q_bytes + sc_n * @sizeOf(f16);
+                    return .{ .buf = q_buf, .scales = sc_buf, .kind = .q4, .n_groups = n_groups };
+                }
+            }
+        }
+
         if (prefer_bf16 or info.dtype == .bf16) {
             const buf = try self.dev.bufferUninit(n * @sizeOf(u16), &self.diag);
             errdefer buf.deinit();
             try store.copyAsBf16(name, buf.slice(u16)[0..n]);
-            return .{ .buf = buf, .is_bf16 = true };
+            self.weight_bytes += n * @sizeOf(u16);
+            return .{ .buf = buf, .kind = .bf16 };
         }
         const buf = try self.dev.bufferUninit(n * @sizeOf(f32), &self.diag);
         errdefer buf.deinit();
         try store.copyAsF32(name, buf.slice(f32)[0..n]);
-        return .{ .buf = buf, .is_bf16 = false };
+        self.weight_bytes += n * @sizeOf(f32);
+        return .{ .buf = buf, .kind = .f32 };
     }
 
     pub fn loadLinear(self: *Engine, store: *const st.Store, prefix: []const u8, has_bias: bool, prefer_bf16: bool) !Linear {
@@ -421,11 +523,15 @@ pub const Engine = struct {
             const b_name = try std.fmt.bufPrint(&name_buf, "{s}.bias", .{prefix});
             b = try self.loadF32(store, b_name);
         }
+        const in_dim: u32 = if (w.kind == .q4 and info.dtype == .u8)
+            @intCast(info.shape[1] * 2)
+        else
+            @intCast(info.shape[1]);
         return .{
             .w = w,
             .b = b,
             .out_dim = @intCast(info.shape[0]),
-            .in_dim = @intCast(info.shape[1]),
+            .in_dim = in_dim,
         };
     }
 
@@ -440,7 +546,29 @@ pub const Engine = struct {
     ) !Linear {
         const n = @as(usize, out_dim) * in_dim;
         std.debug.assert(w_f32.len == n);
-        const w: WeightBuf = if (prefer_bf16) blk: {
+        const w: WeightBuf = if (prefer_bf16 and self.quant_mode != .none and out_dim >= 64 and in_dim >= 64 and in_dim % 32 == 0) blk: {
+            const n_groups: u32 = in_dim / 32;
+            if (self.quant_mode == .q8) {
+                const q_buf = try self.dev.bufferUninit(n, &self.diag);
+                errdefer q_buf.deinit();
+                const sc_n = @as(usize, out_dim) * n_groups;
+                const sc_buf = try self.dev.bufferUninit(sc_n * @sizeOf(f32), &self.diag);
+                errdefer sc_buf.deinit();
+                st.Store.quantizeF32ToQ8(w_f32, out_dim, in_dim, q_buf.slice(i8)[0..n], sc_buf.slice(f32)[0..sc_n]);
+                self.weight_bytes += n + sc_n * @sizeOf(f32);
+                break :blk .{ .buf = q_buf, .scales = sc_buf, .kind = .q8, .n_groups = n_groups };
+            } else {
+                const q_bytes = @as(usize, out_dim) * (in_dim / 2);
+                const q_buf = try self.dev.bufferUninit(q_bytes, &self.diag);
+                errdefer q_buf.deinit();
+                const sc_n = @as(usize, out_dim) * n_groups * 2;
+                const sc_buf = try self.dev.bufferUninit(sc_n * @sizeOf(f16), &self.diag);
+                errdefer sc_buf.deinit();
+                st.Store.quantizeF32ToQ4(w_f32, out_dim, in_dim, q_buf.slice(u8)[0..q_bytes], sc_buf.slice(f16)[0..sc_n]);
+                self.weight_bytes += q_bytes + sc_n * @sizeOf(f16);
+                break :blk .{ .buf = q_buf, .scales = sc_buf, .kind = .q4, .n_groups = n_groups };
+            }
+        } else if (prefer_bf16) blk: {
             const buf = try self.dev.bufferUninit(n * @sizeOf(u16), &self.diag);
             errdefer buf.deinit();
             const dst = buf.slice(u16)[0..n];
@@ -458,12 +586,14 @@ pub const Engine = struct {
                 const rounding: u32 = 0x7fff + ((bits >> 16) & 1);
                 dst[i] = @truncate((bits +% rounding) >> 16);
             }
-            break :blk .{ .buf = buf, .is_bf16 = true };
+            self.weight_bytes += n * @sizeOf(u16);
+            break :blk .{ .buf = buf, .kind = .bf16 };
         } else blk: {
             const buf = try self.dev.bufferUninit(n * @sizeOf(f32), &self.diag);
             errdefer buf.deinit();
             @memcpy(buf.slice(f32)[0..n], w_f32);
-            break :blk .{ .buf = buf, .is_bf16 = false };
+            self.weight_bytes += n * @sizeOf(f32);
+            break :blk .{ .buf = buf, .kind = .f32 };
         };
         errdefer w.deinit();
         var b: ?metal.Buffer = null;
@@ -497,24 +627,48 @@ pub const Engine = struct {
         const gx64 = (n + 63) / 64;
         const gy64 = (m + 63) / 64;
         const use_small = (m <= 48) or (m <= 128 and gx64 * gy64 < 48);
-        if (use_small) {
-            enc.setPipeline(if (w.is_bf16) self.p_gemm_bf16_nt_small else self.p_gemm_f32_nt_small);
-            enc.setBuffer(x, 0, 0);
-            enc.setBuffer(w.buf, 0, 1);
-            enc.setBuffer(bias orelse self.dummy, 0, 2);
-            enc.setBuffer(y, 0, 3);
-            const mode: u32 = (@as(u32, @intFromBool(bias != null))) | (@as(u32, @intFromBool(accumulate)) << 1);
-            enc.setValue(GemmParams{ .M = m, .N = n, .K = k, .has_bias = mode }, 4);
-            enc.dispatchGroups(.{ .width = (n + 31) / 32, .height = (m + 15) / 16 }, .{ .width = 64 });
-        } else {
-            enc.setPipeline(if (w.is_bf16) self.p_gemm_bf16_nt else self.p_gemm_f32_nt);
-            enc.setBuffer(x, 0, 0);
-            enc.setBuffer(w.buf, 0, 1);
-            enc.setBuffer(bias orelse self.dummy, 0, 2);
-            enc.setBuffer(y, 0, 3);
-            const mode: u32 = (@as(u32, @intFromBool(bias != null))) | (@as(u32, @intFromBool(accumulate)) << 1);
-            enc.setValue(GemmParams{ .M = m, .N = n, .K = k, .has_bias = mode }, 4);
-            enc.dispatchGroups(.{ .width = gx64, .height = gy64 }, .{ .width = 128 });
+        const mode: u32 = (@as(u32, @intFromBool(bias != null))) | (@as(u32, @intFromBool(accumulate)) << 1);
+        switch (w.kind) {
+            .f32, .bf16 => {
+                if (use_small) {
+                    enc.setPipeline(if (w.kind == .bf16) self.p_gemm_bf16_nt_small else self.p_gemm_f32_nt_small);
+                    enc.setBuffer(x, 0, 0);
+                    enc.setBuffer(w.buf, 0, 1);
+                    enc.setBuffer(bias orelse self.dummy, 0, 2);
+                    enc.setBuffer(y, 0, 3);
+                    enc.setValue(GemmParams{ .M = m, .N = n, .K = k, .has_bias = mode }, 4);
+                    enc.dispatchGroups(.{ .width = (n + 31) / 32, .height = (m + 15) / 16 }, .{ .width = 64 });
+                } else {
+                    enc.setPipeline(if (w.kind == .bf16) self.p_gemm_bf16_nt else self.p_gemm_f32_nt);
+                    enc.setBuffer(x, 0, 0);
+                    enc.setBuffer(w.buf, 0, 1);
+                    enc.setBuffer(bias orelse self.dummy, 0, 2);
+                    enc.setBuffer(y, 0, 3);
+                    enc.setValue(GemmParams{ .M = m, .N = n, .K = k, .has_bias = mode }, 4);
+                    enc.dispatchGroups(.{ .width = gx64, .height = gy64 }, .{ .width = 128 });
+                }
+            },
+            .q8, .q4 => {
+                if (use_small) {
+                    enc.setPipeline(if (w.kind == .q8) self.p_gemm_q8_nt_small else self.p_gemm_q4_nt_small);
+                    enc.setBuffer(x, 0, 0);
+                    enc.setBuffer(w.buf, 0, 1);
+                    enc.setBuffer(w.scales.?, 0, 2);
+                    enc.setBuffer(bias orelse self.dummy, 0, 3);
+                    enc.setBuffer(y, 0, 4);
+                    enc.setValue(GemmQParams{ .M = m, .N = n, .K = k, .has_bias = mode, .n_groups = w.n_groups }, 5);
+                    enc.dispatchGroups(.{ .width = (n + 31) / 32, .height = (m + 15) / 16 }, .{ .width = 64 });
+                } else {
+                    enc.setPipeline(if (w.kind == .q8) self.p_gemm_q8_nt else self.p_gemm_q4_nt);
+                    enc.setBuffer(x, 0, 0);
+                    enc.setBuffer(w.buf, 0, 1);
+                    enc.setBuffer(w.scales.?, 0, 2);
+                    enc.setBuffer(bias orelse self.dummy, 0, 3);
+                    enc.setBuffer(y, 0, 4);
+                    enc.setValue(GemmQParams{ .M = m, .N = n, .K = k, .has_bias = mode, .n_groups = w.n_groups }, 5);
+                    enc.dispatchGroups(.{ .width = gx64, .height = gy64 }, .{ .width = 128 });
+                }
+            },
         }
     }
 
@@ -1338,8 +1492,8 @@ test "GPU GEMM (F32 & BF16), LayerNorm, RMSNorm, and SDPA match CPU reference" {
 
     const cb = try eng.dev.commandBuffer(&eng.diag);
     const enc = try cb.encoder(&eng.diag);
-    eng.gemmNT(&enc, x_buf, .{ .buf = w_f32, .is_bf16 = false }, b_buf, y_f32, M, N, K, false);
-    eng.gemmNT(&enc, x_buf, .{ .buf = w_bf16, .is_bf16 = true }, b_buf, y_bf16, M, N, K, false);
+    eng.gemmNT(&enc, x_buf, .{ .buf = w_f32, .kind = .f32 }, b_buf, y_f32, M, N, K, false);
+    eng.gemmNT(&enc, x_buf, .{ .buf = w_bf16, .kind = .bf16 }, b_buf, y_bf16, M, N, K, false);
     enc.end();
     cb.commit();
     try cb.wait(&eng.diag);
@@ -2279,5 +2433,162 @@ test "GPU GEMM (F32 & BF16), LayerNorm, RMSNorm, and SDPA match CPU reference" {
                 }
             }
         }
+    }
+}
+
+test "Metal fused Q8 and Q4 quantized GEMM (small & large tiles, bias & accumulate)" {
+    const allocator = std.testing.allocator;
+    var eng = try Engine.init();
+    defer eng.deinit();
+
+    // Test both small-M (16x32 tile, M=19) and large-M (64x64 tile, M=133) with non-multiple N=131, K=96
+    const shapes = [_][3]u32{
+        .{ 19, 131, 96 }, // small tile + partial boundary
+        .{ 133, 131, 96 }, // 64x64 tile + partial boundary
+    };
+
+    var prng = std.Random.DefaultPrng.init(0x9876_5432);
+    const rng = prng.random();
+
+    for (shapes) |sh| {
+        const M = sh[0];
+        const N = sh[1];
+        const K = sh[2];
+
+        const x_buf = try eng.allocF32(M * K);
+        defer x_buf.deinit();
+        const w_raw = try allocator.alloc(f32, N * K);
+        defer allocator.free(w_raw);
+        const b_raw = try allocator.alloc(f32, N);
+        defer allocator.free(b_raw);
+        const y_f32 = try eng.allocF32(M * N);
+        defer y_f32.deinit();
+        const y_q8 = try eng.allocF32(M * N);
+        defer y_q8.deinit();
+        const y_q8_pc = try eng.allocF32(M * N);
+        defer y_q8_pc.deinit();
+        const y_q4 = try eng.allocF32(M * N);
+        defer y_q4.deinit();
+
+        for (x_buf.slice(f32)[0 .. M * K]) |*v| v.* = (rng.float(f32) - 0.5) * 2.0;
+        for (w_raw) |*v| v.* = (rng.float(f32) - 0.5) * 0.5;
+        for (b_raw) |*v| v.* = (rng.float(f32) - 0.5) * 0.2;
+
+        // Pre-fill outputs to verify accumulate=true as well
+        for (y_f32.slice(f32)[0 .. M * N], y_q8.slice(f32)[0 .. M * N], y_q8_pc.slice(f32)[0 .. M * N], y_q4.slice(f32)[0 .. M * N]) |*a, *b, *c, *d| {
+            const init_v = (rng.float(f32) - 0.5) * 0.1;
+            a.* = init_v;
+            b.* = init_v;
+            c.* = init_v;
+            d.* = init_v;
+        }
+
+        eng.quant_mode = .none;
+        const lin_f32 = try eng.createLinearFromF32(w_raw, N, K, b_raw, false);
+        defer lin_f32.deinit();
+
+        eng.quant_mode = .q8;
+        const lin_q8 = try eng.createLinearFromF32(w_raw, N, K, b_raw, true);
+        defer lin_q8.deinit();
+        try std.testing.expectEqual(WeightKind.q8, lin_q8.w.kind);
+
+        eng.quant_mode = .q4;
+        const lin_q4 = try eng.createLinearFromF32(w_raw, N, K, b_raw, true);
+        defer lin_q4.deinit();
+        try std.testing.expectEqual(WeightKind.q4, lin_q4.w.kind);
+
+        // Also build per-channel INT8 (colabfold-metal style, n_groups = 1)
+        const q_pc_buf = try eng.allocU8(N * K);
+        defer q_pc_buf.deinit();
+        const sc_pc_buf = try eng.allocF32(N);
+        defer sc_pc_buf.deinit();
+        const q_pc = q_pc_buf.slice(i8);
+        const sc_pc = sc_pc_buf.slice(f32);
+        for (0..N) |r| {
+            var amax: f32 = 0.0;
+            for (0..K) |k| amax = @max(amax, @abs(w_raw[r * K + k]));
+            const sc: f32 = if (amax > 0.0) amax / 127.0 else 0.0;
+            const inv: f32 = if (amax > 0.0) 127.0 / amax else 0.0;
+            sc_pc[r] = sc;
+            for (0..K) |k| q_pc[r * K + k] = @intFromFloat(std.math.clamp(@round(w_raw[r * K + k] * inv), -127.0, 127.0));
+        }
+        const w_q8_pc: WeightBuf = .{ .buf = q_pc_buf, .scales = sc_pc_buf, .kind = .q8, .n_groups = 1 };
+
+        const cb = try eng.dev.commandBuffer(&eng.diag);
+        const enc = try cb.encoder(&eng.diag);
+        eng.gemmNT(&enc, x_buf, lin_f32.w, lin_f32.b, y_f32, M, N, K, true);
+        eng.gemmNT(&enc, x_buf, lin_q8.w, lin_q8.b, y_q8, M, N, K, true);
+        eng.gemmNT(&enc, x_buf, w_q8_pc, lin_f32.b, y_q8_pc, M, N, K, true);
+        eng.gemmNT(&enc, x_buf, lin_q4.w, lin_q4.b, y_q4, M, N, K, true);
+        enc.end();
+        cb.commit();
+        try cb.wait(&eng.diag);
+
+        const rf = y_f32.slice(f32)[0 .. M * N];
+        const rq8 = y_q8.slice(f32)[0 .. M * N];
+        const rq8pc = y_q8_pc.slice(f32)[0 .. M * N];
+        const rq4 = y_q4.slice(f32)[0 .. M * N];
+
+        // Also compute exact CPU reference using dequantized Q4 weights (proves zero unpacking bugs)
+        const q4_bytes = lin_q4.w.buf.slice(u8);
+        const q4_sc = lin_q4.w.scales.?.slice(f16);
+        const n_groups: usize = K / 32;
+        const w_q4_deq = try allocator.alloc(f32, N * K);
+        defer allocator.free(w_q4_deq);
+        for (0..N) |r| {
+            for (0..K) |k| {
+                const g = k / 32;
+                const sc: f32 = @floatCast(q4_sc[(r * n_groups + g) * 2 + 0]);
+                const bz: f32 = @floatCast(q4_sc[(r * n_groups + g) * 2 + 1]);
+                const byte = q4_bytes[(r * K + k) >> 1];
+                const nib: u8 = if ((k & 1) == 0) (byte & 0x0F) else (byte >> 4);
+                w_q4_deq[r * K + k] = @as(f32, @floatFromInt(nib)) * sc + bz;
+            }
+        }
+        const lin_q4_deq = blk: {
+            eng.quant_mode = .none;
+            break :blk try eng.createLinearFromF32(w_q4_deq, N, K, b_raw, false);
+        };
+        defer lin_q4_deq.deinit();
+        const y_q4_ref = try eng.allocF32(M * N);
+        defer y_q4_ref.deinit();
+        // Recover initial pre-fill value: rf - (X @ W_f32 + b) is not needed, just run fresh accumulate=false
+        const y_q4_fresh = try eng.allocF32(M * N);
+        defer y_q4_fresh.deinit();
+        {
+            const cb2 = try eng.dev.commandBuffer(&eng.diag);
+            const enc2 = try cb2.encoder(&eng.diag);
+            eng.gemmNT(&enc2, x_buf, lin_q4_deq.w, lin_q4_deq.b, y_q4_ref, M, N, K, false);
+            eng.gemmNT(&enc2, x_buf, lin_q4.w, lin_q4.b, y_q4_fresh, M, N, K, false);
+            enc2.end();
+            cb2.commit();
+            try cb2.wait(&eng.diag);
+        }
+
+        var norm_ref: f64 = 0.0;
+        var err_q8: f64 = 0.0;
+        var err_q8pc: f64 = 0.0;
+        var err_q4: f64 = 0.0;
+        var err_q4_exact: f64 = 0.0;
+        var norm_q4_ref: f64 = 0.0;
+        const rq4_ref = y_q4_ref.slice(f32)[0 .. M * N];
+        const rq4_fresh = y_q4_fresh.slice(f32)[0 .. M * N];
+        for (rf, rq8, rq8pc, rq4, rq4_ref, rq4_fresh) |a, b, c, d, er, ef| {
+            norm_ref += @as(f64, a) * a;
+            err_q8 += @as(f64, a - b) * (a - b);
+            err_q8pc += @as(f64, a - c) * (a - c);
+            err_q4 += @as(f64, a - d) * (a - d);
+            norm_q4_ref += @as(f64, er) * er;
+            err_q4_exact += @as(f64, er - ef) * (er - ef);
+        }
+        const rel_q8 = @sqrt(err_q8 / norm_ref);
+        const rel_q8pc = @sqrt(err_q8pc / norm_ref);
+        const rel_q4 = @sqrt(err_q4 / norm_ref);
+        const rel_q4_exact = @sqrt(err_q4_exact / norm_q4_ref);
+
+        try std.testing.expect(rel_q8 < 0.008); // ~0.4% typical
+        try std.testing.expect(rel_q8pc < 0.009); // ~0.5% typical
+        try std.testing.expect(rel_q4 < 0.08); // uniform [-0.25, 0.25] theoretical 4-bit floor is 1/15 = 6.67%
+        try std.testing.expect(rel_q4_exact < 0.004); // exact match to dequantized Q4 up to BF16 MMA rounding!
     }
 }

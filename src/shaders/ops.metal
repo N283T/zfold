@@ -342,6 +342,454 @@ kernel void gemm_bf16_nt_small(
 }
 
 // ============================================================================
+// 1b. Fused On-the-Fly Dequantizing GEMM (Q8 symmetric & Q4 affine, G=32 or per-row)
+//     Stages weights directly from 1 byte (Q8) / 0.5 byte (Q4) into bfloat SMEM
+//     and executes native hardware simdgroup_bfloat8x8 MMA -> FP32 accumulators.
+// ============================================================================
+
+struct GemmQParams {
+    uint M, N, K;
+    uint has_bias; // bit 0: add bias[n], bit 1: accumulate into Y
+    uint n_groups; // 1 for per-row (colabfold-metal INT8), or (K+31)/32 for G=32
+};
+
+template <bool IS_Q4>
+inline void gemm_q_nt_64x64_impl(
+    device const float *X,
+    device const uchar *W,
+    device const void *scales_raw,
+    device const float *bias,
+    device float *Y,
+    constant GemmQParams &p,
+    threadgroup bfloat *As,
+    threadgroup bfloat *Bs,
+    uint3 tg,
+    uint tid,
+    uint sg
+) {
+    constexpr uint BM = 64, BN = 64, BK = 32, LD = 36;
+    constexpr uint TM = 4, TN = 4;
+
+    const uint m0 = tg.y * BM;
+    const uint n0 = tg.x * BN;
+    const uint sm = (sg >> 1) * 32;
+    const uint sn = (sg & 1) * 32;
+    const uint lane = tid & 31;
+
+    simdgroup_float8x8 acc[TM][TN];
+    UNROLL for (uint i = 0; i < TM; i++)
+        UNROLL for (uint j = 0; j < TN; j++)
+            acc[i][j] = simdgroup_float8x8(0.0f);
+
+    const bool full_m = (m0 + BM <= p.M);
+    const bool full_n = (n0 + BN <= p.N);
+    const bool k_vec4 = ((p.K & 3u) == 0u);
+    const bool k_vec8 = ((p.K & 7u) == 0u);
+
+    device const char *Wq8 = (device const char *)W;
+    device const float *sc_f32 = (device const float *)scales_raw;
+    device const half2 *sc_h2 = (device const half2 *)scales_raw;
+
+    for (uint k0 = 0; k0 < p.K; k0 += BK) {
+        const bool full_k = (k0 + BK <= p.K);
+        const uint grp = (p.n_groups > 1u) ? (k0 >> 5) : 0u;
+
+        // Load X[m0..m0+64, k0..k0+32] -> As as bfloat
+        if (full_m && full_k && k_vec4) {
+            UNROLL for (uint s = 0; s < 4; s++) {
+                const uint vidx = tid + s * 128;
+                const uint rm = vidx >> 3;
+                const uint rk = (vidx & 7u) << 2;
+                const float4 xv = *((device const float4 *)(X + (ulong)(m0 + rm) * p.K + (k0 + rk)));
+                threadgroup bfloat *dst = As + rm * LD + rk;
+                dst[0] = bfloat(xv.x);
+                dst[1] = bfloat(xv.y);
+                dst[2] = bfloat(xv.z);
+                dst[3] = bfloat(xv.w);
+            }
+        } else {
+            UNROLL for (uint s = 0; s < 4; s++) {
+                const uint vidx = tid + s * 128;
+                const uint rm = vidx >> 3;
+                const uint rk = (vidx & 7u) << 2;
+                const uint gm = m0 + rm;
+                threadgroup bfloat *dst = As + rm * LD + rk;
+                UNROLL for (uint c = 0; c < 4; c++) {
+                    const uint gk = k0 + rk + c;
+                    dst[c] = (gm < p.M && gk < p.K) ? bfloat(X[(ulong)gm * p.K + gk]) : bfloat(0.0f);
+                }
+            }
+        }
+
+        // Fused on-the-fly dequantize W[n0..n0+64, k0..k0+32] -> Bs as bfloat
+        if (!IS_Q4) {
+            if (full_n && full_k && k_vec4) {
+                UNROLL for (uint s = 0; s < 4; s++) {
+                    const uint vidx = tid + s * 128;
+                    const uint rn = vidx >> 3;
+                    const uint rk = (vidx & 7u) << 2;
+                    const uint gn = n0 + rn;
+                    const char4 q = *((device const char4 *)(Wq8 + (ulong)gn * p.K + (k0 + rk)));
+                    const float sc = sc_f32[(ulong)gn * p.n_groups + grp];
+                    threadgroup bfloat *dst = Bs + rn * LD + rk;
+                    dst[0] = bfloat(float(q.x) * sc);
+                    dst[1] = bfloat(float(q.y) * sc);
+                    dst[2] = bfloat(float(q.z) * sc);
+                    dst[3] = bfloat(float(q.w) * sc);
+                }
+            } else {
+                UNROLL for (uint s = 0; s < 4; s++) {
+                    const uint vidx = tid + s * 128;
+                    const uint rn = vidx >> 3;
+                    const uint rk = (vidx & 7u) << 2;
+                    const uint gn = n0 + rn;
+                    const float sc = (gn < p.N) ? sc_f32[(ulong)gn * p.n_groups + grp] : 0.0f;
+                    threadgroup bfloat *dst = Bs + rn * LD + rk;
+                    UNROLL for (uint c = 0; c < 4; c++) {
+                        const uint gk = k0 + rk + c;
+                        dst[c] = (gn < p.N && gk < p.K) ? bfloat(float(Wq8[(ulong)gn * p.K + gk]) * sc) : bfloat(0.0f);
+                    }
+                }
+            }
+        } else {
+            // Q4 affine: 2 nibbles/byte, half2(scale, bias) per group of 32 weights
+            if (full_n && full_k && k_vec8) {
+                UNROLL for (uint s = 0; s < 2; s++) {
+                    const uint vidx = tid + s * 128;
+                    const uint rn = vidx >> 2;
+                    const uint rk = (vidx & 3u) << 3;
+                    const uint gn = n0 + rn;
+                    const uchar4 pk = *((device const uchar4 *)(W + (((ulong)gn * p.K + (k0 + rk)) >> 1)));
+                    const half2 sb = sc_h2[(ulong)gn * p.n_groups + grp];
+                    const float sc = float(sb.x);
+                    const float bz = float(sb.y);
+                    threadgroup bfloat *dst = Bs + rn * LD + rk;
+                    dst[0] = bfloat(float(pk.x & 0x0Fu) * sc + bz);
+                    dst[1] = bfloat(float(pk.x >> 4) * sc + bz);
+                    dst[2] = bfloat(float(pk.y & 0x0Fu) * sc + bz);
+                    dst[3] = bfloat(float(pk.y >> 4) * sc + bz);
+                    dst[4] = bfloat(float(pk.z & 0x0Fu) * sc + bz);
+                    dst[5] = bfloat(float(pk.z >> 4) * sc + bz);
+                    dst[6] = bfloat(float(pk.w & 0x0Fu) * sc + bz);
+                    dst[7] = bfloat(float(pk.w >> 4) * sc + bz);
+                }
+            } else {
+                UNROLL for (uint s = 0; s < 2; s++) {
+                    const uint vidx = tid + s * 128;
+                    const uint rn = vidx >> 2;
+                    const uint rk = (vidx & 3u) << 3;
+                    const uint gn = n0 + rn;
+                    const half2 sb = (gn < p.N) ? sc_h2[(ulong)gn * p.n_groups + grp] : half2(0.0h, 0.0h);
+                    const float sc = float(sb.x);
+                    const float bz = float(sb.y);
+                    threadgroup bfloat *dst = Bs + rn * LD + rk;
+                    UNROLL for (uint c = 0; c < 8; c++) {
+                        const uint gk = k0 + rk + c;
+                        if (gn < p.N && gk < p.K) {
+                            const uchar byte = W[((ulong)gn * p.K + gk) >> 1];
+                            const uint nib = (gk & 1u) ? (byte >> 4) : (byte & 0x0Fu);
+                            dst[c] = bfloat(float(nib) * sc + bz);
+                        } else {
+                            dst[c] = bfloat(0.0f);
+                        }
+                    }
+                }
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        UNROLL for (uint kk = 0; kk < BK; kk += 8) {
+            simdgroup_bfloat8x8 a[TM], b[TN];
+            UNROLL for (uint i = 0; i < TM; i++)
+                simdgroup_load(a[i], As + (sm + i * 8) * LD + kk, LD);
+            UNROLL for (uint j = 0; j < TN; j++)
+                simdgroup_load(b[j], Bs + (sn + j * 8) * LD + kk, LD, ulong2(0, 0), true);
+            UNROLL for (uint i = 0; i < TM; i++)
+                UNROLL for (uint j = 0; j < TN; j++)
+                    simdgroup_multiply_accumulate(acc[i][j], a[i], b[j], acc[i][j]);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    if (full_m && full_n && p.has_bias == 0u) {
+        UNROLL for (uint i = 0; i < TM; i++) {
+            UNROLL for (uint j = 0; j < TN; j++) {
+                simdgroup_store(acc[i][j], Y + (ulong)(m0 + sm + i * 8) * p.N + (n0 + sn + j * 8), p.N);
+            }
+        }
+        return;
+    }
+
+    threadgroup float *st = ((threadgroup float *)As) + sg * 64;
+    UNROLL for (uint i = 0; i < TM; i++) {
+        UNROLL for (uint j = 0; j < TN; j++) {
+            simdgroup_store(acc[i][j], st, 8);
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+            for (uint q = lane; q < 64; q += 32) {
+                const uint m = m0 + sm + i * 8 + (q >> 3);
+                const uint n = n0 + sn + j * 8 + (q & 7u);
+                if (m < p.M && n < p.N) {
+                    float v = st[q];
+                    if (p.has_bias & 1u) v += bias[n];
+                    if (p.has_bias & 2u) v += Y[(ulong)m * p.N + n];
+                    Y[(ulong)m * p.N + n] = v;
+                }
+            }
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+}
+
+template <bool IS_Q4>
+inline void gemm_q_nt_16x32_impl(
+    device const float *X,
+    device const uchar *W,
+    device const void *scales_raw,
+    device const float *bias,
+    device float *Y,
+    constant GemmQParams &p,
+    threadgroup bfloat *As,
+    threadgroup bfloat *Bs,
+    uint3 tg,
+    uint tid,
+    uint sg
+) {
+    constexpr uint BM = 16, BN = 32, BK = 32, LD = 36;
+    constexpr uint TM = 2, TN = 2;
+
+    const uint m0 = tg.y * BM;
+    const uint n0 = tg.x * BN;
+    const uint sn = sg * 16;
+    const uint lane = tid & 31;
+
+    simdgroup_float8x8 acc[TM][TN];
+    UNROLL for (uint i = 0; i < TM; i++)
+        UNROLL for (uint j = 0; j < TN; j++)
+            acc[i][j] = simdgroup_float8x8(0.0f);
+
+    const bool full_m = (m0 + BM <= p.M);
+    const bool full_n = (n0 + BN <= p.N);
+    const bool k_vec4 = ((p.K & 3u) == 0u);
+    const bool k_vec8 = ((p.K & 7u) == 0u);
+
+    device const char *Wq8 = (device const char *)W;
+    device const float *sc_f32 = (device const float *)scales_raw;
+    device const half2 *sc_h2 = (device const half2 *)scales_raw;
+
+    for (uint k0 = 0; k0 < p.K; k0 += BK) {
+        const bool full_k = (k0 + BK <= p.K);
+        const uint grp = (p.n_groups > 1u) ? (k0 >> 5) : 0u;
+
+        // Load X[m0..m0+16, k0..k0+32] (64 threads -> 2 vec4s/thread)
+        if (full_m && full_k && k_vec4) {
+            UNROLL for (uint s = 0; s < 2; s++) {
+                const uint vidx = tid + s * 64;
+                const uint rm = vidx >> 3;
+                const uint rk = (vidx & 7u) << 2;
+                const float4 xv = *((device const float4 *)(X + (ulong)(m0 + rm) * p.K + (k0 + rk)));
+                threadgroup bfloat *dst = As + rm * LD + rk;
+                dst[0] = bfloat(xv.x);
+                dst[1] = bfloat(xv.y);
+                dst[2] = bfloat(xv.z);
+                dst[3] = bfloat(xv.w);
+            }
+        } else {
+            UNROLL for (uint s = 0; s < 2; s++) {
+                const uint vidx = tid + s * 64;
+                const uint rm = vidx >> 3;
+                const uint rk = (vidx & 7u) << 2;
+                const uint gm = m0 + rm;
+                threadgroup bfloat *dst = As + rm * LD + rk;
+                UNROLL for (uint c = 0; c < 4; c++) {
+                    const uint gk = k0 + rk + c;
+                    dst[c] = (gm < p.M && gk < p.K) ? bfloat(X[(ulong)gm * p.K + gk]) : bfloat(0.0f);
+                }
+            }
+        }
+
+        // Fused on-the-fly dequantize W[n0..n0+32, k0..k0+32] -> Bs
+        if (!IS_Q4) {
+            if (full_n && full_k && k_vec4) {
+                UNROLL for (uint s = 0; s < 4; s++) {
+                    const uint vidx = tid + s * 64;
+                    const uint rn = vidx >> 3;
+                    const uint rk = (vidx & 7u) << 2;
+                    const uint gn = n0 + rn;
+                    const char4 q = *((device const char4 *)(Wq8 + (ulong)gn * p.K + (k0 + rk)));
+                    const float sc = sc_f32[(ulong)gn * p.n_groups + grp];
+                    threadgroup bfloat *dst = Bs + rn * LD + rk;
+                    dst[0] = bfloat(float(q.x) * sc);
+                    dst[1] = bfloat(float(q.y) * sc);
+                    dst[2] = bfloat(float(q.z) * sc);
+                    dst[3] = bfloat(float(q.w) * sc);
+                }
+            } else {
+                UNROLL for (uint s = 0; s < 4; s++) {
+                    const uint vidx = tid + s * 64;
+                    const uint rn = vidx >> 3;
+                    const uint rk = (vidx & 7u) << 2;
+                    const uint gn = n0 + rn;
+                    const float sc = (gn < p.N) ? sc_f32[(ulong)gn * p.n_groups + grp] : 0.0f;
+                    threadgroup bfloat *dst = Bs + rn * LD + rk;
+                    UNROLL for (uint c = 0; c < 4; c++) {
+                        const uint gk = k0 + rk + c;
+                        dst[c] = (gn < p.N && gk < p.K) ? bfloat(float(Wq8[(ulong)gn * p.K + gk]) * sc) : bfloat(0.0f);
+                    }
+                }
+            }
+        } else {
+            if (full_n && full_k && k_vec8) {
+                UNROLL for (uint s = 0; s < 2; s++) {
+                    const uint vidx = tid + s * 64;
+                    const uint rn = vidx >> 2;
+                    const uint rk = (vidx & 3u) << 3;
+                    const uint gn = n0 + rn;
+                    const uchar4 pk = *((device const uchar4 *)(W + (((ulong)gn * p.K + (k0 + rk)) >> 1)));
+                    const half2 sb = sc_h2[(ulong)gn * p.n_groups + grp];
+                    const float sc = float(sb.x);
+                    const float bz = float(sb.y);
+                    threadgroup bfloat *dst = Bs + rn * LD + rk;
+                    dst[0] = bfloat(float(pk.x & 0x0Fu) * sc + bz);
+                    dst[1] = bfloat(float(pk.x >> 4) * sc + bz);
+                    dst[2] = bfloat(float(pk.y & 0x0Fu) * sc + bz);
+                    dst[3] = bfloat(float(pk.y >> 4) * sc + bz);
+                    dst[4] = bfloat(float(pk.z & 0x0Fu) * sc + bz);
+                    dst[5] = bfloat(float(pk.z >> 4) * sc + bz);
+                    dst[6] = bfloat(float(pk.w & 0x0Fu) * sc + bz);
+                    dst[7] = bfloat(float(pk.w >> 4) * sc + bz);
+                }
+            } else {
+                UNROLL for (uint s = 0; s < 2; s++) {
+                    const uint vidx = tid + s * 64;
+                    const uint rn = vidx >> 2;
+                    const uint rk = (vidx & 3u) << 3;
+                    const uint gn = n0 + rn;
+                    const half2 sb = (gn < p.N) ? sc_h2[(ulong)gn * p.n_groups + grp] : half2(0.0h, 0.0h);
+                    const float sc = float(sb.x);
+                    const float bz = float(sb.y);
+                    threadgroup bfloat *dst = Bs + rn * LD + rk;
+                    UNROLL for (uint c = 0; c < 8; c++) {
+                        const uint gk = k0 + rk + c;
+                        if (gn < p.N && gk < p.K) {
+                            const uchar byte = W[((ulong)gn * p.K + gk) >> 1];
+                            const uint nib = (gk & 1u) ? (byte >> 4) : (byte & 0x0Fu);
+                            dst[c] = bfloat(float(nib) * sc + bz);
+                        } else {
+                            dst[c] = bfloat(0.0f);
+                        }
+                    }
+                }
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        UNROLL for (uint kk = 0; kk < BK; kk += 8) {
+            simdgroup_bfloat8x8 a[TM], b[TN];
+            UNROLL for (uint i = 0; i < TM; i++)
+                simdgroup_load(a[i], As + (i * 8) * LD + kk, LD);
+            UNROLL for (uint j = 0; j < TN; j++)
+                simdgroup_load(b[j], Bs + (sn + j * 8) * LD + kk, LD, ulong2(0, 0), true);
+            UNROLL for (uint i = 0; i < TM; i++)
+                UNROLL for (uint j = 0; j < TN; j++)
+                    simdgroup_multiply_accumulate(acc[i][j], a[i], b[j], acc[i][j]);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    if (full_m && full_n && p.has_bias == 0u) {
+        UNROLL for (uint i = 0; i < TM; i++) {
+            UNROLL for (uint j = 0; j < TN; j++) {
+                simdgroup_store(acc[i][j], Y + (ulong)(m0 + i * 8) * p.N + (n0 + sn + j * 8), p.N);
+            }
+        }
+        return;
+    }
+
+    threadgroup float *st = ((threadgroup float *)As) + sg * 64;
+    UNROLL for (uint i = 0; i < TM; i++) {
+        UNROLL for (uint j = 0; j < TN; j++) {
+            simdgroup_store(acc[i][j], st, 8);
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+            for (uint q = lane; q < 64; q += 32) {
+                const uint m = m0 + i * 8 + (q >> 3);
+                const uint n = n0 + sn + j * 8 + (q & 7u);
+                if (m < p.M && n < p.N) {
+                    float v = st[q];
+                    if (p.has_bias & 1u) v += bias[n];
+                    if (p.has_bias & 2u) v += Y[(ulong)m * p.N + n];
+                    Y[(ulong)m * p.N + n] = v;
+                }
+            }
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+}
+
+kernel void gemm_q8_nt(
+    device const float *X [[buffer(0)]],
+    device const uchar *W [[buffer(1)]],
+    device const float *scales [[buffer(2)]],
+    device const float *bias [[buffer(3)]],
+    device float *Y [[buffer(4)]],
+    constant GemmQParams &p [[buffer(5)]],
+    uint3 tg [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]]
+) {
+    threadgroup bfloat As[64 * 36];
+    threadgroup bfloat Bs[64 * 36];
+    gemm_q_nt_64x64_impl<false>(X, W, scales, bias, Y, p, As, Bs, tg, tid, sg);
+}
+
+kernel void gemm_q8_nt_small(
+    device const float *X [[buffer(0)]],
+    device const uchar *W [[buffer(1)]],
+    device const float *scales [[buffer(2)]],
+    device const float *bias [[buffer(3)]],
+    device float *Y [[buffer(4)]],
+    constant GemmQParams &p [[buffer(5)]],
+    uint3 tg [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]]
+) {
+    threadgroup bfloat As[16 * 36];
+    threadgroup bfloat Bs[32 * 36];
+    gemm_q_nt_16x32_impl<false>(X, W, scales, bias, Y, p, As, Bs, tg, tid, sg);
+}
+
+kernel void gemm_q4_nt(
+    device const float *X [[buffer(0)]],
+    device const uchar *W [[buffer(1)]],
+    device const half2 *scales [[buffer(2)]],
+    device const float *bias [[buffer(3)]],
+    device float *Y [[buffer(4)]],
+    constant GemmQParams &p [[buffer(5)]],
+    uint3 tg [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]]
+) {
+    threadgroup bfloat As[64 * 36];
+    threadgroup bfloat Bs[64 * 36];
+    gemm_q_nt_64x64_impl<true>(X, W, scales, bias, Y, p, As, Bs, tg, tid, sg);
+}
+
+kernel void gemm_q4_nt_small(
+    device const float *X [[buffer(0)]],
+    device const uchar *W [[buffer(1)]],
+    device const half2 *scales [[buffer(2)]],
+    device const float *bias [[buffer(3)]],
+    device float *Y [[buffer(4)]],
+    constant GemmQParams &p [[buffer(5)]],
+    uint3 tg [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]]
+) {
+    threadgroup bfloat As[16 * 36];
+    threadgroup bfloat Bs[32 * 36];
+    gemm_q_nt_16x32_impl<true>(X, W, scales, bias, Y, p, As, Bs, tg, tid, sg);
+}
+
+// ============================================================================
 // 2. Normalization: LayerNorm, RMSNorm (standard & SimpleFold2 QK-norm), ModulateLN
 // ============================================================================
 
