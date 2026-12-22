@@ -213,8 +213,20 @@ pub const Model = struct {
     }
 
     /// Run ESMC-6B on a single protein sequence (`[cls=0, aa_ids..., eos=2]`).
-    /// Returns owned float32 slice of shape `[seq.len, 81, 2560]` (matching SimpleFold2's ESMC raw states).
+    /// Returns owned float32 slice of shape `[seq.len, 81, 2560]` (matching SimpleFold2's ESMC raw states:
+    /// slots `0..79` = post-block outputs, slot `80` = post-final-norm output).
     pub fn embedSequence(self: *const Model, allocator: Allocator, eng: *gpu.Engine, sequence: []const u8) ![]f32 {
+        return self.embedSequenceEx(allocator, eng, sequence, false);
+    }
+
+    /// Run ESMC-6B returning official HuggingFace / Biohub ESMFold2 `hidden_states` layout `[seq.len, 81, 2560]`:
+    /// slot `0` = raw token embedding before block 0, slots `1..79` = outputs after blocks `0..78`,
+    /// slot `80` = `final_norm(output after block 79)`.
+    pub fn embedSequenceWithEmbed(self: *const Model, allocator: Allocator, eng: *gpu.Engine, sequence: []const u8) ![]f32 {
+        return self.embedSequenceEx(allocator, eng, sequence, true);
+    }
+
+    fn embedSequenceEx(self: *const Model, allocator: Allocator, eng: *gpu.Engine, sequence: []const u8, include_embed_slot0: bool) ![]f32 {
         const pool = metal.AutoreleasePool.push();
         defer pool.pop();
 
@@ -268,6 +280,10 @@ pub const Model = struct {
         }.store;
 
         for (self.blocks, 0..) |blk, bi| {
+            if (include_embed_slot0) {
+                // Save input to block `bi` at slot `bi` (bi = 0 -> raw embed, bi = 1..79 -> after block bi-1)
+                copyQuerySlice(out, xs, bi, seq_len);
+            }
             const cb = try eng.dev.commandBuffer(&eng.diag);
             const enc = try cb.encoder(&eng.diag);
 
@@ -299,8 +315,10 @@ pub const Model = struct {
             cb.commit();
             try cb.wait(&eng.diag);
 
-            // Store block output `bi` (0..79)
-            copyQuerySlice(out, xs, bi, seq_len);
+            if (!include_embed_slot0) {
+                // Store block output `bi` (0..79)
+                copyQuerySlice(out, xs, bi, seq_len);
+            }
             if (bi + 1 == n_layers) {
                 // Store final normalized state at slot 80
                 copyQuerySlice(out, h_buf.slice(f32), n_layers, seq_len);

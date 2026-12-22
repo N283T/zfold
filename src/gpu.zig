@@ -80,6 +80,12 @@ pub const Af2IpaOutParams = extern struct {
     v_head_stride: u32,
 };
 pub const Af2RigidUpdateParams = extern struct { L: u32 };
+pub const Ef2PairJoinParams = extern struct { T: u32, C: u32 };
+pub const Ef2RmsModParams = extern struct { rows: u32, dim: u32, mod_stride: u32, shift_off: u32, scale_off: u32, eps: f32 };
+pub const Ef2SwaPrepParams = extern struct { A: u32, H: u32, D: u32, eps: f32, round_bf16: u32 };
+pub const Ef2SwaAttnParams = extern struct { A: u32, H: u32, D: u32, hw: u32, scale: f32 };
+pub const Ef2RowPoolParams = extern struct { T: u32, C: u32 };
+pub const Ef2PlddtAtomParams = extern struct { A: u32, D: u32, n_bins: u32 };
 
 pub const SdpaMaskMode = enum(u32) {
     none = 0,
@@ -169,6 +175,13 @@ pub const Engine = struct {
     p_af2_ipa_attn: metal.Pipeline,
     p_af2_ipa_out: metal.Pipeline,
     p_af2_rigid_update: metal.Pipeline,
+    p_gelu_inplace: metal.Pipeline,
+    p_ef2_pair_join: metal.Pipeline,
+    p_ef2_rms_modulate: metal.Pipeline,
+    p_ef2_swa_qk_norm_rope: metal.Pipeline,
+    p_ef2_swa_attn: metal.Pipeline,
+    p_ef2_row_attn_pool: metal.Pipeline,
+    p_ef2_plddt_atom: metal.Pipeline,
 
     pub fn init() !Engine {
         var diag: metal.Diag = .{};
@@ -238,6 +251,13 @@ pub const Engine = struct {
             .p_af2_ipa_attn = try dev.pipeline("af2_ipa_attn", &diag),
             .p_af2_ipa_out = try dev.pipeline("af2_ipa_out", &diag),
             .p_af2_rigid_update = try dev.pipeline("af2_rigid_update", &diag),
+            .p_gelu_inplace = try dev.pipeline("gelu_inplace", &diag),
+            .p_ef2_pair_join = try dev.pipeline("ef2_pair_join", &diag),
+            .p_ef2_rms_modulate = try dev.pipeline("ef2_rms_modulate", &diag),
+            .p_ef2_swa_qk_norm_rope = try dev.pipeline("ef2_swa_qk_norm_rope", &diag),
+            .p_ef2_swa_attn = try dev.pipeline("ef2_swa_attn", &diag),
+            .p_ef2_row_attn_pool = try dev.pipeline("ef2_row_attn_pool", &diag),
+            .p_ef2_plddt_atom = try dev.pipeline("ef2_plddt_atom", &diag),
         };
     }
 
@@ -295,6 +315,13 @@ pub const Engine = struct {
         self.p_af2_ipa_attn.deinit();
         self.p_af2_ipa_out.deinit();
         self.p_af2_rigid_update.deinit();
+        self.p_gelu_inplace.deinit();
+        self.p_ef2_pair_join.deinit();
+        self.p_ef2_rms_modulate.deinit();
+        self.p_ef2_swa_qk_norm_rope.deinit();
+        self.p_ef2_swa_attn.deinit();
+        self.p_ef2_row_attn_pool.deinit();
+        self.p_ef2_plddt_atom.deinit();
         self.dummy.deinit();
         self.dev.deinit();
     }
@@ -1053,6 +1080,76 @@ pub const Engine = struct {
         enc.setBuffer(upd, 0, 1);
         enc.setValue(Af2RigidUpdateParams{ .L = L }, 2);
         enc.dispatchThreads(.{ .width = L }, .{ .width = @min(L, 64) });
+    }
+
+    pub fn geluInplace(self: *const Engine, enc: *const metal.Encoder, x: metal.Buffer, n: u32) void {
+        enc.setPipeline(self.p_gelu_inplace);
+        enc.setBuffer(x, 0, 0);
+        enc.setValue(n, 1);
+        enc.dispatchThreads(.{ .width = n }, .{ .width = @min(n, 256) });
+    }
+
+    pub fn ef2PairJoin(self: *const Engine, enc: *const metal.Encoder, s: metal.Buffer, out: metal.Buffer, T: u32, C: u32) void {
+        enc.setPipeline(self.p_ef2_pair_join);
+        enc.setBuffer(s, 0, 0);
+        enc.setBuffer(out, 0, 1);
+        enc.setValue(Ef2PairJoinParams{ .T = T, .C = C }, 2);
+        enc.dispatchThreads(.{ .width = C, .height = T, .depth = T }, .{ .width = @min(C, 32), .height = @min(T, 8), .depth = 1 });
+    }
+
+    pub fn ef2RmsModulate(self: *const Engine, enc: *const metal.Encoder, x: metal.Buffer, mod: metal.Buffer, y: metal.Buffer, rows: u32, dim: u32, mod_stride: u32, shift_off: u32, scale_off: u32, eps: f32) void {
+        enc.setPipeline(self.p_ef2_rms_modulate);
+        enc.setBuffer(x, 0, 0);
+        enc.setBuffer(mod, 0, 1);
+        enc.setBuffer(y, 0, 2);
+        enc.setValue(Ef2RmsModParams{
+            .rows = rows,
+            .dim = dim,
+            .mod_stride = mod_stride,
+            .shift_off = shift_off,
+            .scale_off = scale_off,
+            .eps = eps,
+        }, 3);
+        enc.dispatchGroups(.{ .width = rows }, .{ .width = normThreads(dim) });
+    }
+
+    pub fn ef2SwaQkNormRope(self: *const Engine, enc: *const metal.Encoder, qkv: metal.Buffer, cos_t: metal.Buffer, sin_t: metal.Buffer, A: u32, H: u32, D: u32, eps: f32, round_bf16: bool) void {
+        enc.setPipeline(self.p_ef2_swa_qk_norm_rope);
+        enc.setBuffer(qkv, 0, 0);
+        enc.setBuffer(cos_t, 0, 1);
+        enc.setBuffer(sin_t, 0, 2);
+        enc.setValue(Ef2SwaPrepParams{ .A = A, .H = H, .D = D, .eps = eps, .round_bf16 = @intFromBool(round_bf16) }, 3);
+        enc.dispatchGroups(.{ .width = A, .height = H }, .{ .width = D });
+    }
+
+    pub fn ef2SwaAttn(self: *const Engine, enc: *const metal.Encoder, qkv: metal.Buffer, atom_mask: metal.Buffer, atom_rank: metal.Buffer, out: metal.Buffer, A: u32, H: u32, D: u32, hw: u32) void {
+        enc.setPipeline(self.p_ef2_swa_attn);
+        enc.setBuffer(qkv, 0, 0);
+        enc.setBuffer(atom_mask, 0, 1);
+        enc.setBuffer(atom_rank, 0, 2);
+        enc.setBuffer(out, 0, 3);
+        enc.setValue(Ef2SwaAttnParams{ .A = A, .H = H, .D = D, .hw = hw, .scale = 1.0 / @sqrt(@as(f32, @floatFromInt(D))) }, 4);
+        enc.dispatchGroups(.{ .width = A, .height = H }, .{ .width = D });
+    }
+
+    pub fn ef2RowAttnPool(self: *const Engine, enc: *const metal.Encoder, scores: metal.Buffer, z: metal.Buffer, pooled: metal.Buffer, T: u32, C: u32) void {
+        enc.setPipeline(self.p_ef2_row_attn_pool);
+        enc.setBuffer(scores, 0, 0);
+        enc.setBuffer(z, 0, 1);
+        enc.setBuffer(pooled, 0, 2);
+        enc.setValue(Ef2RowPoolParams{ .T = T, .C = C }, 3);
+        enc.dispatchGroups(.{ .width = T }, .{ .width = normThreads(C) });
+    }
+
+    pub fn ef2PlddtAtom(self: *const Engine, enc: *const metal.Encoder, single_ln: metal.Buffer, atom_to_token: metal.Buffer, atom_slot: metal.Buffer, plddt_w: metal.Buffer, out_plddt: metal.Buffer, A: u32, D: u32, n_bins: u32) void {
+        enc.setPipeline(self.p_ef2_plddt_atom);
+        enc.setBuffer(single_ln, 0, 0);
+        enc.setBuffer(atom_to_token, 0, 1);
+        enc.setBuffer(atom_slot, 0, 2);
+        enc.setBuffer(plddt_w, 0, 3);
+        enc.setBuffer(out_plddt, 0, 4);
+        enc.setValue(Ef2PlddtAtomParams{ .A = A, .D = D, .n_bins = n_bins }, 5);
+        enc.dispatchGroups(.{ .width = A }, .{ .width = 64 });
     }
 };
 

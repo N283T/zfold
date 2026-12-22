@@ -20,15 +20,19 @@ pub fn writeStructure(io: std.Io, path: []const u8, pf: *const feat.ProteinFeatu
 }
 
 pub fn writeBoltz2Structure(io: std.Io, path: []const u8, inp: *const boltz2.Boltz2Input, coords: []const f32, bfactors: ?[]const f32) !void {
+    try writeAtomRecordsStructure(io, path, inp.atoms, coords, bfactors);
+}
+
+pub fn writeAtomRecordsStructure(io: std.Io, path: []const u8, atoms: []const boltz2.AtomRecord, coords: []const f32, bfactors: ?[]const f32) !void {
     const file = try std.Io.Dir.cwd().createFile(io, path, .{});
     defer file.close(io);
     var buf: [64 * 1024]u8 = undefined;
     var fw = file.writerStreaming(io, &buf);
     const w = &fw.interface;
     if (std.ascii.endsWithIgnoreCase(path, ".pdb")) {
-        try writeBoltz2Pdb(w, inp, coords, bfactors);
+        try writeAtomRecordsPdb(w, atoms, coords, bfactors);
     } else {
-        try writeBoltz2Cif(w, inp, coords, bfactors);
+        try writeAtomRecordsCif(w, atoms, coords, bfactors);
     }
     try w.flush();
 }
@@ -108,9 +112,13 @@ fn cifQuoteAtom(buf: *[8]u8, name: []const u8) []const u8 {
 }
 
 pub fn writeBoltz2Cif(w: *std.Io.Writer, inp: *const boltz2.Boltz2Input, coords: []const f32, bfactors: ?[]const f32) !void {
+    try writeAtomRecordsCif(w, inp.atoms, coords, bfactors);
+}
+
+pub fn writeAtomRecordsCif(w: *std.Io.Writer, atoms: []const boltz2.AtomRecord, coords: []const f32, bfactors: ?[]const f32) !void {
     try w.writeAll(cif_header);
     var qbuf: [8]u8 = undefined;
-    for (inp.atoms, 0..) |a, i| {
+    for (atoms, 0..) |a, i| {
         const x = coords[i * 3 + 0];
         const y = coords[i * 3 + 1];
         const z = coords[i * 3 + 2];
@@ -136,7 +144,11 @@ pub fn writeBoltz2Cif(w: *std.Io.Writer, inp: *const boltz2.Boltz2Input, coords:
 }
 
 pub fn writeBoltz2Pdb(w: *std.Io.Writer, inp: *const boltz2.Boltz2Input, coords: []const f32, bfactors: ?[]const f32) !void {
-    for (inp.atoms, 0..) |a, i| {
+    try writeAtomRecordsPdb(w, inp.atoms, coords, bfactors);
+}
+
+pub fn writeAtomRecordsPdb(w: *std.Io.Writer, atoms: []const boltz2.AtomRecord, coords: []const f32, bfactors: ?[]const f32) !void {
+    for (atoms, 0..) |a, i| {
         const x = coords[i * 3 + 0];
         const y = coords[i * 3 + 1];
         const z = coords[i * 3 + 2];

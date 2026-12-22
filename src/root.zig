@@ -17,6 +17,8 @@ pub const boltz2 = @import("boltz2.zig");
 pub const bioemu2 = @import("bioemu2.zig");
 pub const af2_constants = @import("af2_constants.zig");
 pub const af2 = @import("af2.zig");
+pub const esmfold2_constants = @import("esmfold2_constants.zig");
+pub const esmfold2 = @import("esmfold2.zig");
 pub const cif_writer = @import("cif_writer.zig");
 
 test {
@@ -29,4 +31,5 @@ test {
     _ = boltz2;
     _ = bioemu2;
     _ = af2;
+    _ = esmfold2;
 }

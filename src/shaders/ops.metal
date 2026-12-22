@@ -1873,3 +1873,250 @@ kernel void af2_rigid_update(
     r[10] = R[3] * u[3] + R[4] * u[4] + R[5] * u[5] + t_old[1];
     r[11] = R[6] * u[3] + R[7] * u[4] + R[8] * u[5] + t_old[2];
 }
+
+// ============================================================================
+// ESMFold2 (Biohub) kernels
+// ============================================================================
+
+inline float ef2_erf(float x) {
+    // Abramowitz & Stegun 7.1.26 (max |err| < 1.5e-7)
+    const float s = x < 0.0f ? -1.0f : 1.0f;
+    const float a = fabs(x);
+    const float t = 1.0f / (1.0f + 0.3275911f * a);
+    const float poly = (((((1.061405429f * t - 1.453152027f) * t + 1.421413741f) * t
+                         - 0.284496736f) * t + 0.254829592f) * t);
+    return s * (1.0f - poly * exp(-a * a));
+}
+
+inline float ef2_bf16_round(float v) {
+    uint bits = as_type<uint>(v);
+    uint rounding = 0x7FFFu + ((bits >> 16) & 1u);
+    return as_type<float>((bits + rounding) & 0xFFFF0000u);
+}
+
+kernel void gelu_inplace(
+    device float *x [[buffer(0)]],
+    constant uint &n [[buffer(1)]],
+    uint i [[thread_position_in_grid]]
+) {
+    if (i >= n) return;
+    const float v = x[i];
+    x[i] = 0.5f * v * (1.0f + ef2_erf(v * 0.7071067811865475f));
+}
+
+// Pair join for ESMFold2 SingleToPair: out[i, j] = [s[i]*s[j] | s[i]-s[j]] ([T*T, 2*C])
+struct Ef2PairJoinParams { uint T; uint C; };
+kernel void ef2_pair_join(
+    device const float *s [[buffer(0)]],
+    device float *out [[buffer(1)]],
+    constant Ef2PairJoinParams &p [[buffer(2)]],
+    uint3 gid [[thread_position_in_grid]]
+) {
+    const uint c = gid.x;
+    const uint j = gid.y;
+    const uint i = gid.z;
+    if (c >= p.C || j >= p.T || i >= p.T) return;
+    const float a = s[(ulong)i * p.C + c];
+    const float b = s[(ulong)j * p.C + c];
+    const ulong base = ((ulong)i * p.T + j) * (2 * p.C);
+    out[base + c] = a * b;
+    out[base + p.C + c] = a - b;
+}
+
+// RMSNorm + adaLN modulation: y[r, c] = rms_norm(x[r], eps) * (1 + mod[r, scale_off + c]) + mod[r, shift_off + c]
+struct Ef2RmsModParams { uint rows; uint dim; uint mod_stride; uint shift_off; uint scale_off; float eps; };
+kernel void ef2_rms_modulate(
+    device const float *x [[buffer(0)]],
+    device const float *mod [[buffer(1)]],
+    device float *y [[buffer(2)]],
+    constant Ef2RmsModParams &p [[buffer(3)]],
+    uint row [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint tpg [[threads_per_threadgroup]]
+) {
+    if (row >= p.rows) return;
+    threadgroup float scratch[256];
+    device const float *xr = x + (ulong)row * p.dim;
+    float s = 0.0f;
+    for (uint c = tid; c < p.dim; c += tpg) {
+        const float v = xr[c];
+        s += v * v;
+    }
+    scratch[tid] = s;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint stride = tpg >> 1; stride > 0; stride >>= 1) {
+        if (tid < stride) scratch[tid] += scratch[tid + stride];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    const float inv = rsqrt(scratch[0] / float(p.dim) + p.eps);
+    device const float *mr = mod + (ulong)row * p.mod_stride;
+    device float *yr = y + (ulong)row * p.dim;
+    for (uint c = tid; c < p.dim; c += tpg) {
+        yr[c] = xr[c] * inv * (1.0f + mr[p.scale_off + c]) + mr[p.shift_off + c];
+    }
+}
+
+// Per-head Q/K RMSNorm + 3D+UID RoPE (split-half D=32) + BF16 rounding of Q, K, V in packed [A, 3*C]
+struct Ef2SwaPrepParams { uint A; uint H; uint D; float eps; uint round_bf16; };
+kernel void ef2_swa_qk_norm_rope(
+    device float *qkv [[buffer(0)]],
+    device const float *cos_t [[buffer(1)]],
+    device const float *sin_t [[buffer(2)]],
+    constant Ef2SwaPrepParams &p [[buffer(3)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_threadgroup]]
+) {
+    const uint a = tgid.x;
+    const uint h = tgid.y;
+    if (a >= p.A || h >= p.H || lane >= p.D) return;
+    const uint C = p.H * p.D;
+    device float *base = qkv + (ulong)a * (3 * C) + h * p.D;
+    float qv = base[lane];
+    float kv = base[C + lane];
+    float vv = base[2 * C + lane];
+    const float inv_q = rsqrt(simd_sum(qv * qv) / float(p.D) + p.eps);
+    const float inv_k = rsqrt(simd_sum(kv * kv) / float(p.D) + p.eps);
+    qv *= inv_q;
+    kv *= inv_k;
+    const uint half_d = p.D >> 1;
+    const float q_pair = simd_shuffle_xor(qv, (ushort)half_d);
+    const float k_pair = simd_shuffle_xor(kv, (ushort)half_d);
+    const uint d_idx = lane & (half_d - 1);
+    const float cs = cos_t[(ulong)a * half_d + d_idx];
+    const float sn = sin_t[(ulong)a * half_d + d_idx];
+    float q_out = (lane < half_d) ? (qv * cs - q_pair * sn) : (qv * cs + q_pair * sn);
+    float k_out = (lane < half_d) ? (kv * cs - k_pair * sn) : (kv * cs + k_pair * sn);
+    if (p.round_bf16 != 0) {
+        q_out = ef2_bf16_round(q_out);
+        k_out = ef2_bf16_round(k_out);
+        vv = ef2_bf16_round(vv);
+    }
+    base[lane] = q_out;
+    base[C + lane] = k_out;
+    base[2 * C + lane] = vv;
+}
+
+// Sliding-window attention over packed [A, 3*C] QKV with valid-atom mask (half-window hw)
+struct Ef2SwaAttnParams { uint A; uint H; uint D; uint hw; float scale; };
+kernel void ef2_swa_attn(
+    device const float *qkv [[buffer(0)]],
+    device const float *atom_mask [[buffer(1)]],
+    device const uint *atom_rank [[buffer(2)]],
+    device float *out [[buffer(3)]],
+    constant Ef2SwaAttnParams &p [[buffer(4)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_threadgroup]]
+) {
+    const uint a = tgid.x;
+    const uint h = tgid.y;
+    if (a >= p.A || h >= p.H || lane >= p.D) return;
+    const uint C = p.H * p.D;
+    device float *o_row = out + (ulong)a * C + h * p.D;
+    if (atom_mask[a] == 0.0f) {
+        o_row[lane] = 0.0f;
+        return;
+    }
+    const float qv = qkv[(ulong)a * (3 * C) + h * p.D + lane] * p.scale;
+    const int rq = (int)atom_rank[a];
+    const uint j_lo = a > p.hw ? a - p.hw : 0;
+    const uint j_hi = min(p.A, a + p.hw + 1);
+    float m = -INFINITY;
+    float l = 0.0f;
+    float acc = 0.0f;
+    for (uint j = j_lo; j < j_hi; j++) {
+        if (atom_mask[j] == 0.0f) continue;
+        const int rk = (int)atom_rank[j];
+        if (abs(rk - rq) > (int)p.hw) continue;
+        device const float *kb = qkv + (ulong)j * (3 * C) + h * p.D;
+        const float dot = simd_sum(qv * kb[C + lane]);
+        const float m_new = max(m, dot);
+        const float corr = (m == -INFINITY) ? 0.0f : exp(m - m_new);
+        const float w = exp(dot - m_new);
+        l = l * corr + w;
+        acc = acc * corr + w * kb[2 * C + lane];
+        m = m_new;
+    }
+    o_row[lane] = l > 0.0f ? acc / l : 0.0f;
+}
+
+// Row attention pooling: pooled[i, c] = sum_j softmax_j(scores[i, j]) * z[i, j, c]
+struct Ef2RowPoolParams { uint T; uint C; };
+kernel void ef2_row_attn_pool(
+    device const float *scores [[buffer(0)]],
+    device const float *z [[buffer(1)]],
+    device float *pooled [[buffer(2)]],
+    constant Ef2RowPoolParams &p [[buffer(3)]],
+    uint i [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint tpg [[threads_per_threadgroup]]
+) {
+    if (i >= p.T) return;
+    threadgroup float red[256];
+    device const float *sc = scores + (ulong)i * p.T;
+    float mx = -INFINITY;
+    for (uint j = tid; j < p.T; j += tpg) mx = max(mx, sc[j]);
+    red[tid] = mx;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint s = tpg >> 1; s > 0; s >>= 1) {
+        if (tid < s) red[tid] = max(red[tid], red[tid + s]);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    mx = red[0];
+    float sum = 0.0f;
+    for (uint j = tid; j < p.T; j += tpg) sum += exp(sc[j] - mx);
+    red[tid] = sum;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint s = tpg >> 1; s > 0; s >>= 1) {
+        if (tid < s) red[tid] += red[tid + s];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    const float inv_sum = 1.0f / max(red[0], 1e-30f);
+    for (uint c = tid; c < p.C; c += tpg) {
+        float acc = 0.0f;
+        for (uint j = 0; j < p.T; j++) {
+            const float w = exp(sc[j] - mx) * inv_sum;
+            acc += w * z[((ulong)i * p.T + j) * p.C + c];
+        }
+        pooled[(ulong)i * p.C + c] = acc;
+    }
+}
+
+// Per-atom pLDDT projection & expectation over [0, 1] for ESMFold2
+struct Ef2PlddtAtomParams { uint A; uint D; uint n_bins; };
+kernel void ef2_plddt_atom(
+    device const float *single_ln [[buffer(0)]],
+    device const uint *atom_to_token [[buffer(1)]],
+    device const uint *atom_slot [[buffer(2)]],
+    device const float *plddt_w [[buffer(3)]],
+    device float *out_plddt [[buffer(4)]],
+    constant Ef2PlddtAtomParams &p [[buffer(5)]],
+    uint a [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]
+) {
+    if (a >= p.A) return;
+    threadgroup float logits[64];
+    const uint tok = atom_to_token[a];
+    const uint slot = atom_slot[a];
+    device const float *sr = single_ln + (ulong)tok * p.D;
+    device const float *wb = plddt_w + (ulong)slot * p.D * p.n_bins;
+    if (tid < p.n_bins) {
+        float acc = 0.0f;
+        for (uint c = 0; c < p.D; c++) {
+            acc += sr[c] * wb[(ulong)c * p.n_bins + tid];
+        }
+        logits[tid] = acc;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0) {
+        float mx = -INFINITY;
+        for (uint b = 0; b < p.n_bins; b++) mx = max(mx, logits[b]);
+        float tot = 0.0f;
+        float exp_val = 0.0f;
+        for (uint b = 0; b < p.n_bins; b++) {
+            const float w = exp(logits[b] - mx);
+            tot += w;
+            exp_val += w * ((float(b) + 0.5f) / float(p.n_bins));
+        }
+        out_plddt[a] = exp_val / max(tot, 1e-30f);
+    }
+}
