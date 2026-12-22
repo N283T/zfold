@@ -42,7 +42,34 @@ pub const GroupKind = union(enum) {
     O, // Octahedral (24)
     I, // Icosahedral (60)
     H: HelixParams, // Helical filament/tube
+    CK: u32, // Caspar-Klug hexagonal-net local patch for triangulation number T (60 local ops)
 };
+
+pub const CasparKlugHK = struct {
+    h: u32,
+    k: u32,
+};
+
+/// Return Caspar-Klug indices `(h, k)` with `h >= k >= 0` such that `h^2 + h*k + k^2 == T`,
+/// or `null` if `T` is not a valid Caspar-Klug triangulation number (`1, 3, 4, 7, 9, 12, 13, ...`).
+pub fn latticeHK(T: u32) ?CasparKlugHK {
+    if (T == 0) return null;
+    var h: u32 = 1;
+    while (h <= T) : (h += 1) {
+        if (h * h > T) break;
+        var k: u32 = 0;
+        while (k <= h) : (k += 1) {
+            if (h * h + h * k + k * k == T) return .{ .h = h, .k = k };
+        }
+    }
+    return null;
+}
+
+/// True when `T` is chiral (`0 < k < h`, e.g. `T = 7, 13, 19, 21, ...`), where `laevo` and `dextro` differ.
+pub fn isHanded(T: u32) bool {
+    const hk = latticeHK(T) orelse return false;
+    return hk.k > 0 and hk.k < hk.h;
+}
 
 pub const SymmetryGroup = struct {
     allocator: Allocator,
@@ -53,6 +80,7 @@ pub const SymmetryGroup = struct {
     relative: []u32, // [G * G] index of ops[a]^T @ ops[b] (or G if outside truncated helix window)
     is_cyclic: bool,
     is_helical: bool,
+    is_ck: bool = false,
 
     pub fn parseSpec(spec: []const u8, helix_opts: HelixParams) !GroupKind {
         const s = std.mem.trim(u8, spec, " \t\r\n");
@@ -90,6 +118,7 @@ pub const SymmetryGroup = struct {
         var name_slice: []const u8 = "";
         var is_cyclic = false;
         var is_helical = false;
+        var is_ck = false;
 
         switch (kind) {
             .C => |n| {
@@ -177,10 +206,17 @@ pub const SymmetryGroup = struct {
                     }
                 }
             },
+            .CK => |T| {
+                const hk = latticeHK(T) orelse return error.InvalidCasparKlugT;
+                name_slice = try std.fmt.bufPrint(&name_buf, "I(T={d},h={d},k={d})", .{ T, hk.h, hk.k });
+                is_ck = true;
+                try buildCasparKlugPatchOps(allocator, T, &ops_list);
+                for (0..ops_list.items.len) |_| try shifts_list.append(allocator, .{ 0, 0, 0 });
+            },
         }
 
-        // Ensure identity is at index 0 (already true for C/D/H; sort by trace descending for T/O/I)
-        if (!is_helical) {
+        // Ensure identity is at index 0 (already true for C/D/H/CK; sort by trace descending for T/O/I)
+        if (!is_helical and !is_ck) {
             var best_id: usize = 0;
             var best_tr: f64 = -10.0;
             for (ops_list.items, 0..) |R, i| {
@@ -234,6 +270,7 @@ pub const SymmetryGroup = struct {
             .relative = relative,
             .is_cyclic = is_cyclic,
             .is_helical = is_helical,
+            .is_ck = is_ck,
         };
     }
 
@@ -254,6 +291,7 @@ pub const SymmetryGroup = struct {
             .O => 4,
             .I => 5,
             .H => 4,
+            .CK => 5,
         };
     }
 
@@ -438,6 +476,7 @@ pub fn fitSymmetryFromOligomer(
         .C => |n| @max(asu_rad * @as(f64, @floatFromInt(n)) / (2.0 * std.math.pi), asu_rad * 0.6),
         .D => |n| @max(asu_rad * @as(f64, @floatFromInt(n)) / (2.0 * std.math.pi), asu_rad * 0.7),
         .T, .O, .I => asu_rad * @sqrt(G / 10.0),
+        .CK => |T| asu_rad * @sqrt(6.0 * @as(f64, @floatFromInt(T))),
         .H => |hp| blk: {
             const ord = @as(f64, @floatFromInt(@max(hp.order, 1)));
             const mult = ord * (if (hp.dyad) @as(f64, 2.0) else @as(f64, 1.0));
@@ -457,7 +496,7 @@ pub fn fitSymmetryFromOligomer(
     @memset(best_assigned, fit_ops[0]);
 
     var best_Q: Mat3 = eye3();
-    var best_s: Vec3 = .{ est_radius, 0, 0 };
+    var best_s: Vec3 = if (group.is_ck) .{ 0, 0, est_radius } else .{ est_radius, 0, 0 };
     var best_total_score: f64 = -std.math.inf(f64);
     var best_fit_rmsd: f64 = 999.0;
     var best_clash: f64 = 1.0;
@@ -493,7 +532,8 @@ pub fn fitSymmetryFromOligomer(
         grp_axis[gi] = if (ang > 1e-6) mul3(rv, 1.0 / ang) else .{ 0, 0, 1 };
     }
 
-    // 2-axis exact closed-form pose proposals for non-collinear pairs (exact for D_n, T, O, I!)
+    // 2-axis exact closed-form pose proposals for non-collinear pairs (exact for D_n, T, O, I, and CK!)
+    const min_cross: f64 = if (group.is_ck) 0.04 else 0.15;
     if (n_pairs >= 2 and !group.is_cyclic) {
         outer_2ax: for (0..n_pairs) |p0| {
             if (obs_rels[p0].ang < 0.2) continue;
@@ -502,79 +542,102 @@ pub fn fitSymmetryFromOligomer(
                 const ax0 = obs_rels[p0].axis;
                 const ax1 = obs_rels[p1].axis;
                 const cr_obs = cross3(ax0, ax1);
-                if (norm3(cr_obs) < 0.15) continue; // collinear axes
+                if (norm3(cr_obs) < min_cross) continue; // collinear axes
                 const obs_dot = dot3(ax0, ax1);
 
-                // Pick one representative group op g0 matching p0's angle (by symmetry, any conjugate g0 is equivalent!)
-                var g0_best: ?usize = null;
-                var g0_err: f64 = 0.55;
-                for (0..fit_ops.len) |gi| {
-                    const ad = @abs(grp_ang[gi] - obs_rels[p0].ang);
-                    if (ad < g0_err) {
-                        g0_err = ad;
-                        g0_best = gi;
+                // For closed point groups (D, T, O, I), conjugate ops with the same angle are equivalent so
+                // 1 representative g0 suffices. For non-transitive Caspar-Klug patches (CK), try all nearest
+                // matching g0 ops around the north pole (indices 0..18).
+                const is_ck = (group.kind == .CK);
+                var g0_cands: [18]usize = undefined;
+                var n_g0: usize = 0;
+                if (is_ck) {
+                    const lim0 = @min(fit_ops.len, 18);
+                    for (0..lim0) |gi| {
+                        if (@abs(grp_ang[gi] - obs_rels[p0].ang) < 0.55) {
+                            g0_cands[n_g0] = gi;
+                            n_g0 += 1;
+                        }
+                    }
+                } else {
+                    var g0_best: ?usize = null;
+                    var g0_err: f64 = 0.55;
+                    for (0..fit_ops.len) |gi| {
+                        const ad = @abs(grp_ang[gi] - obs_rels[p0].ang);
+                        if (ad < g0_err) {
+                            g0_err = ad;
+                            g0_best = gi;
+                        }
+                    }
+                    if (g0_best) |gb| {
+                        g0_cands[0] = gb;
+                        n_g0 = 1;
                     }
                 }
-                const gi0 = g0_best orelse continue;
-                const g0 = fit_ops[gi0];
-                const gu0 = grp_axis[gi0];
+                if (n_g0 == 0) continue;
 
-                // Try every group op g1 matching p1's angle and inter-axis dot product (checking ±sign for pi rotations)
-                for (0..fit_ops.len) |gi1| {
-                    if (gi1 == gi0) continue;
-                    if (@abs(grp_ang[gi1] - obs_rels[p1].ang) > 0.55) continue;
-                    const g1 = fit_ops[gi1];
-                    const gu1_raw = grp_axis[gi1];
-                    const signs0: []const f64 = if (std.math.pi - obs_rels[p0].ang < 0.25) &.{ 1.0, -1.0 } else &.{1.0};
-                    const signs1: []const f64 = if (std.math.pi - obs_rels[p1].ang < 0.25) &.{ 1.0, -1.0 } else &.{1.0};
-                    for (signs0) |s0| {
-                        for (signs1) |s1| {
-                            const v0 = mul3(gu0, s0);
-                            const v1 = mul3(gu1_raw, s1);
-                            const cr_g = cross3(v0, v1);
-                            if (norm3(cr_g) < 0.15) continue;
-                            if (@abs(dot3(v0, v1) - obs_dot) > 0.45) continue;
+                for (g0_cands[0..n_g0]) |gi0| {
+                    const g0 = fit_ops[gi0];
+                    const gu0 = grp_axis[gi0];
 
-                            // Exact frame alignment: [u0, unit(u0 x u1), u0 x unit(u0 x u1)] -> [v0, unit(v0 x v1), v0 x unit(v0 x v1)]
-                            const a1 = ax0;
-                            const a2 = unit3(cr_obs);
-                            const a3 = cross3(a1, a2);
-                            const b1 = v0;
-                            const b2 = unit3(cr_g);
-                            const b3 = cross3(b1, b2);
-                            // Q = B @ A^T
-                            const A_f = Mat3{
-                                .{ a1[0], a2[0], a3[0] },
-                                .{ a1[1], a2[1], a3[1] },
-                                .{ a1[2], a2[2], a3[2] },
-                            };
-                            const B_f = Mat3{
-                                .{ b1[0], b2[0], b3[0] },
-                                .{ b1[1], b2[1], b3[1] },
-                                .{ b1[2], b2[2], b3[2] },
-                            };
-                            const Q = matMul3(B_f, matT3(A_f));
+                    // Try every group op g1 matching p1's angle and inter-axis dot product (checking ±sign for pi rotations)
+                    const lim1 = if (is_ck) @min(fit_ops.len, 24) else fit_ops.len;
+                    for (0..lim1) |gi1| {
+                        if (gi1 == gi0) continue;
+                        if (@abs(grp_ang[gi1] - obs_rels[p1].ang) > 0.55) continue;
+                        const g1 = fit_ops[gi1];
+                        const gu1_raw = grp_axis[gi1];
+                        const signs0: []const f64 = if (std.math.pi - obs_rels[p0].ang < 0.25) &.{ 1.0, -1.0 } else &.{1.0};
+                        const signs1: []const f64 = if (std.math.pi - obs_rels[p1].ang < 0.25) &.{ 1.0, -1.0 } else &.{1.0};
+                        for (signs0) |s0| {
+                            for (signs1) |s1| {
+                                const v0 = mul3(gu0, s0);
+                                const v1 = mul3(gu1_raw, s1);
+                                const cr_g = cross3(v0, v1);
+                                if (norm3(cr_g) < min_cross) continue;
+                                if (@abs(dot3(v0, v1) - obs_dot) > 0.45) continue;
 
-                            // Closed-form full-rank 3x3 normal equations for s across BOTH g0 and g1!
-                            const ImR0 = matSub3(eye3(), group.ops[g0]);
-                            const ImR1 = matSub3(eye3(), group.ops[g1]);
-                            const rhs0 = sub3(group.shifts[g0], matVec3(Q, obs_rels[p0].t));
-                            const rhs1 = sub3(group.shifts[g1], matVec3(Q, obs_rels[p1].t));
-                            var M3: Mat3 = .{ .{ 1e-4, 0, 0 }, .{ 0, 1e-4, 0 }, .{ 0, 0, 1e-4 } };
-                            var b3_v: Vec3 = .{ 0, 0, 0 };
-                            for (0..3) |row| {
-                                for (0..3) |col| {
+                                // Exact frame alignment: [u0, unit(u0 x u1), u0 x unit(u0 x u1)] -> [v0, unit(v0 x v1), v0 x unit(v0 x v1)]
+                                const a1 = ax0;
+                                const a2 = unit3(cr_obs);
+                                const a3 = cross3(a1, a2);
+                                const b1 = v0;
+                                const b2 = unit3(cr_g);
+                                const b3 = cross3(b1, b2);
+                                // Q = B @ A^T
+                                const A_f = Mat3{
+                                    .{ a1[0], a2[0], a3[0] },
+                                    .{ a1[1], a2[1], a3[1] },
+                                    .{ a1[2], a2[2], a3[2] },
+                                };
+                                const B_f = Mat3{
+                                    .{ b1[0], b2[0], b3[0] },
+                                    .{ b1[1], b2[1], b3[1] },
+                                    .{ b1[2], b2[2], b3[2] },
+                                };
+                                const Q = matMul3(B_f, matT3(A_f));
+
+                                // Closed-form full-rank 3x3 normal equations for s across BOTH g0 and g1!
+                                const ImR0 = matSub3(eye3(), group.ops[g0]);
+                                const ImR1 = matSub3(eye3(), group.ops[g1]);
+                                const rhs0 = sub3(group.shifts[g0], matVec3(Q, obs_rels[p0].t));
+                                const rhs1 = sub3(group.shifts[g1], matVec3(Q, obs_rels[p1].t));
+                                var M3: Mat3 = .{ .{ 1e-4, 0, 0 }, .{ 0, 1e-4, 0 }, .{ 0, 0, 1e-4 } };
+                                var b3_v: Vec3 = .{ 0, 0, 0 };
+                                for (0..3) |row| {
+                                    for (0..3) |col| {
+                                        for (0..3) |k| {
+                                            M3[row][col] += ImR0[k][row] * ImR0[k][col] + ImR1[k][row] * ImR1[k][col];
+                                        }
+                                    }
                                     for (0..3) |k| {
-                                        M3[row][col] += ImR0[k][row] * ImR0[k][col] + ImR1[k][row] * ImR1[k][col];
+                                        b3_v[row] += ImR0[k][row] * rhs0[k] + ImR1[k][row] * rhs1[k];
                                     }
                                 }
-                                for (0..3) |k| {
-                                    b3_v[row] += ImR0[k][row] * rhs0[k] + ImR1[k][row] * rhs1[k];
-                                }
+                                const s = solve3x3(M3, b3_v) orelse continue;
+                                try init_poses.append(allocator, .{ .Q = Q, .s = s });
+                                if (init_poses.items.len >= 128) break :outer_2ax;
                             }
-                            const s = solve3x3(M3, b3_v) orelse continue;
-                            try init_poses.append(allocator, .{ .Q = Q, .s = s });
-                            if (init_poses.items.len >= 64) break :outer_2ax;
                         }
                     }
                 }
@@ -611,8 +674,13 @@ pub fn fitSymmetryFromOligomer(
     const total_rand = @max(n_starts, 32);
     for (0..total_rand) |_| {
         const Q = randomRotation(rng);
-        const r_mul = 0.4 + 1.4 * rng.float(f64);
-        const s: Vec3 = if (group.is_cyclic or group.is_helical) blk: {
+        const r_mul = 0.5 + 1.4 * rng.float(f64);
+        const s: Vec3 = if (group.is_ck) blk: {
+            // Caspar-Klug patch(T) lives around the north pole (0, 0, +R)
+            const jx = (rng.float(f64) - 0.5) * 0.2 * est_radius;
+            const jy = (rng.float(f64) - 0.5) * 0.2 * est_radius;
+            break :blk .{ jx, jy, est_radius * r_mul };
+        } else if (group.is_cyclic or group.is_helical) blk: {
             const ang = rng.float(f64) * 2.0 * std.math.pi;
             break :blk .{ est_radius * r_mul * @cos(ang), est_radius * r_mul * @sin(ang), 0.0 };
         } else mul3(randomUnitVec(rng), est_radius * r_mul);
@@ -771,7 +839,13 @@ pub fn fitSymmetryFromOligomer(
         }
         const clash = computeQuickClash(group, clash_ca, Q, s);
         const fit_frac = w_fit_sum / @max(w_tot, 1.0);
-        const total_score = fit_frac / (1.0 + 4.0 * clash + dup_penalty);
+        var pole_penalty: f64 = 0.0;
+        if (group.is_ck) {
+            const sn = @max(norm3(s), 1e-6);
+            const cos_pole = @abs(s[2]) / sn;
+            if (cos_pole < 0.9) pole_penalty = 5.0 * (0.9 - cos_pole);
+        }
+        const total_score = fit_frac / (1.0 + 4.0 * clash + dup_penalty + pole_penalty);
 
         if (total_score > best_total_score) {
             best_total_score = total_score;
@@ -1350,6 +1424,671 @@ pub fn writeAssemblyCif(
     try w.flush();
 }
 
+/// Caspar-Klug `T`-lattice icosahedral capsid expansion (`60 * T` chains/copies) by placing
+/// an upright north-pole monomer (`asu_coords` from `CK(T)` patch fitting) onto all `T`
+/// quasi-equivalent positions in the icosahedral ASU and expanding across all `60` ops of `I`.
+pub const CasparKlugExpansion = struct {
+    allocator: Allocator,
+    T: u32,
+    h: u32,
+    k: u32,
+    dextro: bool,
+    places: []Mat3, // [T] quasi-equivalent subunit rotations in one icosahedral ASU
+    all_ops: []Mat3, // [60 * T] proper rotations (ops_I[g] @ places[p])
+
+    pub fn init(allocator: Allocator, T: u32, dextro: bool) !CasparKlugExpansion {
+        const hk_base = latticeHK(T) orelse return error.InvalidCasparKlugT;
+        const h: u32 = if (dextro and hk_base.k > 0 and hk_base.k < hk_base.h) hk_base.k else hk_base.h;
+        const k: u32 = if (dextro and hk_base.k > 0 and hk_base.k < hk_base.h) hk_base.h else hk_base.k;
+
+        var grp_i = try SymmetryGroup.init(allocator, .I);
+        defer grp_i.deinit();
+
+        const places = try buildCasparKlugPlaces(allocator, &grp_i, h, k, T);
+        errdefer allocator.free(places);
+
+        const all_ops = try allocator.alloc(Mat3, grp_i.ops.len * places.len);
+        errdefer allocator.free(all_ops);
+        for (grp_i.ops, 0..) |Ri, g| {
+            for (places, 0..) |P, p| {
+                all_ops[g * places.len + p] = matMul3(Ri, P);
+            }
+        }
+        return .{
+            .allocator = allocator,
+            .T = T,
+            .h = h,
+            .k = k,
+            .dextro = dextro,
+            .places = places,
+            .all_ops = all_ops,
+        };
+    }
+
+    pub fn deinit(self: *CasparKlugExpansion) void {
+        self.allocator.free(self.places);
+        self.allocator.free(self.all_ops);
+        self.* = undefined;
+    }
+
+    /// Ensure the fitted `CK(T)` monomer sits at the north pole (`mean_z > 0`), flipping by
+    /// the hexagonal-net dyad if it converged to the south pole (exact `nets.upright`).
+    pub fn makeUpright(allocator: Allocator, asu_coords: []const f32) ![]f32 {
+        const n = asu_coords.len / 3;
+        var mz: f64 = 0.0;
+        for (0..n) |i| mz += asu_coords[i * 3 + 2];
+        const out = try allocator.dupe(f32, asu_coords);
+        if (mz < 0.0) {
+            const flip = rotAxisAngle(.{ -0.5, @sqrt(0.75), 0.0 }, std.math.pi);
+            for (0..n) |i| {
+                const p = matVec3(flip, .{ out[i * 3 + 0], out[i * 3 + 1], out[i * 3 + 2] });
+                out[i * 3 + 0] = @floatCast(p[0]);
+                out[i * 3 + 1] = @floatCast(p[1]);
+                out[i * 3 + 2] = @floatCast(p[2]);
+            }
+        }
+        return out;
+    }
+
+    /// Evaluate the full `60 * T`-copy Caspar-Klug capsid (clashes, contacts, radius).
+    pub fn evaluate(
+        self: *const CasparKlugExpansion,
+        allocator: Allocator,
+        asu_atoms: []const boltz2.AtomRecord,
+        upright_asu: []const f32,
+    ) !AssemblyReport {
+        const G = self.all_ops.len;
+        const idx = try extractCaCbIndices(allocator, asu_atoms);
+        defer allocator.free(idx.ca);
+        defer allocator.free(idx.cb);
+        const n_res = idx.ca.len;
+
+        // Place reference copy at all_ops[0] = I @ places[0]
+        const ca0 = try allocator.alloc(Vec3, n_res);
+        defer allocator.free(ca0);
+        const cb0 = try allocator.alloc(Vec3, n_res);
+        defer allocator.free(cb0);
+        var r_sum: f64 = 0.0;
+        var r2_sum: f64 = 0.0;
+        var cen0: Vec3 = .{ 0, 0, 0 };
+        for (0..n_res) |r| {
+            const ai = idx.ca[r];
+            const bi = idx.cb[r];
+            const pa = matVec3(self.all_ops[0], .{ upright_asu[ai * 3], upright_asu[ai * 3 + 1], upright_asu[ai * 3 + 2] });
+            const pb = matVec3(self.all_ops[0], .{ upright_asu[bi * 3], upright_asu[bi * 3 + 1], upright_asu[bi * 3 + 2] });
+            ca0[r] = pa;
+            cb0[r] = pb;
+            cen0 = add3(cen0, pa);
+            const rv = norm3(pa);
+            r_sum += rv;
+            r2_sum += rv * rv;
+        }
+        const inv_n = 1.0 / @as(f64, @floatFromInt(@max(n_res, 1)));
+        cen0 = mul3(cen0, inv_n);
+        const r_mean = r_sum * inv_n;
+        const r_var = @max(0.0, r2_sum * inv_n - r_mean * r_mean);
+
+        // Compute monomer bounding radius for fast sphere-culling across 60*T copies!
+        var max_r_mon: f64 = 0.0;
+        for (ca0) |p| {
+            const d = vecDist3(p, cen0);
+            if (d > max_r_mon) max_r_mon = d;
+        }
+        const cull_d2 = (2.0 * max_r_mon + 12.0) * (2.0 * max_r_mon + 12.0);
+
+        const clashing = try allocator.alloc(bool, n_res);
+        defer allocator.free(clashing);
+        @memset(clashing, false);
+
+        const raw_ca = try allocator.alloc(Vec3, n_res);
+        defer allocator.free(raw_ca);
+        const raw_cb = try allocator.alloc(Vec3, n_res);
+        defer allocator.free(raw_cb);
+        var raw_cen: Vec3 = .{ 0, 0, 0 };
+        for (0..n_res) |r| {
+            const ai = idx.ca[r];
+            const bi = idx.cb[r];
+            raw_ca[r] = .{ upright_asu[ai * 3], upright_asu[ai * 3 + 1], upright_asu[ai * 3 + 2] };
+            raw_cb[r] = .{ upright_asu[bi * 3], upright_asu[bi * 3 + 1], upright_asu[bi * 3 + 2] };
+            raw_cen = add3(raw_cen, raw_ca[r]);
+        }
+        raw_cen = mul3(raw_cen, inv_n);
+
+        var total_contacts: usize = 0;
+        var n_interfaces: usize = 0;
+        var min_iface_contacts: usize = std.math.maxInt(usize);
+        for (1..G) |g| {
+            const ceng = matVec3(self.all_ops[g], raw_cen);
+            if (distSq3(cen0, ceng) > cull_d2) continue;
+            var cnt: usize = 0;
+            for (0..n_res) |i| {
+                const bi = cb0[i];
+                const ai = ca0[i];
+                for (0..n_res) |j| {
+                    const bg = matVec3(self.all_ops[g], raw_cb[j]);
+                    if (distSq3(bi, bg) < 100.0) cnt += 1;
+                    if (!clashing[i]) {
+                        const ag = matVec3(self.all_ops[g], raw_ca[j]);
+                        if (distSq3(ai, ag) < 12.25) clashing[i] = true;
+                    }
+                }
+            }
+            if (cnt > 0) {
+                n_interfaces += 1;
+                total_contacts += cnt;
+                if (cnt < min_iface_contacts) min_iface_contacts = cnt;
+            }
+        }
+        var clash_cnt: usize = 0;
+        for (clashing) |c| if (c) {
+            clash_cnt += 1;
+        };
+        const connected = (n_interfaces >= 3);
+        return .{
+            .n_copies = G,
+            .n_total_residues = G * n_res,
+            .n_total_atoms = G * asu_atoms.len,
+            .n_interfaces = n_interfaces,
+            .total_contacts = total_contacts,
+            .weakest_interface_contacts = if (n_interfaces > 0) min_iface_contacts else 0,
+            .connected = connected,
+            .clash_frac = @floatCast(@as(f64, @floatFromInt(clash_cnt)) * inv_n),
+            .radius_mean = @floatCast(r_mean),
+            .radius_std = @floatCast(@sqrt(r_var)),
+        };
+    }
+
+    /// Write all `60 * T` capsid subunits to an mmCIF file with multi-char chain IDs (`A..Z, AA..ZZ`).
+    pub fn writeAssemblyCif(
+        self: *const CasparKlugExpansion,
+        io: std.Io,
+        path: []const u8,
+        asu_atoms: []const boltz2.AtomRecord,
+        upright_asu: []const f32,
+        plddt_opt: ?[]const f32,
+    ) !void {
+        const file = try std.Io.Dir.cwd().createFile(io, path, .{});
+        defer file.close(io);
+        var wbuf: [64 * 1024]u8 = undefined;
+        var fw = file.writerStreaming(io, &wbuf);
+        const w = &fw.interface;
+
+        var asu_chain_ids: [64]u8 = undefined;
+        var n_asu_chains: usize = 0;
+        for (asu_atoms) |a| {
+            var found = false;
+            for (asu_chain_ids[0..n_asu_chains]) |cid| {
+                if (cid == a.chain_id) {
+                    found = true;
+                    break;
+                }
+            }
+            if (!found and n_asu_chains < asu_chain_ids.len) {
+                asu_chain_ids[n_asu_chains] = a.chain_id;
+                n_asu_chains += 1;
+            }
+        }
+
+        const hand_str: []const u8 = if (self.dextro) "dextro" else "laevo";
+        try w.print(
+            \\data_zfold_shellfold_ck
+            \\_entry.id zfold_shellfold_ck
+            \\_struct.title 'zfold ShellFold++ Caspar-Klug I T={d} (h={d},k={d},{s}) capsid ({d} copies)'
+            \\#
+            \\loop_
+            \\_atom_site.group_PDB
+            \\_atom_site.id
+            \\_atom_site.type_symbol
+            \\_atom_site.label_atom_id
+            \\_atom_site.label_alt_id
+            \\_atom_site.label_comp_id
+            \\_atom_site.label_asym_id
+            \\_atom_site.label_entity_id
+            \\_atom_site.label_seq_id
+            \\_atom_site.pdbx_PDB_ins_code
+            \\_atom_site.Cartn_x
+            \\_atom_site.Cartn_y
+            \\_atom_site.Cartn_z
+            \\_atom_site.occupancy
+            \\_atom_site.B_iso_or_equiv
+            \\_atom_site.auth_seq_id
+            \\_atom_site.auth_asym_id
+            \\_atom_site.pdbx_PDB_model_num
+            \\
+        , .{ self.T, self.h, self.k, hand_str, self.all_ops.len });
+
+        var serial: usize = 1;
+        var cid_buf: [8]u8 = undefined;
+        for (self.all_ops, 0..) |R, g| {
+            for (asu_atoms, 0..) |a, ai| {
+                const p0 = Vec3{ upright_asu[ai * 3 + 0], upright_asu[ai * 3 + 1], upright_asu[ai * 3 + 2] };
+                const pg = matVec3(R, p0);
+                var local_c: usize = 0;
+                for (asu_chain_ids[0..n_asu_chains], 0..) |cch, ci| {
+                    if (cch == a.chain_id) {
+                        local_c = ci;
+                        break;
+                    }
+                }
+                const chain_str = formatChainId(&cid_buf, g * n_asu_chains + local_c);
+                const rec_type: []const u8 = if (a.is_het) "HETATM" else "ATOM";
+                const elem = a.elementSymbol();
+                const aname = a.atomName();
+                const comp = a.compId();
+                const bfac: f32 = if (plddt_opt) |pl| (if (ai < pl.len) pl[ai] else 50.0) else 50.0;
+                if (a.is_het) {
+                    try w.print(
+                        "{s} {d} {s} {s} . {s} {s} {d} . ? {d:.3} {d:.3} {d:.3} 1.00 {d:.2} {d} {s} 1\n",
+                        .{ rec_type, serial, elem, aname, comp, chain_str, a.entity_id, pg[0], pg[1], pg[2], bfac, a.resseq, chain_str },
+                    );
+                } else {
+                    try w.print(
+                        "{s} {d} {s} {s} . {s} {s} {d} {d} ? {d:.3} {d:.3} {d:.3} 1.00 {d:.2} {d} {s} 1\n",
+                        .{ rec_type, serial, elem, aname, comp, chain_str, a.entity_id, a.resseq, pg[0], pg[1], pg[2], bfac, a.resseq, chain_str },
+                    );
+                }
+                serial += 1;
+            }
+        }
+        try w.writeAll("#\n");
+        try w.flush();
+    }
+};
+
+// ============================================================================
+// Automatic Point-Group Symmetry Detection (`--symmetry auto`)
+// ============================================================================
+
+pub const AutoSymmetryCandidate = struct {
+    kind: GroupKind,
+    name: [16]u8,
+    name_len: u8,
+    n_copies: usize,
+    fit_rmsd: f32,
+    clash_frac: f32,
+    connected: bool,
+    weakest_contacts: usize,
+    total_contacts: usize,
+    auto_score: f64,
+
+    pub fn nameSlice(self: *const AutoSymmetryCandidate) []const u8 {
+        return self.name[0..self.name_len];
+    }
+};
+
+pub const AutoSymmetryResult = struct {
+    allocator: Allocator,
+    best_kind: GroupKind,
+    best_fit: FittedAssembly,
+    best_report: AssemblyReport,
+    candidates: []AutoSymmetryCandidate, // sorted best-first
+
+    pub fn deinit(self: *AutoSymmetryResult) void {
+        self.best_fit.deinit();
+        self.allocator.free(self.candidates);
+        self.* = undefined;
+    }
+};
+
+/// Automatically screen canonical biological point groups (`C2..C6, D2..D4, T, O, I`)
+/// against a predicted `k_copies`-mer oligomer and return the highest-scoring clash-free,
+/// connected symmetry group.
+pub fn autoDetectSymmetry(
+    allocator: Allocator,
+    asu_atoms: []const boltz2.AtomRecord,
+    oligo_coords: []const f32,
+    k_copies: usize,
+    seed: u64,
+) !AutoSymmetryResult {
+    const candidate_kinds = [_]GroupKind{
+        .{ .C = 2 },
+        .{ .C = 3 },
+        .{ .C = 4 },
+        .{ .C = 5 },
+        .{ .C = 6 },
+        .{ .D = 2 },
+        .{ .D = 3 },
+        .{ .D = 4 },
+        .T,
+        .O,
+        .I,
+    };
+
+    var results: std.ArrayList(AutoSymmetryCandidate) = .empty;
+    errdefer results.deinit(allocator);
+
+    var best_kind: GroupKind = .{ .C = 2 };
+    var best_fit: ?FittedAssembly = null;
+    errdefer if (best_fit) |*f| f.deinit();
+    var best_rep: AssemblyReport = undefined;
+    var best_score: f64 = -std.math.inf(f64);
+
+    for (candidate_kinds, 0..) |kind, ci| {
+        var grp = try SymmetryGroup.init(allocator, kind);
+        defer grp.deinit();
+        const fit_k = @min(k_copies, grp.ops.len);
+        if (fit_k < 2) continue;
+
+        var fit = try fitSymmetryFromOligomer(allocator, &grp, asu_atoms, oligo_coords, fit_k, seed +% ci * 97, 64);
+        errdefer fit.deinit();
+        const rep = try evaluateAssembly(allocator, &grp, asu_atoms, fit.asu_coords);
+
+        const conn_bonus: f64 = if (rep.connected) 2.5 else 0.0;
+        const fit_term: f64 = 3.0 * @exp(-@as(f64, fit.fit_rmsd) / 1.5);
+        const iface_term: f64 = 0.5 * @min(@as(f64, @floatFromInt(rep.weakest_interface_contacts)) / 20.0, 1.0);
+        const size_bonus: f64 = 0.15 * @log(@as(f64, @floatFromInt(grp.ops.len)));
+        const trunc_pen: f64 = if (fit_k < k_copies) -1.2 * @as(f64, @floatFromInt(k_copies - fit_k)) else 0.0;
+        const score = conn_bonus + fit_term + iface_term + size_bonus + trunc_pen - 5.0 * @as(f64, rep.clash_frac);
+
+        var nb: [16]u8 = @splat(' ');
+        const nlen: usize = @min(grp.name.len, nb.len);
+        @memcpy(nb[0..nlen], grp.name[0..nlen]);
+        try results.append(allocator, .{
+            .kind = kind,
+            .name = nb,
+            .name_len = @intCast(nlen),
+            .n_copies = grp.ops.len,
+            .fit_rmsd = fit.fit_rmsd,
+            .clash_frac = rep.clash_frac,
+            .connected = rep.connected,
+            .weakest_contacts = rep.weakest_interface_contacts,
+            .total_contacts = rep.total_contacts,
+            .auto_score = score,
+        });
+
+        if (best_fit == null or score > best_score) {
+            if (best_fit) |*old| old.deinit();
+            best_fit = fit;
+            best_kind = kind;
+            best_rep = rep;
+            best_score = score;
+        } else {
+            fit.deinit();
+        }
+    }
+
+    const cands = try results.toOwnedSlice(allocator);
+    std.mem.sort(AutoSymmetryCandidate, cands, {}, struct {
+        fn lessThan(_: void, a: AutoSymmetryCandidate, b: AutoSymmetryCandidate) bool {
+            return a.auto_score > b.auto_score;
+        }
+    }.lessThan);
+
+    return .{
+        .allocator = allocator,
+        .best_kind = best_kind,
+        .best_fit = best_fit.?,
+        .best_report = best_rep,
+        .candidates = cands,
+    };
+}
+
+// ============================================================================
+// Caspar-Klug Hexagonal-Net Patch & Geodesic Spherical Subdivision Helpers
+// ============================================================================
+
+const Cpx = struct {
+    re: f64,
+    im: f64,
+    fn add(a: Cpx, b: Cpx) Cpx {
+        return .{ .re = a.re + b.re, .im = a.im + b.im };
+    }
+    fn sub(a: Cpx, b: Cpx) Cpx {
+        return .{ .re = a.re - b.re, .im = a.im - b.im };
+    }
+    fn mul(a: Cpx, b: Cpx) Cpx {
+        return .{ .re = a.re * b.re - a.im * b.im, .im = a.re * b.im + a.im * b.re };
+    }
+    fn div(a: Cpx, b: Cpx) Cpx {
+        const d = b.re * b.re + b.im * b.im;
+        return .{ .re = (a.re * b.re + a.im * b.im) / d, .im = (a.im * b.re - a.re * b.im) / d };
+    }
+    fn scale(a: Cpx, s: f64) Cpx {
+        return .{ .re = a.re * s, .im = a.im * s };
+    }
+    fn abs(a: Cpx) f64 {
+        return @sqrt(a.re * a.re + a.im * a.im);
+    }
+};
+
+fn buildCasparKlugPatchOps(allocator: Allocator, T: u32, ops_list: *std.ArrayList(Mat3)) !void {
+    // Exact port of Anthropic ShellFold `groups.patch(T)`
+    const W = Cpx{ .re = 0.5, .im = @sqrt(3.0) * 0.5 };
+    const HOME = Cpx{ .re = (1.0 + W.re) / 6.0, .im = W.im / 6.0 };
+    var Wpow: [6]Cpx = undefined;
+    Wpow[0] = .{ .re = 1.0, .im = 0.0 };
+    for (1..6) |k| Wpow[k] = Cpx.mul(Wpow[k - 1], W);
+
+    const Move = struct { k: u32, shift: Cpx, dist: f64 };
+    var moves: [6 * 7 * 7]Move = undefined;
+    var mi: usize = 0;
+    for (0..6) |k| {
+        var a: i32 = -3;
+        while (a <= 3) : (a += 1) {
+            var b: i32 = -3;
+            while (b <= 3) : (b += 1) {
+                const shift = Cpx{
+                    .re = @as(f64, @floatFromInt(a)) + @as(f64, @floatFromInt(b)) * W.re,
+                    .im = @as(f64, @floatFromInt(b)) * W.im,
+                };
+                const dest = Cpx.add(Cpx.mul(HOME, Wpow[k]), shift);
+                const d = Cpx.abs(Cpx.sub(dest, HOME));
+                moves[mi] = .{ .k = @intCast(k), .shift = shift, .dist = d };
+                mi += 1;
+            }
+        }
+    }
+    std.mem.sort(Move, &moves, {}, struct {
+        fn lessThan(_: void, x: Move, y: Move) bool {
+            if (@abs(x.dist - y.dist) > 1e-12) return x.dist < y.dist;
+            return x.k < y.k;
+        }
+    }.lessThan);
+
+    const edge = @sqrt(4.0 * std.math.pi / (5.0 * @sqrt(3.0) * @as(f64, @floatFromInt(T))));
+    for (moves[0..60]) |mv| {
+        const v: Cpx = if (mv.k == 0)
+            Cpx.scale(mv.shift, edge)
+        else blk: {
+            const one_m_wk = Cpx.sub(.{ .re = 1.0, .im = 0.0 }, Wpow[mv.k]);
+            break :blk Cpx.scale(Cpx.sub(Cpx.div(mv.shift, one_m_wk), HOME), edge);
+        };
+        const towards = Vec3{ -v.im, v.re, 0.0 };
+        const rv: Vec3 = if (mv.k == 0)
+            towards
+        else
+            matVec3(rotVecToMat(towards), .{ 0.0, 0.0, @as(f64, @floatFromInt(mv.k)) * std.math.pi / 3.0 });
+        try ops_list.append(allocator, rotVecToMat(rv));
+    }
+}
+
+fn buildCasparKlugPlaces(allocator: Allocator, grp_i: *const SymmetryGroup, h: u32, k: u32, T: u32) ![]Mat3 {
+    // Exact zero-dependency port of ShellFold `groups.mesh(h, k)` + `groups.places(h, k)`
+    var corners_list: std.ArrayList(Vec3) = .empty;
+    defer corners_list.deinit(allocator);
+    const target_ang = 2.0 * std.math.pi / 5.0;
+    for (grp_i.ops) |R| {
+        const rv = matToRotVec(R);
+        const ang = norm3(rv);
+        if (@abs(ang - target_ang) < 1e-4) {
+            const u = unit3(rv);
+            var dup = false;
+            for (corners_list.items) |prev| {
+                if (vecDist3(u, prev) < 1e-3) {
+                    dup = true;
+                    break;
+                }
+            }
+            if (!dup) try corners_list.append(allocator, u);
+        }
+    }
+    if (corners_list.items.len != 12) return error.InvalidIcosahedron;
+
+    const f0 = corners_list.items[0];
+    var ring5: [5]Vec3 = undefined;
+    var r5n: usize = 0;
+    for (corners_list.items[1..]) |v| {
+        if (dot3(f0, v) > 0.3) {
+            if (r5n < 5) {
+                ring5[r5n] = v;
+                r5n += 1;
+            }
+        }
+    }
+    if (r5n != 5) return error.InvalidIcosahedron;
+    var f1 = ring5[0];
+    var f2 = ring5[1];
+    var best_d: f64 = std.math.inf(f64);
+    for (1..5) |j| {
+        const d = vecDist3(f1, ring5[j]);
+        if (d < best_d) {
+            best_d = d;
+            f2 = ring5[j];
+        }
+    }
+    if (dot3(f0, cross3(f1, f2)) < 0.0) std.mem.swap(Vec3, &f1, &f2);
+
+    const hf: f64 = @floatFromInt(h);
+    const kf: f64 = @floatFromInt(k);
+    const Tf: f64 = @floatFromInt(T);
+    const lim: i32 = @intCast(h + k);
+    var face_pts: std.ArrayList(Vec3) = .empty;
+    defer face_pts.deinit(allocator);
+    var a_i: i32 = -lim;
+    while (a_i <= lim) : (a_i += 1) {
+        var b_i: i32 = -lim;
+        while (b_i <= lim) : (b_i += 1) {
+            const af: f64 = @floatFromInt(a_i);
+            const bf: f64 = @floatFromInt(b_i);
+            // steps = [a, b] @ inv([[h, k], [-k, h+k]]) = (1/T) * [a*(h+k) + b*k, -a*k + b*h]
+            const s0 = (af * (hf + kf) + bf * kf) / Tf;
+            const s1 = (-af * kf + bf * hf) / Tf;
+            const w0 = 1.0 - s0 - s1;
+            if (w0 > -1e-6 and s0 > -1e-6 and s1 > -1e-6) {
+                const p = unit3(add3(add3(mul3(f0, w0), mul3(f1, s0)), mul3(f2, s1)));
+                try face_pts.append(allocator, p);
+            }
+        }
+    }
+
+    var pts: std.ArrayList(Vec3) = .empty;
+    defer pts.deinit(allocator);
+    for (grp_i.ops) |R| {
+        for (face_pts.items) |fp| {
+            const q = unit3(matVec3(R, fp));
+            var dup = false;
+            for (pts.items) |prev| {
+                if (vecDist3(q, prev) < 1e-4) {
+                    dup = true;
+                    break;
+                }
+            }
+            if (!dup) try pts.append(allocator, q);
+        }
+    }
+
+    const V = pts.items.len;
+    const Tri = struct { a: Vec3, b: Vec3, c: Vec3 };
+    var corners3: std.ArrayList(Tri) = .empty;
+    defer corners3.deinit(allocator);
+
+    const Nbr = struct { idx: usize, d2: f64 };
+    var nbrs = try allocator.alloc(Nbr, V);
+    defer allocator.free(nbrs);
+
+    for (0..V) |i| {
+        for (0..V) |j| nbrs[j] = .{ .idx = j, .d2 = distSq3(pts.items[i], pts.items[j]) };
+        std.mem.sort(Nbr, nbrs, {}, struct {
+            fn lessThan(_: void, x: Nbr, y: Nbr) bool {
+                return x.d2 < y.d2;
+            }
+        }.lessThan);
+        const k_lim = @min(V, 12);
+        for (1..k_lim) |ni| {
+            const j = nbrs[ni].idx;
+            if (j <= i) continue;
+            for (ni + 1..k_lim) |nj| {
+                const l = nbrs[nj].idx;
+                if (l <= i) continue;
+                const pi = pts.items[i];
+                const pj = pts.items[j];
+                const pl = pts.items[l];
+                var nrm = cross3(sub3(pj, pi), sub3(pl, pi));
+                const nlen = norm3(nrm);
+                if (nlen < 1e-9) continue;
+                nrm = mul3(nrm, 1.0 / nlen);
+                const va = pi;
+                var vb = pj;
+                var vc = pl;
+                if (dot3(nrm, pi) < 0.0) {
+                    nrm = mul3(nrm, -1.0);
+                    std.mem.swap(Vec3, &vb, &vc);
+                }
+                const plane_d = dot3(nrm, va);
+                var is_hull = true;
+                for (pts.items, 0..) |pm, m| {
+                    if (m == i or m == j or m == l) continue;
+                    if (dot3(nrm, pm) > plane_d + 1e-6) {
+                        is_hull = false;
+                        break;
+                    }
+                }
+                if (is_hull) {
+                    try corners3.append(allocator, .{ .a = va, .b = vb, .c = vc });
+                    try corners3.append(allocator, .{ .a = vb, .b = vc, .c = va });
+                    try corners3.append(allocator, .{ .a = vc, .b = va, .c = vb });
+                }
+            }
+        }
+    }
+
+    const FrameCand = struct { z: Vec3, mat: Mat3, rank_key: f64 };
+    var fcands = try allocator.alloc(FrameCand, corners3.items.len);
+    defer allocator.free(fcands);
+    const ref_dir = add3(add3(f0, mul3(f1, 0.01)), mul3(f2, 0.003));
+    for (corners3.items, 0..) |tri, ci| {
+        const z = unit3(add3(add3(mul3(tri.a, 4.0), tri.b), tri.c));
+        const y = unit3(cross3(z, sub3(tri.b, tri.a)));
+        const x = cross3(y, z);
+        const P = Mat3{
+            .{ x[0], y[0], z[0] },
+            .{ x[1], y[1], z[1] },
+            .{ x[2], y[2], z[2] },
+        };
+        fcands[ci] = .{ .z = z, .mat = P, .rank_key = dot3(z, ref_dir) };
+    }
+    std.mem.sort(FrameCand, fcands, {}, struct {
+        fn lessThan(_: void, a: FrameCand, b: FrameCand) bool {
+            return a.rank_key > b.rank_key;
+        }
+    }.lessThan);
+
+    var chosen_z: std.ArrayList(Vec3) = .empty;
+    defer chosen_z.deinit(allocator);
+    var chosen_p: std.ArrayList(Mat3) = .empty;
+    errdefer chosen_p.deinit(allocator);
+
+    for (fcands) |fc| {
+        var in_orbit = false;
+        for (chosen_z.items) |cz| {
+            for (grp_i.ops) |R| {
+                if (dot3(fc.z, matVec3(R, cz)) > 1.0 - 1e-5) {
+                    in_orbit = true;
+                    break;
+                }
+            }
+            if (in_orbit) break;
+        }
+        if (!in_orbit) {
+            try chosen_z.append(allocator, fc.z);
+            try chosen_p.append(allocator, fc.mat);
+            if (chosen_p.items.len == T) break;
+        }
+    }
+    if (chosen_p.items.len != T) return error.CasparKlugLatticeMismatch;
+    return chosen_p.toOwnedSlice(allocator);
+}
+
 // ============================================================================
 // Linear Algebra & Group Generation Helpers
 // ============================================================================
@@ -1786,4 +2525,103 @@ test "fitSymmetryFromOligomer recovers exact Octahedral (O) 24-mer pose and Symm
     var fitted_after = try fitSymmetryFromOligomer(allocator, &grp, &atoms, noisy, 4, 7, 40);
     defer fitted_after.deinit();
     try std.testing.expect(fitted_after.fit_rmsd < 0.01);
+}
+
+test "Caspar-Klug T=1,3,4,7 quasi-symmetry lattice generates exact 60*T proper rotations & chirality" {
+    const allocator = std.testing.allocator;
+    try std.testing.expect(latticeHK(2) == null);
+    try std.testing.expect(latticeHK(5) == null);
+    try std.testing.expect(!isHanded(3));
+    try std.testing.expect(!isHanded(4));
+    try std.testing.expect(isHanded(7));
+
+    for ([_]u32{ 1, 3, 4, 7 }) |T| {
+        var patch = try SymmetryGroup.init(allocator, .{ .CK = T });
+        defer patch.deinit();
+        try std.testing.expectEqual(@as(usize, 60), patch.ops.len);
+        try std.testing.expect(matFrobDist(patch.ops[0], eye3()) < 1e-10);
+
+        var ck = try CasparKlugExpansion.init(allocator, T, false);
+        defer ck.deinit();
+        try std.testing.expectEqual(@as(usize, T), ck.places.len);
+        try std.testing.expectEqual(@as(usize, 60 * T), ck.all_ops.len);
+        for (ck.all_ops) |R| {
+            try std.testing.expect(matFrobDist(matMul3(matT3(R), R), eye3()) < 1e-9);
+            const det = R[0][0] * (R[1][1] * R[2][2] - R[1][2] * R[2][1]) -
+                R[0][1] * (R[1][0] * R[2][2] - R[1][2] * R[2][0]) +
+                R[0][2] * (R[1][0] * R[2][1] - R[1][1] * R[2][0]);
+            try std.testing.expectApproxEqAbs(@as(f64, 1.0), det, 1e-9);
+        }
+    }
+
+    // Verify T=7 laevo (2,1) and dextro (1,2) produce distinct chiral lattices
+    var ck7_l = try CasparKlugExpansion.init(allocator, 7, false);
+    defer ck7_l.deinit();
+    var ck7_d = try CasparKlugExpansion.init(allocator, 7, true);
+    defer ck7_d.deinit();
+    try std.testing.expectEqual(@as(u32, 2), ck7_l.h);
+    try std.testing.expectEqual(@as(u32, 1), ck7_l.k);
+    try std.testing.expectEqual(@as(u32, 1), ck7_d.h);
+    try std.testing.expectEqual(@as(u32, 2), ck7_d.k);
+    var max_diff: f64 = 0.0;
+    for (0..7) |p| {
+        const d = matFrobDist(ck7_l.places[p], ck7_d.places[p]);
+        if (d > max_diff) max_diff = d;
+    }
+    try std.testing.expect(max_diff > 0.1);
+}
+
+test "autoDetectSymmetry recovers Octahedral (O) from synthetic 4-copy oligomer" {
+    const allocator = std.testing.allocator;
+    var grp_o = try SymmetryGroup.init(allocator, .O);
+    defer grp_o.deinit();
+
+    const n_res: usize = 12;
+    var atoms: [n_res]boltz2.AtomRecord = undefined;
+    var true_asu: [n_res * 3]f32 = undefined;
+    for (0..n_res) |r| {
+        const an: [4]u8 = .{ 'C', 'A', ' ', ' ' };
+        const cid: [8]u8 = .{ 'A', 'L', 'A', ' ', ' ', ' ', ' ', ' ' };
+        atoms[r] = .{
+            .is_het = false,
+            .element = 6,
+            .atom_name = an,
+            .atom_name_len = 2,
+            .comp_id = cid,
+            .comp_id_len = 3,
+            .chain_id = 'A',
+            .entity_id = 1,
+            .resseq = @intCast(r + 1),
+        };
+        const t = @as(f64, @floatFromInt(r)) * 0.45;
+        true_asu[r * 3 + 0] = @floatCast(13.0 + 3.5 * @cos(t));
+        true_asu[r * 3 + 1] = @floatCast(6.0 + 3.5 * @sin(t));
+        true_asu[r * 3 + 2] = @floatCast(9.0 + 1.1 * @as(f64, @floatFromInt(r)) - 6.0);
+    }
+    const nbrs = try selectContactingNeighbors(allocator, &grp_o, &atoms, &true_asu, 4);
+    defer allocator.free(nbrs);
+
+    var prng = std.Random.DefaultPrng.init(777);
+    const rng = prng.random();
+    const R_rand = randomRotation(rng);
+    const t_rand = Vec3{ -15.0, 33.0, 12.0 };
+    const oligo = try allocator.alloc(f32, 4 * n_res * 3);
+    defer allocator.free(oligo);
+    for (0..4) |c| {
+        for (0..n_res) |r| {
+            const p0 = Vec3{ true_asu[r * 3], true_asu[r * 3 + 1], true_asu[r * 3 + 2] };
+            const pg = grp_o.apply(nbrs[c], p0);
+            const pr = add3(matVec3(R_rand, pg), t_rand);
+            const o = (c * n_res + r) * 3;
+            oligo[o + 0] = @floatCast(pr[0]);
+            oligo[o + 1] = @floatCast(pr[1]);
+            oligo[o + 2] = @floatCast(pr[2]);
+        }
+    }
+
+    var auto_res = try autoDetectSymmetry(allocator, &atoms, oligo, 4, 42);
+    defer auto_res.deinit();
+    try std.testing.expectEqual(GroupKind.O, auto_res.best_kind);
+    try std.testing.expect(auto_res.best_fit.fit_rmsd < 0.15);
+    try std.testing.expect(auto_res.best_report.connected);
 }

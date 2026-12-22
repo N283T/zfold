@@ -64,7 +64,9 @@ const usage_text =
     \\      --inpaint-lrd-steps N Stage-2 LRD diffusion steps from sigma=1.5 A (default: 25)
     \\      --inpaint-no-lrd     Disable Stage-2 Local Refinement Diffusion (run Stage-1 TCD only)
     \\      --inpaint-no-relax   Disable PATCHR++ pure-Zig local junction peptide geometry relaxer
-    \\      --symmetry GROUP     ShellFold++ symmetric assembly: C<n>, D<n>, T (12), O (24), I (60), or H (helical)
+    \\      --symmetry GROUP     ShellFold++ symmetric assembly: auto, C<n>, D<n>, T (12), O (24), I (60), or H (helical)
+    \\      --lattice T          Caspar-Klug icosahedral triangulation number (1, 3, 4, 7, 9, 12, 13...) -> 60*T viral capsid
+    \\      --hand MODE          Caspar-Klug chirality for handed T (e.g. T=7): laevo (default) or dextro
     \\      --sym-copies K       Oligomer crop copies per ShellFold++ pass (default: auto by group, 3-5)
     \\      --sym-rounds R       SymmetryGlue diffusion refinement rounds after axis fitting (default: 1)
     \\      --helix-twist DEG    Helical twist in degrees for --symmetry H (default: 22.03)
@@ -72,6 +74,13 @@ const usage_text =
     \\      --helix-order N      Cyclic rotational order around helical axis for --symmetry H (default: 1)
     \\      --helix-dyad         Enable perpendicular 2-fold dyad axis for --symmetry H
     \\      --helix-steps N      Helical half-window [-N..+N] copies for --symmetry H (default: 7)
+    \\      --screen PATH        Batch screen a fixed target against a library (.csv/.tsv/.smi/.fa: ligands, PPI/peptides, DNA/RNA, or mixed)
+    \\      --screen-type KIND   Override candidate kind in --screen: smiles, ccd, protein, dna, or rna
+    \\      --screen-out DIR     Output directory for --screen (default: screen_out; writes scores.csv & screen_summary.json)
+    \\      --genfree            Boltz-GenFree structure-generation-free ligand affinity screening (zero diffusion, recycles=0 default, ~3 lig/s)
+    \\      --crop-ref PATH      Reference complex (.pdb/.cif) for pocket cropping long receptors during --screen --genfree
+    \\      --save-structures    Save per-candidate .cif structures during --screen (default: on for fold screen, off for --genfree)
+    \\      --no-save-structures Skip writing per-candidate .cif files during --screen (scores.csv + JSON only)
     \\      --bioemu2-dir DIR    Override BioEmu2 safetensors directory (default: ~/.cache/zfold/bioemu2)
     \\      --bioemu2-oracle DIR Run stage-by-stage BioEmu2 oracle verification dump into DIR
     \\      --af2-weights PATH   Override AF2 .safetensors file (default: ~/.cache/zfold/af2/model_1_ptm.safetensors)
@@ -113,7 +122,9 @@ const Config = struct {
     n_msa_set: bool = false,
     out_path: []const u8 = "fold.cif",
     model: []const u8 = "155m",
+    model_set: bool = false,
     recycles: u32 = 3,
+    recycles_set: bool = false,
     steps: u32 = 200,
     steps_set: bool = false,
     seed: u64 = 42,
@@ -139,6 +150,8 @@ const Config = struct {
     inpaint_no_lrd: bool = false,
     inpaint_no_relax: bool = false,
     symmetry: ?[]const u8 = null,
+    sym_lattice: ?u32 = null,
+    sym_dextro: bool = false,
     sym_copies: ?u32 = null,
     sym_rounds: u32 = 1,
     helix_twist: f64 = 22.03,
@@ -146,6 +159,12 @@ const Config = struct {
     helix_order: u32 = 1,
     helix_dyad: bool = false,
     helix_steps: u32 = 7,
+    screen: ?[]const u8 = null,
+    screen_type: ?zfold.screen.CandidateKind = null,
+    screen_out: []const u8 = "screen_out",
+    genfree: bool = false,
+    crop_ref: ?[]const u8 = null,
+    save_structures: ?bool = null,
     bioemu2_dir: ?[]const u8 = null,
     bioemu2_oracle: ?[]const u8 = null,
     bioemu2_mode: zfold.bioemu2.Mode = .equilibrium,
@@ -218,9 +237,11 @@ fn parseArgs(arena: std.mem.Allocator, args: []const []const u8) !Config {
             c.out_path = nextVal(args, &i, a);
         } else if (std.mem.eql(u8, a, "--model")) {
             c.model = nextVal(args, &i, a);
+            c.model_set = true;
         } else if (std.mem.eql(u8, a, "--recycles")) {
             const v = nextVal(args, &i, a);
             c.recycles = std.fmt.parseInt(u32, v, 10) catch fail("invalid --recycles '{s}'", .{v});
+            c.recycles_set = true;
         } else if (std.mem.eql(u8, a, "--boltz2-dir")) {
             c.boltz2_dir = nextVal(args, &i, a);
         } else if (std.mem.eql(u8, a, "--boltz2-aff")) {
@@ -258,6 +279,16 @@ fn parseArgs(arena: std.mem.Allocator, args: []const []const u8) !Config {
             c.inpaint_no_relax = true;
         } else if (std.mem.eql(u8, a, "--symmetry")) {
             c.symmetry = nextVal(args, &i, a);
+        } else if (std.mem.eql(u8, a, "--lattice")) {
+            const v = nextVal(args, &i, a);
+            c.sym_lattice = std.fmt.parseInt(u32, v, 10) catch fail("invalid --lattice '{s}'", .{v});
+        } else if (std.mem.eql(u8, a, "--hand")) {
+            const v = nextVal(args, &i, a);
+            if (std.ascii.eqlIgnoreCase(v, "laevo") or std.ascii.eqlIgnoreCase(v, "l")) {
+                c.sym_dextro = false;
+            } else if (std.ascii.eqlIgnoreCase(v, "dextro") or std.ascii.eqlIgnoreCase(v, "d")) {
+                c.sym_dextro = true;
+            } else fail("invalid --hand '{s}' (want laevo or dextro)", .{v});
         } else if (std.mem.eql(u8, a, "--sym-copies")) {
             const v = nextVal(args, &i, a);
             c.sym_copies = std.fmt.parseInt(u32, v, 10) catch fail("invalid --sym-copies '{s}'", .{v});
@@ -278,6 +309,22 @@ fn parseArgs(arena: std.mem.Allocator, args: []const []const u8) !Config {
         } else if (std.mem.eql(u8, a, "--helix-steps")) {
             const v = nextVal(args, &i, a);
             c.helix_steps = std.fmt.parseInt(u32, v, 10) catch fail("invalid --helix-steps '{s}'", .{v});
+        } else if (std.mem.eql(u8, a, "--screen")) {
+            c.screen = nextVal(args, &i, a);
+        } else if (std.mem.eql(u8, a, "--screen-type")) {
+            const v = nextVal(args, &i, a);
+            c.screen_type = zfold.screen.CandidateKind.parse(v) orelse
+                fail("invalid --screen-type '{s}' (want smiles, ccd, protein, dna, or rna)", .{v});
+        } else if (std.mem.eql(u8, a, "--screen-out")) {
+            c.screen_out = nextVal(args, &i, a);
+        } else if (std.mem.eql(u8, a, "--genfree")) {
+            c.genfree = true;
+        } else if (std.mem.eql(u8, a, "--crop-ref")) {
+            c.crop_ref = nextVal(args, &i, a);
+        } else if (std.mem.eql(u8, a, "--save-structures")) {
+            c.save_structures = true;
+        } else if (std.mem.eql(u8, a, "--no-save-structures")) {
+            c.save_structures = false;
         } else if (std.mem.eql(u8, a, "--bioemu2-dir")) {
             c.bioemu2_dir = nextVal(args, &i, a);
         } else if (std.mem.eql(u8, a, "--bioemu2-oracle")) {
@@ -467,12 +514,16 @@ pub fn main(init: std.process.Init) !void {
     }
 
     const t_start = std.Io.Clock.awake.now(io);
+    if (cfg.screen != null) {
+        try runScreen(arena, gpa, io, &eng, &cfg, home, t_start);
+        return;
+    }
     if (cfg.input_structure != null) {
         if (!cfg.affinity) fail("--input-structure currently requires --affinity (for structure completion use --inpaint)", .{});
         try runDirectAffinity(arena, gpa, io, &eng, &cfg, home, t_start);
         return;
     }
-    if (cfg.symmetry != null) {
+    if (cfg.symmetry != null or cfg.sym_lattice != null) {
         try runShellFold(arena, gpa, io, &eng, &cfg, home, t_start);
         return;
     }
@@ -2703,7 +2754,19 @@ fn runShellFold(
     home: []const u8,
     t_start: std.Io.Timestamp,
 ) !void {
-    const sym_spec = cfg.symmetry.?;
+    const sym_spec_raw = cfg.symmetry orelse if (cfg.sym_lattice != null) "I" else fail("--symmetry or --lattice required", .{});
+    const sym_spec = std.mem.trim(u8, sym_spec_raw, " \t\r\n");
+    const is_auto = std.ascii.eqlIgnoreCase(sym_spec, "auto");
+
+    const ck_T: ?u32 = if (cfg.sym_lattice) |T| blk: {
+        if (zfold.shellfold.latticeHK(T) == null) {
+            fail("invalid Caspar-Klug --lattice {d} (must satisfy T = h^2 + h*k + k^2, e.g. 1, 3, 4, 7, 9, 12, 13)", .{T});
+        }
+        break :blk if (T > 1) T else null;
+    } else null;
+
+    if (is_auto and ck_T != null) fail("cannot combine --symmetry auto with --lattice", .{});
+
     const helix_opts = zfold.shellfold.HelixParams{
         .twist_deg = cfg.helix_twist,
         .rise = cfg.helix_rise,
@@ -2711,13 +2774,22 @@ fn runShellFold(
         .dyad = cfg.helix_dyad,
         .steps = cfg.helix_steps,
     };
-    const kind = zfold.shellfold.SymmetryGroup.parseSpec(sym_spec, helix_opts) catch
-        fail("invalid --symmetry '{s}' (want C<n>, D<n>, T, O, I, or H)", .{sym_spec});
-    var group = try zfold.shellfold.SymmetryGroup.init(gpa, kind);
-    defer group.deinit();
 
-    const G = group.ops.len;
-    const K: usize = @min(@max(cfg.sym_copies orelse group.defaultCropCopies(), 2), @min(G, 8));
+    var group_opt: ?zfold.shellfold.SymmetryGroup = null;
+    defer if (group_opt) |*g| g.deinit();
+    if (!is_auto) {
+        const kind: zfold.shellfold.GroupKind = if (ck_T) |T|
+            .{ .CK = T }
+        else
+            zfold.shellfold.SymmetryGroup.parseSpec(sym_spec, helix_opts) catch
+                fail("invalid --symmetry '{s}' (want auto, C<n>, D<n>, T, O, I, or H)", .{sym_spec});
+        group_opt = try zfold.shellfold.SymmetryGroup.init(gpa, kind);
+    }
+
+    const K: usize = if (group_opt) |*grp|
+        @min(@max(cfg.sym_copies orelse grp.defaultCropCopies(), 2), @min(grp.ops.len, 8))
+    else
+        @min(@max(cfg.sym_copies orelse 4, 3), 8);
 
     // Build ASU chain list (protein, DNA, RNA, SMILES/CCD ligands)
     var asu_chains: std.ArrayList(zfold.boltz2.ChainInput) = .empty;
@@ -2807,9 +2879,21 @@ fn runShellFold(
         fail("--symmetry supports --model boltz2, esmfold2, protenix2, chai1, or bioemu2 (got '{s}')", .{cfg.model});
 
     if (!cfg.quiet) {
-        std.debug.print("[shellfold] Symmetry={s} ({d} total copies) | model={s} | crop={d} copies | rounds={d}\n", .{
-            group.name, G, @tagName(mkind), K, cfg.sym_rounds,
-        });
+        if (is_auto) {
+            std.debug.print("[shellfold] Symmetry=auto (screening C2..C6, D2..D4, T, O, I) | model={s} | crop={d} copies | rounds={d}\n", .{
+                @tagName(mkind), K, cfg.sym_rounds,
+            });
+        } else if (ck_T) |T| {
+            const hand_str: []const u8 = if (cfg.sym_dextro) "dextro" else "laevo";
+            std.debug.print("[shellfold] Caspar-Klug I T={d} ({s}, {d} total capsid copies) | model={s} | crop={d} copies | rounds={d}\n", .{
+                T, hand_str, @as(usize, 60) * T, @tagName(mkind), K, cfg.sym_rounds,
+            });
+        } else {
+            const grp = &group_opt.?;
+            std.debug.print("[shellfold] Symmetry={s} ({d} total copies) | model={s} | crop={d} copies | rounds={d}\n", .{
+                grp.name, grp.ops.len, @tagName(mkind), K, cfg.sym_rounds,
+            });
+        }
     }
 
     // Unified model session holding the loaded weights + precomputed trunk + diffusion conditioning
@@ -3119,45 +3203,90 @@ fn runShellFold(
     var best_fit_rmsd: f32 = 999.0;
     var best_rank: f64 = -std.math.inf(f64);
 
-    if (!cfg.quiet) std.debug.print("[2/3] Round 0: sampling {d} {d}-copy oligomer(s) & fitting {s} symmetry axes...\n", .{ n_init_samples, K, group.name });
+    if (!cfg.quiet) {
+        const g_label: []const u8 = if (group_opt) |*g| g.name else "auto";
+        std.debug.print("[2/3] Round 0: sampling {d} {d}-copy oligomer(s) & fitting {s} symmetry axes...\n", .{ n_init_samples, K, g_label });
+    }
+    var detected_kind: ?zfold.shellfold.GroupKind = null;
     for (0..n_init_samples) |si| {
         const coords = try sess.sampleOne(eng, cfg, cfg.seed +% si, .{ .rgi = if (rgi_opt) |*r| r else null });
         errdefer gpa.free(coords);
-        var fit = try zfold.shellfold.fitSymmetryFromOligomer(gpa, &group, asu_atoms, coords[0 .. n_real * 3], K, cfg.seed +% si * 31, 96);
-        defer fit.deinit();
-        const rep = try zfold.shellfold.evaluateAssembly(gpa, &group, asu_atoms, fit.asu_coords);
-        const conn_bonus: f64 = if (rep.connected) 2.0 else 0.0;
-        const iface_bonus: f64 = @min(@as(f64, @floatFromInt(rep.weakest_interface_contacts)) / 20.0, 1.0);
-        const rank = conn_bonus + iface_bonus + fit.score - 3.0 * rep.clash_frac;
 
-        if (!cfg.quiet) {
-            std.debug.print("      seed={d}: fit_rmsd={d:.2} A | clashes={d:.1}% | connected={any} (weakest={d}, total={d}) | R={d:.1}+/-{d:.1} A\n", .{
-                cfg.seed +% si, fit.fit_rmsd, rep.clash_frac * 100.0, rep.connected, rep.weakest_interface_contacts, rep.total_contacts, rep.radius_mean, rep.radius_std,
-            });
-        }
-        if (best_asu == null or rank > best_rank) {
-            if (best_asu) |old| gpa.free(old);
-            if (best_crop_ops) |old| gpa.free(old);
-            if (best_crop_coords) |old| gpa.free(old);
-            best_asu = try gpa.dupe(f32, fit.asu_coords);
-            best_crop_ops = try gpa.dupe(u32, fit.crop_ops);
-            best_crop_coords = coords;
-            best_rep = rep;
-            best_fit_rmsd = fit.fit_rmsd;
-            best_rank = rank;
+        if (is_auto) {
+            var auto_res = try zfold.shellfold.autoDetectSymmetry(gpa, asu_atoms, coords[0 .. n_real * 3], K, cfg.seed +% si * 31);
+            defer auto_res.deinit();
+            if (!cfg.quiet) {
+                std.debug.print("      seed={d} auto-detect top candidates:\n", .{cfg.seed +% si});
+                const top_n = @min(auto_res.candidates.len, 5);
+                for (auto_res.candidates[0..top_n], 0..) |cand, ri| {
+                    std.debug.print("        #{d} {s: <4} ({d: >2}-mer): fit_rmsd={d:.2} A | clashes={d:.1}% | conn={any: <5} (weak={d: >3}) | score={d:.2}\n", .{
+                        ri + 1, cand.nameSlice(), cand.n_copies, cand.fit_rmsd, cand.clash_frac * 100.0, cand.connected, cand.weakest_contacts, cand.auto_score,
+                    });
+                }
+            }
+            const rank = auto_res.candidates[0].auto_score;
+            if (best_asu == null or rank > best_rank) {
+                if (best_asu) |old| gpa.free(old);
+                if (best_crop_ops) |old| gpa.free(old);
+                if (best_crop_coords) |old| gpa.free(old);
+                best_asu = try gpa.dupe(f32, auto_res.best_fit.asu_coords);
+                best_crop_ops = try gpa.dupe(u32, auto_res.best_fit.crop_ops);
+                best_crop_coords = coords;
+                best_rep = auto_res.best_report;
+                best_fit_rmsd = auto_res.best_fit.fit_rmsd;
+                best_rank = rank;
+                detected_kind = auto_res.best_kind;
+            } else {
+                gpa.free(coords);
+            }
         } else {
-            gpa.free(coords);
+            const grp = &group_opt.?;
+            var fit = try zfold.shellfold.fitSymmetryFromOligomer(gpa, grp, asu_atoms, coords[0 .. n_real * 3], K, cfg.seed +% si * 31, 96);
+            defer fit.deinit();
+            const rep = try zfold.shellfold.evaluateAssembly(gpa, grp, asu_atoms, fit.asu_coords);
+            const conn_bonus: f64 = if (rep.connected) 2.0 else 0.0;
+            const iface_bonus: f64 = @min(@as(f64, @floatFromInt(rep.weakest_interface_contacts)) / 20.0, 1.0);
+            const rank = conn_bonus + iface_bonus + fit.score - 3.0 * rep.clash_frac;
+
+            if (!cfg.quiet) {
+                std.debug.print("      seed={d}: fit_rmsd={d:.2} A | clashes={d:.1}% | connected={any} (weakest={d}, total={d}) | R={d:.1}+/-{d:.1} A\n", .{
+                    cfg.seed +% si, fit.fit_rmsd, rep.clash_frac * 100.0, rep.connected, rep.weakest_interface_contacts, rep.total_contacts, rep.radius_mean, rep.radius_std,
+                });
+            }
+            if (best_asu == null or rank > best_rank) {
+                if (best_asu) |old| gpa.free(old);
+                if (best_crop_ops) |old| gpa.free(old);
+                if (best_crop_coords) |old| gpa.free(old);
+                best_asu = try gpa.dupe(f32, fit.asu_coords);
+                best_crop_ops = try gpa.dupe(u32, fit.crop_ops);
+                best_crop_coords = coords;
+                best_rep = rep;
+                best_fit_rmsd = fit.fit_rmsd;
+                best_rank = rank;
+            } else {
+                gpa.free(coords);
+            }
         }
     }
+
+    if (is_auto) {
+        group_opt = try zfold.shellfold.SymmetryGroup.init(gpa, detected_kind.?);
+        if (!cfg.quiet) {
+            std.debug.print("      Selected symmetry group: {s} ({d} copies)\n", .{ group_opt.?.name, group_opt.?.ops.len });
+        }
+    }
+    const group = &group_opt.?;
 
     // Score confidence on Round 0 winner before optional SymmetryGlue refinement
     var best_conf = try sess.scoreCrop(gpa, eng, best_crop_coords.?);
     defer if (best_conf.plddt_atom) |p| gpa.free(p);
 
     // Rounds 1..R: SymmetryGlue symmetry-guided diffusion refinement on the trunk's matched K-copy symmetry operators!
-    for (0..cfg.sym_rounds) |rnd| {
+    // Note: skip SymmetryGlue when auto-detected group has G < K (fewer symmetry ops than crop copies).
+    const glue_rounds: usize = if (best_crop_ops.?.len == K) cfg.sym_rounds else 0;
+    for (0..glue_rounds) |rnd| {
         const nbr_ops = best_crop_ops.?;
-        var glue = try zfold.shellfold.SymmetryGlue.init(gpa, &group, nbr_ops, asu_atoms, best_asu.?);
+        var glue = try zfold.shellfold.SymmetryGlue.init(gpa, group, nbr_ops, asu_atoms, best_asu.?);
         defer glue.deinit();
 
         const r_seed = cfg.seed +% 1000 +% rnd;
@@ -3168,7 +3297,7 @@ fn runShellFold(
         errdefer gpa.free(ref_coords);
         const ref_asu = try glue.extractCanonicalAsu(gpa, ref_coords[0 .. n_real * 3]);
         errdefer gpa.free(ref_asu);
-        const ref_rep = try zfold.shellfold.evaluateAssembly(gpa, &group, asu_atoms, ref_asu);
+        const ref_rep = try zfold.shellfold.evaluateAssembly(gpa, group, asu_atoms, ref_asu);
         const ref_conf = try sess.scoreCrop(gpa, eng, ref_coords);
         errdefer if (ref_conf.plddt_atom) |p| gpa.free(p);
 
@@ -3177,7 +3306,6 @@ fn runShellFold(
                 rnd + 1, ref_rep.clash_frac * 100.0, ref_rep.connected, ref_rep.weakest_interface_contacts, ref_rep.total_contacts, ref_rep.radius_mean, ref_rep.radius_std, ref_conf.mean_plddt,
             });
         }
-        // Strictly monotonic acceptance: require connectivity, non-collapsed contacts, and preserved/improved confidence
         const better = ref_rep.connected and (!best_rep.connected or
             (ref_rep.clash_frac <= best_rep.clash_frac + 0.02 and
                 ref_rep.total_contacts * 2 >= best_rep.total_contacts and
@@ -3202,13 +3330,28 @@ fn runShellFold(
     const conf = best_conf;
     const asu_plddt: ?[]const f32 = if (conf.plddt_atom) |p| p[0..n_asu_atoms] else null;
 
-    if (!cfg.quiet) {
-        std.debug.print("[3/3] Expanding {s} assembly: {d} copies, {d} residues, {d} atoms | pLDDT={d:.2} pTM={d:.4} ipTM={d:.4}\n", .{
-            group.name, best_rep.n_copies, best_rep.n_total_residues, best_rep.n_total_atoms, conf.mean_plddt, conf.ptm, conf.iptm,
-        });
+    var final_rep = best_rep;
+    if (ck_T) |T| {
+        var ck = try zfold.shellfold.CasparKlugExpansion.init(gpa, T, cfg.sym_dextro);
+        defer ck.deinit();
+        const upright_asu = try zfold.shellfold.CasparKlugExpansion.makeUpright(gpa, best_asu.?);
+        defer gpa.free(upright_asu);
+        final_rep = try ck.evaluate(gpa, asu_atoms, upright_asu);
+        if (!cfg.quiet) {
+            const hand_str: []const u8 = if (cfg.sym_dextro) "dextro" else "laevo";
+            std.debug.print("[3/3] Expanding Caspar-Klug I T={d} (h={d},k={d},{s}): {d} copies, {d} residues, {d} atoms | R={d:.1}+/-{d:.1} A | clashes={d:.1}% | pLDDT={d:.2} pTM={d:.4} ipTM={d:.4}\n", .{
+                T, ck.h, ck.k, hand_str, final_rep.n_copies, final_rep.n_total_residues, final_rep.n_total_atoms, final_rep.radius_mean, final_rep.radius_std, final_rep.clash_frac * 100.0, conf.mean_plddt, conf.ptm, conf.iptm,
+            });
+        }
+        try ck.writeAssemblyCif(io, cfg.out_path, asu_atoms, upright_asu, asu_plddt);
+    } else {
+        if (!cfg.quiet) {
+            std.debug.print("[3/3] Expanding {s} assembly: {d} copies, {d} residues, {d} atoms | pLDDT={d:.2} pTM={d:.4} ipTM={d:.4}\n", .{
+                group.name, final_rep.n_copies, final_rep.n_total_residues, final_rep.n_total_atoms, conf.mean_plddt, conf.ptm, conf.iptm,
+            });
+        }
+        try zfold.shellfold.writeAssemblyCif(io, cfg.out_path, group, asu_atoms, best_asu.?, asu_plddt);
     }
-
-    try zfold.shellfold.writeAssemblyCif(io, cfg.out_path, &group, asu_atoms, best_asu.?, asu_plddt);
 
     if (cfg.json_summary) |jpath| {
         const jfile = try std.Io.Dir.cwd().createFile(io, jpath, .{});
@@ -3223,18 +3366,18 @@ fn runShellFold(
                 build_options.version,
                 @tagName(mkind),
                 group.name,
-                best_rep.n_copies,
+                final_rep.n_copies,
                 K,
-                best_rep.n_total_residues,
-                best_rep.n_total_atoms,
+                final_rep.n_total_residues,
+                final_rep.n_total_atoms,
                 best_fit_rmsd,
-                best_rep.clash_frac,
-                best_rep.connected,
-                best_rep.n_interfaces,
-                best_rep.total_contacts,
-                best_rep.weakest_interface_contacts,
-                best_rep.radius_mean,
-                best_rep.radius_std,
+                final_rep.clash_frac,
+                final_rep.connected,
+                final_rep.n_interfaces,
+                final_rep.total_contacts,
+                final_rep.weakest_interface_contacts,
+                final_rep.radius_mean,
+                final_rep.radius_std,
                 conf.mean_plddt,
                 conf.ptm,
                 conf.iptm,
@@ -3247,7 +3390,708 @@ fn runShellFold(
     const t_end = std.Io.Clock.awake.now(io);
     if (!cfg.quiet) {
         std.debug.print("Wrote {s} ({d} chains/copies, {d} total atoms) in {d:.2} s total.\n", .{
-            cfg.out_path, best_rep.n_copies, best_rep.n_total_atoms, elapsedMs(t_start, t_end) / 1000.0,
+            cfg.out_path, final_rep.n_copies, final_rep.n_total_atoms, elapsedMs(t_start, t_end) / 1000.0,
         });
+    }
+}
+
+/// Universal fixed-target batch screening (`--screen`):
+/// - `--genfree`: Boltz-GenFree structure-generation-free ligand affinity ranking (`zero_distogram_features`,
+///   zero diffusion, `recycles=0` default, 1x weight load, optional `--crop-ref` pocket mask)
+/// - Full-structure screening: fixed target × candidate library (ligands, PPI/peptides, DNA/RNA, or mixed)
+///   across `boltz2`, `esmfold2`, `chai1`, `protenix2`, `bioemu2` with 1x model weight load!
+fn runScreen(
+    arena: std.mem.Allocator,
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    eng: *zfold.gpu.Engine,
+    cfg: *const Config,
+    home: []const u8,
+    t_start: std.Io.Timestamp,
+) !void {
+    const screen_path = cfg.screen.?;
+    var lib = zfold.screen.loadLibrary(gpa, io, screen_path, cfg.screen_type) catch |err|
+        fail("screen library load ({s}): {s}", .{ screen_path, @errorName(err) });
+    defer lib.deinit();
+
+    // Build fixed target chains (receptor protein(s), optional DNA/RNA, optional fixed cofactors)
+    var fixed_chains: std.ArrayList(zfold.boltz2.ChainInput) = .empty;
+    defer fixed_chains.deinit(gpa);
+    var fixed_ligands: std.ArrayList(zfold.ligand.Ligand) = .empty;
+    defer {
+        for (fixed_ligands.items) |*l| l.deinit();
+        fixed_ligands.deinit(gpa);
+    }
+
+    const prot_spec_opt: ?[]const u8 = if (cfg.sequence) |s|
+        s
+    else if (cfg.fasta) |fp|
+        try readFasta(arena, io, fp)
+    else
+        null;
+
+    var primary_prot_seq: ?[]const u8 = null;
+    if (prot_spec_opt) |pspec| {
+        var it = std.mem.splitScalar(u8, pspec, ':');
+        while (it.next()) |raw| {
+            const s = std.mem.trim(u8, raw, " \t\r\n");
+            if (s.len > 0) {
+                if (primary_prot_seq == null) primary_prot_seq = s;
+                try fixed_chains.append(gpa, .{ .protein = s });
+            }
+        }
+    }
+    if (cfg.dna) |dspec| {
+        var it = std.mem.splitScalar(u8, dspec, ':');
+        while (it.next()) |raw| {
+            const s = std.mem.trim(u8, raw, " \t\r\n");
+            if (s.len > 0) try fixed_chains.append(gpa, .{ .dna = s });
+        }
+    }
+    if (cfg.rna) |rspec| {
+        var it = std.mem.splitScalar(u8, rspec, ':');
+        while (it.next()) |raw| {
+            const s = std.mem.trim(u8, raw, " \t\r\n");
+            if (s.len > 0) try fixed_chains.append(gpa, .{ .rna = s });
+        }
+    }
+    try fixed_ligands.ensureTotalCapacity(gpa, cfg.smiles_list.len + cfg.ccd_list.len);
+    for (cfg.smiles_list, 0..) |smi, idx| {
+        var cid_buf: [16]u8 = undefined;
+        const cid = try std.fmt.bufPrint(&cid_buf, "COF{d}", .{idx + 1});
+        const lig = zfold.ligand.fromSmiles(gpa, smi, cid, cfg.seed +% idx) catch |err|
+            fail("fixed SMILES ({s}): {s}", .{ smi, @errorName(err) });
+        fixed_ligands.appendAssumeCapacity(lig);
+        try fixed_chains.append(gpa, .{ .ligand = &fixed_ligands.items[fixed_ligands.items.len - 1] });
+    }
+    for (cfg.ccd_list, 0..) |code_or_path, idx| {
+        const lig = zfold.ligand.loadCcd(gpa, io, code_or_path, cfg.ccd_dir, home, cfg.seed +% 1000 +% idx) catch |err|
+            fail("fixed CCD ({s}): {s}", .{ code_or_path, @errorName(err) });
+        fixed_ligands.appendAssumeCapacity(lig);
+        try fixed_chains.append(gpa, .{ .ligand = &fixed_ligands.items[fixed_ligands.items.len - 1] });
+    }
+    if (fixed_chains.items.len == 0) {
+        fail("--screen requires a fixed target (--sequence, --fasta, --dna, or --rna)", .{});
+    }
+
+    // Optional A3M MSA for primary target protein
+    var msa_parsed: ?zfold.msa.Msa = null;
+    defer if (msa_parsed) |*m| m.deinit();
+    const max_msa: u32 = if (cfg.n_msa_set) cfg.n_msa else 1024;
+    if (cfg.msa_spec) |spec| {
+        const path = std.mem.trim(u8, spec, " \t\r\n");
+        if (path.len > 0) {
+            msa_parsed = zfold.msa.Msa.readA3mFile(gpa, io, path, max_msa) catch |err|
+                fail("MSA load ({s}): {s}", .{ path, @errorName(err) });
+        }
+    }
+
+    // Prepare output directories
+    try std.Io.Dir.cwd().createDirPath(io, cfg.screen_out);
+    const save_structs: bool = cfg.save_structures orelse (!cfg.genfree);
+    const struct_dir = try std.fs.path.join(arena, &.{ cfg.screen_out, "structures" });
+    if (save_structs and !cfg.genfree) {
+        try std.Io.Dir.cwd().createDirPath(io, struct_dir);
+    }
+
+    var rows = try gpa.alloc(zfold.screen.ScreenScoreRow, lib.items.len);
+    var n_rows_init: usize = 0;
+    defer {
+        for (rows[0..n_rows_init]) |*r| r.deinit(gpa);
+        gpa.free(rows);
+    }
+
+    const eff_model_name: []const u8 = if (cfg.genfree)
+        "boltz2"
+    else if (cfg.model_set)
+        cfg.model
+    else
+        "boltz2";
+
+    var n_ok: usize = 0;
+    var any_affinity = false;
+
+    if (cfg.genfree) {
+        // ====================================================================
+        // Path A: Boltz-GenFree structure-generation-free ligand screening!
+        // ====================================================================
+        const recycles: u32 = if (cfg.recycles_set) cfg.recycles else 0;
+        const b2_dir = cfg.boltz2_dir orelse try std.fs.path.join(arena, &.{ home, ".cache", "zfold", "boltz2" });
+        const b2_path = try std.fs.path.join(arena, &.{ b2_dir, "model.safetensors" });
+        const aff_path = cfg.boltz2_aff orelse try std.fs.path.join(arena, &.{ b2_dir, "affinity.safetensors" });
+
+        // Optional fixed pocket crop mask from --crop-ref
+        var ref_prot_mask: ?[]bool = null;
+        defer if (ref_prot_mask) |m| gpa.free(m);
+        if (cfg.crop_ref) |ref_path| {
+            const max_prot = (zfold.affinity.CropConfig{}).max_tokens_protein;
+            if (primary_prot_seq) |pseq| {
+                if (pseq.len > max_prot) {
+                    ref_prot_mask = zfold.screen.buildReferencePocketMask(gpa, io, ref_path, pseq, max_prot) catch |err|
+                        fail("--crop-ref ({s}): {s}", .{ ref_path, @errorName(err) });
+                    if (!cfg.quiet) {
+                        var kept: usize = 0;
+                        for (ref_prot_mask.?) |b| if (b) {
+                            kept += 1;
+                        };
+                        std.debug.print("[screen/genfree] Precomputed pocket crop from {s}: {d}/{d} receptor residues\n", .{
+                            ref_path, kept, pseq.len,
+                        });
+                    }
+                }
+            }
+        }
+
+        if (!cfg.quiet) {
+            std.debug.print("[screen/genfree] Boltz-GenFree mode | target={d} chain(s) | library={d} candidate(s) | recycles={d} (zero diffusion)\n", .{
+                fixed_chains.items.len, lib.items.len, recycles,
+            });
+        }
+
+        const t_l0 = std.Io.Clock.awake.now(io);
+        var b2_store = zfold.safetensors.Store.open(gpa, b2_path) catch |err|
+            fail("Boltz-2 open ({s}): {s}", .{ b2_path, @errorName(err) });
+        defer b2_store.deinit();
+        var b2_model = zfold.boltz2.Boltz2.load(gpa, eng, &b2_store, cfg.bf16) catch |err|
+            fail("Boltz-2 load: {s}", .{@errorName(err)});
+        defer b2_model.deinit();
+
+        var aff_store = zfold.safetensors.Store.open(gpa, aff_path) catch |err|
+            fail("Boltz-2 affinity open ({s}): {s}", .{ aff_path, @errorName(err) });
+        defer aff_store.deinit();
+        var aff_model = zfold.affinity.AffinityModel.load(gpa, eng, &aff_store, false) catch |err|
+            fail("Boltz-2 affinity load: {s}", .{@errorName(err)});
+        defer aff_model.deinit();
+        const t_l1 = std.Io.Clock.awake.now(io);
+        if (!cfg.quiet) {
+            std.debug.print("      Loaded Boltz-2 + AffinityModel ONCE in {d:.0} ms\n", .{elapsedMs(t_l0, t_l1)});
+        }
+
+        var cur_chains: std.ArrayList(zfold.boltz2.ChainInput) = .empty;
+        defer cur_chains.deinit(gpa);
+
+        for (lib.items, 0..) |cand, ci| {
+            const t_c0 = std.Io.Clock.awake.now(io);
+            var row = zfold.screen.ScreenScoreRow{
+                .id = try gpa.dupe(u8, cand.id),
+                .kind = cand.kind,
+                .value = try gpa.dupe(u8, cand.value),
+            };
+
+            if (cand.kind != .smiles and cand.kind != .ccd) {
+                row.ok = false;
+                row.err_msg = try gpa.dupe(u8, "genfree supports smiles/ccd ligands only");
+                row.elapsed_ms = elapsedMs(t_c0, std.Io.Clock.awake.now(io));
+                rows[ci] = row;
+                n_rows_init = ci + 1;
+                if (!cfg.quiet) std.debug.print("  [{d}/{d}] {s}: SKIP ({s})\n", .{ ci + 1, lib.items.len, cand.id, row.err_msg });
+                continue;
+            }
+
+            var lig = (if (cand.kind == .smiles)
+                zfold.ligand.fromSmiles(gpa, cand.value, "LIG", cfg.seed +% ci)
+            else
+                zfold.ligand.loadCcd(gpa, io, cand.value, cfg.ccd_dir, home, cfg.seed +% 1000 +% ci)) catch |err| {
+                row.ok = false;
+                row.err_msg = try std.fmt.allocPrint(gpa, "ligand_parse:{s}", .{@errorName(err)});
+                row.elapsed_ms = elapsedMs(t_c0, std.Io.Clock.awake.now(io));
+                rows[ci] = row;
+                n_rows_init = ci + 1;
+                if (!cfg.quiet) std.debug.print("  [{d}/{d}] {s}: ERROR ({s})\n", .{ ci + 1, lib.items.len, cand.id, row.err_msg });
+                continue;
+            };
+            defer lig.deinit();
+
+            cur_chains.clearRetainingCapacity();
+            try cur_chains.appendSlice(gpa, fixed_chains.items);
+            const lig_chain_idx: u32 = @intCast(cur_chains.items.len);
+            try cur_chains.append(gpa, .{ .ligand = &lig });
+
+            var full_keep_mask: ?[]bool = null;
+            defer if (full_keep_mask) |m| gpa.free(m);
+            if (ref_prot_mask) |pm| {
+                // Count total tokens across cur_chains: first protein uses pm, all others kept
+                var tot_toks: usize = 0;
+                for (cur_chains.items) |ch| {
+                    tot_toks += switch (ch) {
+                        .protein => |s| s.len,
+                        .dna => |s| s.len,
+                        .rna => |s| s.len,
+                        .ligand => |l| l.atoms.len,
+                    };
+                }
+                const km = try gpa.alloc(bool, tot_toks);
+                @memset(km, true);
+                var off: usize = 0;
+                var applied = false;
+                for (cur_chains.items) |ch| {
+                    const clen: usize = switch (ch) {
+                        .protein => |s| s.len,
+                        .dna => |s| s.len,
+                        .rna => |s| s.len,
+                        .ligand => |l| l.atoms.len,
+                    };
+                    if (!applied and ch == .protein and clen == pm.len) {
+                        @memcpy(km[off .. off + clen], pm);
+                        applied = true;
+                    }
+                    off += clen;
+                }
+                full_keep_mask = km;
+            }
+
+            var inp = (if (full_keep_mask) |km|
+                zfold.boltz2.Boltz2Input.buildCropped(gpa, eng, cur_chains.items, if (msa_parsed) |*m| m else null, max_msa, null, km, null)
+            else
+                zfold.boltz2.Boltz2Input.buildComplex(gpa, eng, cur_chains.items, if (msa_parsed) |*m| m else null, max_msa, null)) catch |err| {
+                row.ok = false;
+                row.err_msg = try std.fmt.allocPrint(gpa, "featurize:{s}", .{@errorName(err)});
+                row.elapsed_ms = elapsedMs(t_c0, std.Io.Clock.awake.now(io));
+                rows[ci] = row;
+                n_rows_init = ci + 1;
+                if (!cfg.quiet) std.debug.print("  [{d}/{d}] {s}: ERROR ({s})\n", .{ ci + 1, lib.items.len, cand.id, row.err_msg });
+                continue;
+            };
+            defer inp.deinit();
+
+            var trunk = try b2_model.runTrunk(eng, &inp, recycles);
+            defer trunk.deinit();
+
+            var s_aff_owned: ?zfold.metal.Buffer = null;
+            defer if (s_aff_owned) |b| b.deinit();
+            const s_inputs_aff = if (inp.n_msa == 1)
+                trunk.s_inputs
+            else blk: {
+                s_aff_owned = try b2_model.computeInputEmbed(eng, &inp, true);
+                break :blk s_aff_owned.?;
+            };
+
+            const aff_res = try aff_model.predictGenFree(
+                eng,
+                &inp,
+                s_inputs_aff,
+                trunk.z_trunk,
+                lig_chain_idx,
+                lig.mol_weight,
+                cfg.affinity_mw_correction,
+                full_keep_mask != null,
+            );
+
+            row.has_affinity = true;
+            row.affinity_pred_value = aff_res.pred_value;
+            row.affinity_prob_binary = aff_res.prob_binary;
+            row.ic50_uM = aff_res.ic50_uM;
+            row.delta_g_kcal_mol = aff_res.delta_g_kcal_mol;
+            row.mw = aff_res.mw;
+            row.elapsed_ms = elapsedMs(t_c0, std.Io.Clock.awake.now(io));
+            rows[ci] = row;
+            n_rows_init = ci + 1;
+            n_ok += 1;
+            any_affinity = true;
+
+            if (!cfg.quiet) {
+                std.debug.print("  [{d}/{d}] {s: <18} | val={d: >7.4} | P(bind)={d:.4} | IC50={d: >9.4} uM | dG={d: >6.2} kcal/mol | {d:.0} ms\n", .{
+                    ci + 1, lib.items.len, cand.id, aff_res.pred_value, aff_res.prob_binary, aff_res.ic50_uM, aff_res.delta_g_kcal_mol, row.elapsed_ms,
+                });
+            }
+        }
+    } else {
+        // ====================================================================
+        // Path B: Full-structure screening (Ligands, PPI/Peptides, DNA/RNA, Mixed)
+        // ====================================================================
+        const ScreenModel = enum { boltz2, esmfold2, protenix2, chai1, bioemu2 };
+        const mkind: ScreenModel = if (std.mem.eql(u8, eff_model_name, "boltz2"))
+            .boltz2
+        else if (std.mem.eql(u8, eff_model_name, "esmfold2") or std.mem.eql(u8, eff_model_name, "ef2"))
+            .esmfold2
+        else if (std.mem.eql(u8, eff_model_name, "protenix2") or std.mem.eql(u8, eff_model_name, "px2"))
+            .protenix2
+        else if (std.mem.eql(u8, eff_model_name, "chai1"))
+            .chai1
+        else if (std.mem.eql(u8, eff_model_name, "bioemu2"))
+            .bioemu2
+        else
+            fail("--screen supports --model boltz2, esmfold2, protenix2, chai1, or bioemu2 (got '{s}')", .{eff_model_name});
+
+        if (!cfg.quiet) {
+            std.debug.print("[screen/fold] model={s} | target={d} chain(s) | library={d} candidate(s) | affinity={any} | save_cif={any}\n", .{
+                @tagName(mkind), fixed_chains.items.len, lib.items.len, cfg.affinity, save_structs,
+            });
+        }
+
+        const t_l0 = std.Io.Clock.awake.now(io);
+        const LoadedModel = union(ScreenModel) {
+            boltz2: struct { store: zfold.safetensors.Store, model: zfold.boltz2.Boltz2 },
+            esmfold2: struct { esmc: zfold.esmc.Model, model: zfold.esmfold2.Model },
+            protenix2: struct { model: zfold.protenix2.Model },
+            chai1: struct { esm: zfold.esm2.Esm2Model, model: zfold.chai1.Model },
+            bioemu2: struct { store: zfold.safetensors.Store, model: zfold.bioemu2.BioEmu2 },
+
+            fn deinit(self: *@This()) void {
+                switch (self.*) {
+                    .boltz2 => |*s| {
+                        s.model.deinit();
+                        s.store.deinit();
+                    },
+                    .esmfold2 => |*s| {
+                        s.model.deinit();
+                        s.esmc.deinit();
+                    },
+                    .protenix2 => |*s| s.model.deinit(),
+                    .chai1 => |*s| {
+                        s.model.deinit();
+                        s.esm.deinit();
+                    },
+                    .bioemu2 => |*s| {
+                        s.model.deinit();
+                        s.store.deinit();
+                    },
+                }
+            }
+        };
+
+        var loaded: LoadedModel = switch (mkind) {
+            .boltz2 => blk: {
+                const b2_dir = cfg.boltz2_dir orelse try std.fs.path.join(arena, &.{ home, ".cache", "zfold", "boltz2" });
+                const st_path = try std.fs.path.join(arena, &.{ b2_dir, "model.safetensors" });
+                var store = try zfold.safetensors.Store.open(gpa, st_path);
+                errdefer store.deinit();
+                const model = try zfold.boltz2.Boltz2.load(gpa, eng, &store, cfg.bf16);
+                break :blk .{ .boltz2 = .{ .store = store, .model = model } };
+            },
+            .esmfold2 => blk: {
+                const cache_root = cfg.cache_dir orelse try std.fs.path.join(arena, &.{ home, ".cache", "simplefold2" });
+                const esmc_dir = cfg.esmc_dir orelse try std.fs.path.join(arena, &.{ cache_root, "esmc-6b" });
+                const ef2_dir = cfg.esmfold2_dir orelse try std.fs.path.join(arena, &.{ home, ".cache", "zfold", "esmfold2" });
+                const ef2_path = try std.fs.path.join(arena, &.{ ef2_dir, "model.safetensors" });
+                var esmc_m = try zfold.esmc.Model.load(gpa, eng, esmc_dir, cfg.bf16);
+                errdefer esmc_m.deinit();
+                const model = try zfold.esmfold2.Model.load(gpa, eng, ef2_path, cfg.bf16);
+                break :blk .{ .esmfold2 = .{ .esmc = esmc_m, .model = model } };
+            },
+            .protenix2 => blk: {
+                const px2_dir = cfg.protenix2_dir orelse try std.fs.path.join(arena, &.{ home, ".cache", "zfold", "protenix2" });
+                const px2_path = try std.fs.path.join(arena, &.{ px2_dir, "model.safetensors" });
+                const model = try zfold.protenix2.Model.load(gpa, eng, px2_path, cfg.bf16);
+                break :blk .{ .protenix2 = .{ .model = model } };
+            },
+            .chai1 => blk: {
+                const chai_dir = cfg.chai1_dir orelse try std.fs.path.join(arena, &.{ home, ".cache", "zfold", "chai1" });
+                const chai_path = try std.fs.path.join(arena, &.{ chai_dir, "model.safetensors" });
+                const esm_path = try std.fs.path.join(arena, &.{ chai_dir, "esm2_3b.safetensors" });
+                var esm_m = try zfold.esm2.Esm2Model.load(gpa, eng, esm_path, cfg.bf16);
+                errdefer esm_m.deinit();
+                const model = try zfold.chai1.Model.load(gpa, eng, chai_path, cfg.bf16);
+                break :blk .{ .chai1 = .{ .esm = esm_m, .model = model } };
+            },
+            .bioemu2 => blk: {
+                const be2_dir = cfg.bioemu2_dir orelse try std.fs.path.join(arena, &.{ home, ".cache", "zfold", "bioemu2" });
+                const st_path = try std.fs.path.join(arena, &.{ be2_dir, "model.safetensors" });
+                var store = try zfold.safetensors.Store.open(gpa, st_path);
+                errdefer store.deinit();
+                const model = try zfold.bioemu2.BioEmu2.load(gpa, eng, &store, cfg.bf16);
+                break :blk .{ .bioemu2 = .{ .store = store, .model = model } };
+            },
+        };
+        defer loaded.deinit();
+
+        // Optional one-time AffinityModel (+ Boltz2 trunk if primary model != boltz2)
+        var aff_store_opt: ?zfold.safetensors.Store = null;
+        defer if (aff_store_opt) |*s| s.deinit();
+        var aff_model_opt: ?zfold.affinity.AffinityModel = null;
+        defer if (aff_model_opt) |*m| m.deinit();
+        var extra_b2_store: ?zfold.safetensors.Store = null;
+        defer if (extra_b2_store) |*s| s.deinit();
+        var extra_b2_model: ?zfold.boltz2.Boltz2 = null;
+        defer if (extra_b2_model) |*m| m.deinit();
+
+        if (cfg.affinity) {
+            const b2_dir = cfg.boltz2_dir orelse try std.fs.path.join(arena, &.{ home, ".cache", "zfold", "boltz2" });
+            const aff_path = cfg.boltz2_aff orelse try std.fs.path.join(arena, &.{ b2_dir, "affinity.safetensors" });
+            aff_store_opt = try zfold.safetensors.Store.open(gpa, aff_path);
+            aff_model_opt = try zfold.affinity.AffinityModel.load(gpa, eng, &aff_store_opt.?, false);
+            if (mkind != .boltz2) {
+                const b2_path = try std.fs.path.join(arena, &.{ b2_dir, "model.safetensors" });
+                extra_b2_store = try zfold.safetensors.Store.open(gpa, b2_path);
+                extra_b2_model = try zfold.boltz2.Boltz2.load(gpa, eng, &extra_b2_store.?, cfg.bf16);
+            }
+        }
+
+        const t_l1 = std.Io.Clock.awake.now(io);
+        if (!cfg.quiet) {
+            std.debug.print("      Loaded {s} weights ONCE in {d:.0} ms\n", .{ @tagName(mkind), elapsedMs(t_l0, t_l1) });
+        }
+
+        var cur_chains: std.ArrayList(zfold.boltz2.ChainInput) = .empty;
+        defer cur_chains.deinit(gpa);
+
+        for (lib.items, 0..) |cand, ci| {
+            const t_c0 = std.Io.Clock.awake.now(io);
+            var row = zfold.screen.ScreenScoreRow{
+                .id = try gpa.dupe(u8, cand.id),
+                .kind = cand.kind,
+                .value = try gpa.dupe(u8, cand.value),
+            };
+
+            var cand_lig_opt: ?zfold.ligand.Ligand = null;
+            defer if (cand_lig_opt) |*l| l.deinit();
+
+            cur_chains.clearRetainingCapacity();
+            try cur_chains.appendSlice(gpa, fixed_chains.items);
+            const cand_chain_idx: u32 = @intCast(cur_chains.items.len);
+
+            switch (cand.kind) {
+                .protein => try cur_chains.append(gpa, .{ .protein = cand.value }),
+                .dna => try cur_chains.append(gpa, .{ .dna = cand.value }),
+                .rna => try cur_chains.append(gpa, .{ .rna = cand.value }),
+                .smiles, .ccd => {
+                    const lig = (if (cand.kind == .smiles)
+                        zfold.ligand.fromSmiles(gpa, cand.value, "LIG", cfg.seed +% ci)
+                    else
+                        zfold.ligand.loadCcd(gpa, io, cand.value, cfg.ccd_dir, home, cfg.seed +% 1000 +% ci)) catch |err| {
+                        row.ok = false;
+                        row.err_msg = try std.fmt.allocPrint(gpa, "ligand_parse:{s}", .{@errorName(err)});
+                        row.elapsed_ms = elapsedMs(t_c0, std.Io.Clock.awake.now(io));
+                        rows[ci] = row;
+                        n_rows_init = ci + 1;
+                        if (!cfg.quiet) std.debug.print("  [{d}/{d}] {s}: ERROR ({s})\n", .{ ci + 1, lib.items.len, cand.id, row.err_msg });
+                        continue;
+                    };
+                    cand_lig_opt = lig;
+                    try cur_chains.append(gpa, .{ .ligand = &cand_lig_opt.? });
+                },
+            }
+
+            var out_coords: []f32 = &.{};
+            defer if (out_coords.len > 0) gpa.free(out_coords);
+            var out_plddt: ?[]f32 = null;
+            defer if (out_plddt) |p| gpa.free(p);
+            var out_atoms: []zfold.boltz2.AtomRecord = &.{};
+            defer if (out_atoms.len > 0) gpa.free(out_atoms);
+
+            const cand_seed = cfg.seed +% ci;
+            switch (loaded) {
+                .boltz2 => |*s| {
+                    var inp = try zfold.boltz2.Boltz2Input.buildComplex(gpa, eng, cur_chains.items, if (msa_parsed) |*m| m else null, max_msa, null);
+                    defer inp.deinit();
+                    var trunk = try s.model.runTrunk(eng, &inp, cfg.recycles);
+                    defer trunk.deinit();
+                    var dc = try s.model.runDiffusionConditioning(eng, &inp, &trunk);
+                    defer dc.deinit();
+                    out_coords = try s.model.sample(eng, &inp, &trunk, &dc, cfg.steps, cand_seed, zfold.boltz2.default_noise_scale, cfg.step_scale orelse zfold.boltz2.default_step_scale);
+                    var conf = try s.model.runConfidence(eng, &inp, &trunk, out_coords);
+                    defer conf.deinit();
+                    row.ranking_score = conf.ranking_score;
+                    row.mean_plddt = conf.mean_plddt;
+                    row.ptm = conf.ptm;
+                    row.iptm = conf.iptm;
+                    row.ligand_iptm = conf.ligand_iptm;
+                    out_plddt = try gpa.dupe(f32, conf.plddt_atom);
+                    out_atoms = try gpa.dupe(zfold.boltz2.AtomRecord, inp.atoms);
+
+                    if (aff_model_opt) |*am| {
+                        if (cand_lig_opt) |*clig| {
+                            var crop = try zfold.affinity.cropPocket(gpa, cur_chains.items, inp.atoms, out_coords, cand_chain_idx, .{});
+                            defer crop.deinit();
+                            if (!crop.was_cropped) {
+                                var s_aff_owned: ?zfold.metal.Buffer = null;
+                                defer if (s_aff_owned) |b| b.deinit();
+                                const s_aff = if (inp.n_msa == 1) trunk.s_inputs else blk: {
+                                    s_aff_owned = try s.model.computeInputEmbed(eng, &inp, true);
+                                    break :blk s_aff_owned.?;
+                                };
+                                const ares = try am.predict(eng, &inp, s_aff, trunk.z_trunk, out_coords, cand_chain_idx, clig.mol_weight, cfg.affinity_mw_correction, false);
+                                row.has_affinity = true;
+                                row.affinity_pred_value = ares.pred_value;
+                                row.affinity_prob_binary = ares.prob_binary;
+                                row.ic50_uM = ares.ic50_uM;
+                                row.delta_g_kcal_mol = ares.delta_g_kcal_mol;
+                                row.mw = ares.mw;
+                                any_affinity = true;
+                            } else {
+                                var cinp = try zfold.boltz2.Boltz2Input.buildCropped(gpa, eng, cur_chains.items, if (msa_parsed) |*m| m else null, max_msa, null, crop.keep_mask, null);
+                                defer cinp.deinit();
+                                var ctrunk = try s.model.runTrunk(eng, &cinp, cfg.recycles);
+                                defer ctrunk.deinit();
+                                var s_aff_owned: ?zfold.metal.Buffer = null;
+                                defer if (s_aff_owned) |b| b.deinit();
+                                const s_aff = if (cinp.n_msa == 1) ctrunk.s_inputs else blk: {
+                                    s_aff_owned = try s.model.computeInputEmbed(eng, &cinp, true);
+                                    break :blk s_aff_owned.?;
+                                };
+                                const mapped_c = try zfold.affinity.mapCoordsToBoltz2(gpa, &cinp, inp.atoms, out_coords);
+                                defer gpa.free(mapped_c);
+                                const ares = try am.predict(eng, &cinp, s_aff, ctrunk.z_trunk, mapped_c, cand_chain_idx, clig.mol_weight, cfg.affinity_mw_correction, true);
+                                row.has_affinity = true;
+                                row.affinity_pred_value = ares.pred_value;
+                                row.affinity_prob_binary = ares.prob_binary;
+                                row.ic50_uM = ares.ic50_uM;
+                                row.delta_g_kcal_mol = ares.delta_g_kcal_mol;
+                                row.mw = ares.mw;
+                                any_affinity = true;
+                            }
+                        }
+                    }
+                },
+                .esmfold2 => |*s| {
+                    var inp = try zfold.esmfold2.Ef2Input.build(gpa, eng, cur_chains.items);
+                    defer inp.deinit();
+                    var trunk = try s.model.runTrunk(eng, &s.esmc, &inp, cfg.recycles);
+                    defer trunk.deinit();
+                    var prep = try s.model.prepareDiffusion(eng, &inp, &trunk);
+                    defer prep.deinit();
+                    const ef2_steps = if (cfg.steps_set) cfg.steps else zfold.esmfold2.default_steps;
+                    out_coords = try s.model.sample(eng, &inp, &prep, ef2_steps, cand_seed, cfg.step_scale orelse zfold.esmfold2.default_step_scale);
+                    var conf = try s.model.runConfidence(eng, &inp, &trunk, out_coords);
+                    defer conf.deinit();
+                    row.mean_plddt = conf.mean_plddt;
+                    row.ptm = conf.ptm;
+                    row.iptm = conf.iptm;
+                    row.ranking_score = 0.8 * conf.iptm + 0.2 * conf.ptm;
+                    out_plddt = try gpa.dupe(f32, conf.plddt_atom);
+                    out_atoms = try gpa.dupe(zfold.boltz2.AtomRecord, inp.atom_records);
+                },
+                .protenix2 => |*s| {
+                    const msa_ptrs = try gpa.alloc(?*const zfold.msa.Msa, cur_chains.items.len);
+                    defer gpa.free(msa_ptrs);
+                    for (cur_chains.items, 0..) |_, mci| {
+                        msa_ptrs[mci] = if (mci == 0 and msa_parsed != null) &msa_parsed.? else null;
+                    }
+                    var inp = try zfold.protenix2.Px2Input.build(gpa, eng, cur_chains.items, if (msa_parsed != null) msa_ptrs else null, max_msa);
+                    defer inp.deinit();
+                    var trunk = try s.model.runTrunk(eng, &inp, cfg.recycles);
+                    defer trunk.deinit();
+                    var prep = try s.model.prepareDiffusion(eng, &inp, &trunk);
+                    defer prep.deinit();
+                    const px_steps = if (cfg.steps_set) cfg.steps else zfold.protenix2.default_steps;
+                    out_coords = try s.model.sample(eng, &inp, &prep, px_steps, cand_seed, cfg.step_scale orelse zfold.protenix2.default_step_scale);
+                    var conf = try s.model.runConfidence(eng, &inp, &trunk, out_coords);
+                    defer conf.deinit();
+                    row.mean_plddt = conf.mean_plddt;
+                    row.ptm = conf.ptm;
+                    row.iptm = conf.iptm;
+                    row.ranking_score = 0.8 * conf.iptm + 0.2 * conf.ptm;
+                    out_plddt = try gpa.dupe(f32, conf.plddt_atom);
+                    out_atoms = try gpa.dupe(zfold.boltz2.AtomRecord, inp.atom_records);
+                },
+                .chai1 => |*s| {
+                    const msa_ptrs = try gpa.alloc(?*const zfold.msa.Msa, cur_chains.items.len);
+                    defer gpa.free(msa_ptrs);
+                    for (cur_chains.items, 0..) |_, mci| {
+                        msa_ptrs[mci] = if (mci == 0 and msa_parsed != null) &msa_parsed.? else null;
+                    }
+                    var inp = try zfold.chai1.ChaiInput.build(gpa, eng, &s.model, &s.esm, cur_chains.items, if (msa_parsed != null) msa_ptrs else null, max_msa);
+                    defer inp.deinit();
+                    var trunk = try s.model.runTrunk(eng, &inp, cfg.recycles);
+                    defer trunk.deinit();
+                    var prep = try s.model.prepareDiffusion(eng, &inp, &trunk);
+                    defer prep.deinit();
+                    const ch_steps = if (cfg.steps_set) cfg.steps else zfold.chai1.default_steps;
+                    out_coords = try s.model.sample(eng, &inp, &prep, ch_steps, cand_seed);
+                    var conf = try s.model.runConfidence(eng, &inp, &trunk, out_coords);
+                    defer conf.deinit();
+                    row.mean_plddt = conf.mean_plddt;
+                    row.ptm = conf.ptm;
+                    row.iptm = conf.iptm;
+                    row.ranking_score = 0.8 * conf.iptm + 0.2 * conf.ptm;
+                    out_plddt = try gpa.dupe(f32, conf.plddt_atom);
+                    out_atoms = try gpa.dupe(zfold.boltz2.AtomRecord, inp.atom_records);
+                },
+                .bioemu2 => |*s| {
+                    var inp = try zfold.boltz2.Boltz2Input.buildComplex(gpa, eng, cur_chains.items, if (msa_parsed) |*m| m else null, max_msa, null);
+                    defer inp.deinit();
+                    var trunk = try s.model.runTrunk(eng, &inp, cfg.bioemu2_mode, cfg.recycles);
+                    defer trunk.deinit();
+                    var ctx = try s.model.buildStaticContext(eng, &inp, &trunk);
+                    defer ctx.deinit();
+                    out_coords = try s.model.sample(eng, &inp, &ctx, cfg.steps, cand_seed, zfold.bioemu2.default_noise_scale, cfg.step_scale orelse cfg.bioemu2_mode.defaultStepScale());
+                    out_atoms = try gpa.dupe(zfold.boltz2.AtomRecord, inp.atoms);
+                },
+            }
+
+            // Cross-model affinity scoring (reusing preloaded extra_b2_model + aff_model_opt!)
+            if (mkind != .boltz2 and aff_model_opt != null and extra_b2_model != null and cand_lig_opt != null) {
+                const clig = &cand_lig_opt.?;
+                const b2m = &extra_b2_model.?;
+                const am = &aff_model_opt.?;
+                var crop = try zfold.affinity.cropPocket(gpa, cur_chains.items, out_atoms, out_coords, cand_chain_idx, .{});
+                defer crop.deinit();
+                var cinp = try zfold.boltz2.Boltz2Input.buildCropped(gpa, eng, cur_chains.items, if (msa_parsed) |*m| m else null, max_msa, null, crop.keep_mask, null);
+                defer cinp.deinit();
+                var ctrunk = try b2m.runTrunk(eng, &cinp, cfg.recycles);
+                defer ctrunk.deinit();
+                var s_aff_owned: ?zfold.metal.Buffer = null;
+                defer if (s_aff_owned) |b| b.deinit();
+                const s_aff = if (cinp.n_msa == 1) ctrunk.s_inputs else blk: {
+                    s_aff_owned = try b2m.computeInputEmbed(eng, &cinp, true);
+                    break :blk s_aff_owned.?;
+                };
+                const mapped_c = try zfold.affinity.mapCoordsToBoltz2(gpa, &cinp, out_atoms, out_coords);
+                defer gpa.free(mapped_c);
+                const ares = try am.predict(eng, &cinp, s_aff, ctrunk.z_trunk, mapped_c, cand_chain_idx, clig.mol_weight, cfg.affinity_mw_correction, crop.was_cropped);
+                row.has_affinity = true;
+                row.affinity_pred_value = ares.pred_value;
+                row.affinity_prob_binary = ares.prob_binary;
+                row.ic50_uM = ares.ic50_uM;
+                row.delta_g_kcal_mol = ares.delta_g_kcal_mol;
+                row.mw = ares.mw;
+                any_affinity = true;
+            }
+
+            if (save_structs) {
+                const safe_id = try zfold.screen.sanitizeId(gpa, cand.id);
+                defer gpa.free(safe_id);
+                const fname = try std.fmt.allocPrint(gpa, "{s}.cif", .{safe_id});
+                defer gpa.free(fname);
+                const spath = try std.fs.path.join(gpa, &.{ struct_dir, fname });
+                errdefer gpa.free(spath);
+                try zfold.cif_writer.writeAtomRecordsStructure(io, spath, out_atoms, out_coords, out_plddt);
+                row.structure_path = spath;
+            }
+
+            row.elapsed_ms = elapsedMs(t_c0, std.Io.Clock.awake.now(io));
+            rows[ci] = row;
+            n_rows_init = ci + 1;
+            n_ok += 1;
+
+            if (!cfg.quiet) {
+                if (row.has_affinity) {
+                    std.debug.print("  [{d}/{d}] {s: <18} ({s: <7}) | pLDDT={d: >5.1} | ipTM={d:.4} | val={d: >7.4} P(bind)={d:.3} | {d:.2} s\n", .{
+                        ci + 1, lib.items.len, cand.id, @tagName(cand.kind), row.mean_plddt, row.iptm, row.affinity_pred_value, row.affinity_prob_binary, row.elapsed_ms / 1000.0,
+                    });
+                } else {
+                    std.debug.print("  [{d}/{d}] {s: <18} ({s: <7}) | pLDDT={d: >5.1} | pTM={d:.4} | ipTM={d:.4} | rank={d:.4} | {d:.2} s\n", .{
+                        ci + 1, lib.items.len, cand.id, @tagName(cand.kind), row.mean_plddt, row.ptm, row.iptm, row.ranking_score, row.elapsed_ms / 1000.0,
+                    });
+                }
+            }
+        }
+    }
+
+    zfold.screen.sortResults(rows, any_affinity);
+
+    const csv_path = try std.fs.path.join(arena, &.{ cfg.screen_out, "scores.csv" });
+    const json_path = try std.fs.path.join(arena, &.{ cfg.screen_out, "screen_summary.json" });
+    const total_s = elapsedMs(t_start, std.Io.Clock.awake.now(io)) / 1000.0;
+
+    try zfold.screen.writeScoresCsv(io, csv_path, rows);
+    try zfold.screen.writeSummaryJson(io, json_path, eff_model_name, cfg.genfree, lib.items.len, n_ok, total_s, rows);
+
+    if (!cfg.quiet) {
+        std.debug.print("\n[screen] Top ranked hits ({d}/{d} succeeded in {d:.2} s):\n", .{ n_ok, lib.items.len, total_s });
+        const top_n = @min(rows.len, 10);
+        for (rows[0..top_n], 0..) |r, ri| {
+            if (!r.ok) continue;
+            if (r.has_affinity) {
+                std.debug.print("  #{d: >2} {s: <18} | val={d: >7.4} | P(bind)={d:.4} | IC50={d: >9.4} uM | dG={d: >6.2} kcal/mol\n", .{
+                    ri + 1, r.id, r.affinity_pred_value, r.affinity_prob_binary, r.ic50_uM, r.delta_g_kcal_mol,
+                });
+            } else {
+                std.debug.print("  #{d: >2} {s: <18} ({s: <7}) | ipTM={d:.4} | rank={d:.4} | pLDDT={d: >5.1} | pTM={d:.4}\n", .{
+                    ri + 1, r.id, @tagName(r.kind), r.iptm, r.ranking_score, r.mean_plddt, r.ptm,
+                });
+            }
+        }
+        std.debug.print("Wrote {s} and {s}\n", .{ csv_path, json_path });
     }
 }

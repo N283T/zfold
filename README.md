@@ -140,16 +140,32 @@ All three engines run in pure Zig with zero Python/PyTorch/OpenMM runtime depend
 
 Pure-Zig implementation of Anthropic ShellFold-style symmetry-guided assembly (`src/shellfold.zig`) generalized to all 5 diffusion engines (`boltz2`, `esmfold2`, `protenix2`, `chai1`, `bioemu2`), INT8/INT4 quantization (`--q8`/`--q4`), RGI restraints (`--restraints`), and small-molecule ligands (`--smiles`/`--ccd`):
 
-- **Exact symmetry groups**: Cyclic (`C<n>`), Dihedral (`D<n>`), Tetrahedral (`T`, 12), Octahedral (`O`, 24), Icosahedral (`I`, 60), and Helical (`H`, configurable `--helix-twist`, `--helix-rise`, `--helix-order`, `--helix-dyad`, `--helix-steps`).
-- **Closed-form 2-axis + multi-start SE(3) Gauss-Newton solver**: fits observed oligomer interfaces onto the canonical symmetry frame, followed by permutation-invariant `SymmetryGlue` guided diffusion refinement, full-assembly interface connectivity & clash evaluation, and 60+ chain mmCIF expansion (`A..Z, AA..ZZ`).
+- **Exact symmetry groups & Caspar–Klug viral capsids**: Cyclic (`C<n>`), Dihedral (`D<n>`), Tetrahedral (`T`, 12), Octahedral (`O`, 24), Icosahedral (`I`, 60), Helical (`H`, configurable `--helix-twist`, `--helix-rise`, `--helix-order`, `--helix-dyad`, `--helix-steps`), **Caspar–Klug quasi-symmetry (`--symmetry I --lattice T --hand laevo|dextro`, `60 × T` capsid copies for `T = h² + hk + k²` e.g. `T=3` 180-mer, `T=4` 240-mer, `T=7` 420-mer)**, and **automatic point-group detection (`--symmetry auto`)** screening `C2..C6, D2..D4, T, O, I`.
+- **Closed-form 2-axis + multi-start SE(3) Gauss-Newton solver**: fits observed oligomer interfaces onto the canonical symmetry frame (or north-pole Caspar–Klug hexagonal net `patch(T)`), followed by permutation-invariant `SymmetryGlue` guided diffusion refinement, full-assembly interface connectivity & clash evaluation, and 60–420+ chain mmCIF expansion (`A..Z, AA..ZZ`).
 
 | Assembly Target | Symmetry & Size | Model & Precision | Fit RMSD | Clashes | Connected (`weakest`) | Shell Radius | Confidence | Wall Time |
 |---|---|---|---:|---:|---:|---:|---|---:|
 | **Lumazine Synthase** (`1HQK`) | **`I` (60-mer, 9,240 aa, 70,560 atoms)** | ESMFold2 `--q8` (`7.0 GiB`) | **`0.21 Å`** | **`0.0%`** | Yes (`27`) | **`68.0 ± 9.7 Å`** | **`pLDDT 92.53, pTM 0.926, ipTM 0.910`** | **`33.91 s`** |
+| **MS2 Coat Protein** (`2MS2`) | **`I` Caspar–Klug `T=3` (180-mer, 23,220 aa, 173,520 atoms)** | ESMFold2 `--q8` (`7.0 GiB`) | `8.65 Å` | **`0.0%`** | — | **`141.5 ± 7.5 Å`** | `pLDDT 79.13` | **`18.30 s`** |
+| **HBV Core Protein** (`1QGT`) | **`I` Caspar–Klug `T=4` (240-mer, 35,760 aa, 284,160 atoms)** | ESMFold2 `--q8` (`7.0 GiB`) | `8.02 Å` | `23.5%` | — | **`123.7 ± 11.8 Å`** | `pLDDT 82.58` | **`22.43 s`** |
 | **Human H-Ferritin** (`2FHA`) | **`O` (24-mer, 4,248 aa, 34,824 atoms)** | ESMFold2 `--q8` (`7.0 GiB`) | `8.42 Å` | `2.8%` | Yes (`138`) | **`56.3 ± 6.4 Å`** | `pLDDT 72.16` | **`27.74 s`** |
 | **E. coli Dps** (`1DPS`) | **`T` (12-mer, 2,004 aa, 15,768 atoms)** | ESMFold2 `--q8` (`7.0 GiB`) | **`2.83 Å`** | `2.4%` | Yes (`201`) | **`34.4 ± 6.8 Å`** | `pLDDT 77.46, pTM 0.523` | **`27.19 s`** |
-| **Carboxysome CsoS1A** | **`C6` (6-mer, 552 aa, 3,936 atoms)** | ESMFold2 `--q8` (`7.0 GiB`) | `12.87 Å` | `2.2%` | Yes (`172`) | `23.1 ± 6.6 Å` | `pLDDT 74.52` | **`5.05 s`** |
+| **Streptavidin** (`--symmetry auto`) | **Auto → `D2` (4-mer, 512 aa, 3,788 atoms)** | ESMFold2 `--q8` (`7.0 GiB`) | **`0.31 Å`** | **`0.0%`** | Yes (`57`) | **`21.4 ± 6.2 Å`** | **`pLDDT 89.28, pTM 0.936, ipTM 0.930`** | **`11.97 s`** |
 | **Streptavidin + 4× Biotin** | **`D2` + Ligand (4-mer, 508 aa, 3,820 atoms)** | Boltz-2 `--bf16` (`965 MiB`) | **`0.16 Å`** | **`0.0%`** | Yes (`97`) | **`20.9 ± 5.9 Å`** | `pLDDT 76.01, pTM 0.639, ipTM 0.587` | **`36.57 s`** |
+
+### 8. Universal Fixed-Target Batch Screening (`--screen` & Boltz-GenFree `--genfree`)
+
+Screen a fixed receptor target (`--sequence`/`--fasta` + optional `--msa`, `--dna`/`--rna`, or fixed cofactors) against an arbitrary candidate library (`.csv`, `.tsv`, `.smi`, or `.fa`/`.fasta`) with **one-time model weight loading** (`src/screen.zig`), writing ranked `scores.csv`, `screen_summary.json`, and optional per-hit `.cif` structures:
+
+- **Boltz-GenFree (`--screen ligands.csv --genfree`)**: Exact structure-generation-free (`zero_distogram_features`) ligand affinity screening inspired by [`N283T/boltz-genfree`](https://github.com/N283T/boltz-genfree). Skips diffusion completely (`recycles = 0` default or `--recycles 3` for higher accuracy; optional `--crop-ref complex.cif` reference pocket cropping for long receptors `> 200` aa).
+- **Full-Structure Screening (`--screen library.{csv,tsv,fa} --model <boltz2|esmfold2|chai1|protenix2|bioemu2>`)**: Supports small-molecule ligands (`smiles`/`ccd`, with optional `--affinity`), **PPI / peptide partner libraries** (FASTA or CSV/TSV), **DNA/RNA libraries**, or **mixed-modality TSV/CSV** (`id,kind,value`) in a single run without reloading weights or PLMs (`ESMC-6B` / `ESM2-3B`).
+
+| Screening Benchmark (Apple M5 Ultra) | Mode & Model | Weight Load (1×) | Throughput / Candidate | Top Ranked Result |
+|---|---|---:|---:|---|
+| **Streptavidin × 8 Ligands** (`--genfree`, `recycles=0`) | Boltz-GenFree `--bf16` (zero diffusion) | `1.68 s` (`993 MiB`) | **`0.32 s / ligand` (~3.1 lig/s)** | `#1 desthiobiotin`, `#2 iminobiotin` (`4.29 s` total) |
+| **Streptavidin × 8 Ligands** (`--genfree --recycles 3`) | Boltz-GenFree `--bf16` (zero diffusion) | `1.71 s` (`993 MiB`) | **`1.04 s / ligand`** | **`#1 biotin`** (`val=0.462, P=0.878, ΔG=-7.55 kcal/mol`, `10.05 s` total) |
+| **MDM2 × 4 Peptides** (FASTA PPI screen) | ESMFold2 `--q8` (`ESMC-6B` 1× load) | `7.24 s` (`7.0 GiB`) | **`0.73 s / complex`** | **`#1 PMI_superbinder`** (`ipTM 0.940, pLDDT 92.0`) vs `polyG` (`ipTM 0.126`) |
+| **Streptavidin × Mixed (`smiles`+`protein`+`dna`)** | Boltz-2 `--bf16 --steps 50 --affinity` | `1.68 s` (`993 MiB`) | **`2.36 s / complex`** | **`#1 biotin`** (`ipTM 0.974, ΔG=-7.71`), **`#2 Strep-tag II`** (`ipTM 0.892, pLDDT 90.3`) |
 
 ## Build & Usage
 
@@ -232,10 +248,18 @@ uv run --with torch --with safetensors --with numpy python3 scripts/quantize_saf
 # Direct Boltz-2 binding affinity scoring on an existing crystal/docked complex (no diffusion; auto-extracts sequence)
 ./zig-out/bin/zfold --input-structure docked_complex.cif --smiles "$BIOTIN" --affinity --bf16
 
-# ShellFold++ symmetric macromolecular assemblies (60-mer icosahedral nanocage, 24-mer ferritin, D2+ligand, helical filament)
+# ShellFold++ symmetric macromolecular assemblies (60-mer nanocage, Caspar-Klug T=3 180-mer capsid, auto-detect, D2+ligand, helix)
 ./zig-out/bin/zfold --model esmfold2 --q8 --symmetry I --sym-copies 5 --num-samples 2 --sequence "$LUMAZINE" -o lumazine_60mer.cif
+./zig-out/bin/zfold --model esmfold2 --q8 --symmetry I --lattice 3 --sym-copies 4 --num-samples 2 --sequence "$MS2_COAT" -o ms2_T3_180mer.cif
+./zig-out/bin/zfold --model esmfold2 --q8 --symmetry auto --sequence "$STREP" -o auto_strep.cif
 ./zig-out/bin/zfold --model boltz2 --bf16 --symmetry D2 --sym-copies 4 --sequence "$STREP" --smiles "$BIOTIN" -o strep_d2_biotin.cif
 ./zig-out/bin/zfold --model esmfold2 --q8 --symmetry H --helix-twist 22.03 --helix-rise 1.41 --helix-steps 7 --sequence "$TMV" -o filament.cif
+
+# Universal fixed-target batch screening (Boltz-GenFree ultra-fast ligands, FASTA PPI/peptides, or mixed smiles+protein+dna TSV)
+./zig-out/bin/zfold --sequence "$STREP" --screen ligands.csv --genfree --bf16 --screen-out genfree_out
+./zig-out/bin/zfold --sequence "$LONG_REC" --crop-ref crystal_complex.cif --screen ligands.smi --genfree --recycles 3 --bf16 --screen-out pocket_screen
+./zig-out/bin/zfold --model esmfold2 --q8 --sequence "$MDM2" --screen peptides.fasta --screen-out ppi_screen
+./zig-out/bin/zfold --model boltz2 --bf16 --affinity --sequence "$STREP" --screen mixed.tsv --screen-out mixed_screen
 ```
 
 ## License

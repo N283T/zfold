@@ -19,6 +19,7 @@ pub const structure_io = @import("structure_io.zig");
 pub const rgi = @import("rgi.zig");
 pub const inpaint = @import("inpaint.zig");
 pub const shellfold = @import("shellfold.zig");
+pub const screen = @import("screen.zig");
 pub const bioemu2 = @import("bioemu2.zig");
 pub const af2_constants = @import("af2_constants.zig");
 pub const af2 = @import("af2.zig");
@@ -42,6 +43,7 @@ test {
     _ = rgi;
     _ = inpaint;
     _ = shellfold;
+    _ = screen;
     _ = bioemu2;
     _ = af2;
     _ = esmfold2;

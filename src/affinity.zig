@@ -641,7 +641,7 @@ pub const AffinityModule = struct {
         T: u32,
         s_inputs_aff: metal.Buffer,
         z_masked: metal.Buffer,
-        rep_coords: []const [3]f32,
+        rep_coords_opt: ?[]const [3]f32,
         cross_pair_mask_buf: metal.Buffer,
         sc: *const pf.Scratch,
         z_out_capture: ?[]f32,
@@ -649,24 +649,30 @@ pub const AffinityModule = struct {
         const TT: u32 = T * T;
         const C: u32 = token_z;
 
-        // Precompute pairwise distance bins from representative atom coordinates
-        const dist_bins_buf = try eng.allocU32(TT);
-        defer dist_bins_buf.deinit();
-        const db = dist_bins_buf.slice(u32);
-        for (0..T) |i| {
-            const ci = rep_coords[i];
-            for (0..T) |j| {
-                const cj = rep_coords[j];
-                const dx = ci[0] - cj[0];
-                const dy = ci[1] - cj[1];
-                const dz = ci[2] - cj[2];
-                const d = @sqrt(dx * dx + dy * dy + dz * dz);
-                var bin: u32 = 0;
-                for (self.boundaries) |bnd| {
-                    if (d > bnd) bin += 1;
+        // Precompute pairwise distance bins from representative atom coordinates.
+        // When `rep_coords_opt == null` (Boltz-GenFree `zero_distogram_features` mode),
+        // `dist_emb` stays identically zero and no 3D structure generation is needed.
+        var dist_bins_opt: ?metal.Buffer = null;
+        defer if (dist_bins_opt) |b| b.deinit();
+        if (rep_coords_opt) |rep_coords| {
+            const dist_bins_buf = try eng.allocU32(TT);
+            const db = dist_bins_buf.slice(u32);
+            for (0..T) |i| {
+                const ci = rep_coords[i];
+                for (0..T) |j| {
+                    const cj = rep_coords[j];
+                    const dx = ci[0] - cj[0];
+                    const dy = ci[1] - cj[1];
+                    const dz = ci[2] - cj[2];
+                    const d = @sqrt(dx * dx + dy * dy + dz * dz);
+                    var bin: u32 = 0;
+                    for (self.boundaries) |bnd| {
+                        if (d > bnd) bin += 1;
+                    }
+                    db[i * T + j] = bin;
                 }
-                db[i * T + j] = bin;
             }
+            dist_bins_opt = dist_bins_buf;
         }
 
         const z = try eng.allocF32(@as(usize, TT) * C);
@@ -699,8 +705,10 @@ pub const AffinityModule = struct {
             eng.linear(&enc, s_inputs_aff, self.s_to_z_prod_in2, z2, T);
             eng.pairOuterAddPair(&enc, z, z1, z2, T, C);
 
-            // 2. z = z + PairwiseConditioning(z_trunk=z, token_rel_pos_feats=distogram)
-            eng.pairAddEmbed(&enc, dist_emb, self.dist_embed, dist_bins_buf, T, C);
+            // 2. z = z + PairwiseConditioning(z_trunk=z, token_rel_pos_feats=distogram or zeros)
+            if (dist_bins_opt) |dist_bins_buf| {
+                eng.pairAddEmbed(&enc, dist_emb, self.dist_embed, dist_bins_buf, T, C);
+            }
             eng.copyCols(&enc, z, pw_cat, TT, C, C, 0, 2 * C, 0);
             eng.copyCols(&enc, dist_emb, pw_cat, TT, C, C, 0, 2 * C, C);
             self.pw_init_norm.forward(eng, &enc, pw_cat, pw_norm, TT, 2 * C);
@@ -838,13 +846,42 @@ pub const AffinityModel = struct {
         );
     }
 
+    /// Boltz-GenFree structure-generation-free affinity prediction (`zero_distogram_features`).
+    /// Runs both affinity heads directly on trunk `(s_inputs_aff, z_trunk)` with zero distogram
+    /// conditioning — bypassing diffusion completely for ultra-fast virtual screening.
+    pub fn predictGenFree(
+        self: *const AffinityModel,
+        eng: *gpu.Engine,
+        inp: *const boltz2.Boltz2Input,
+        s_inputs_aff: metal.Buffer,
+        z_trunk: metal.Buffer,
+        target_ligand_asym_id: u32,
+        mw: f32,
+        mw_correction: bool,
+        was_cropped: bool,
+    ) !AffinityResult {
+        return self.predictWithDebug(
+            eng,
+            inp,
+            s_inputs_aff,
+            z_trunk,
+            null,
+            target_ligand_asym_id,
+            mw,
+            mw_correction,
+            was_cropped,
+            null,
+            null,
+        );
+    }
+
     pub fn predictWithDebug(
         self: *const AffinityModel,
         eng: *gpu.Engine,
         inp: *const boltz2.Boltz2Input,
         s_inputs_aff: metal.Buffer,
         z_trunk: metal.Buffer,
-        coords: []const f32,
+        coords_opt: ?[]const f32,
         target_ligand_asym_id: u32,
         mw: f32,
         mw_correction: bool,
@@ -894,23 +931,28 @@ pub const AffinityModel = struct {
             }
         }
 
-        // Gather representative atom coordinates [T, 3]
-        const rep_coords = try self.allocator.alloc([3]f32, T);
-        defer self.allocator.free(rep_coords);
-        for (0..T) |ti| {
-            const a = inp.token_to_rep_atom[ti];
-            rep_coords[ti] = .{
-                coords[@as(usize, a) * 3 + 0],
-                coords[@as(usize, a) * 3 + 1],
-                coords[@as(usize, a) * 3 + 2],
-            };
+        // Gather representative atom coordinates [T, 3] (null in Boltz-GenFree zero-distogram mode)
+        var rep_coords_buf: ?[][3]f32 = null;
+        defer if (rep_coords_buf) |buf| self.allocator.free(buf);
+        if (coords_opt) |coords| {
+            const rc = try self.allocator.alloc([3]f32, T);
+            for (0..T) |ti| {
+                const a = inp.token_to_rep_atom[ti];
+                rc[ti] = .{
+                    coords[@as(usize, a) * 3 + 0],
+                    coords[@as(usize, a) * 3 + 1],
+                    coords[@as(usize, a) * 3 + 2],
+                };
+            }
+            rep_coords_buf = rc;
         }
+        const rep_coords_opt: ?[]const [3]f32 = if (rep_coords_buf) |rc| rc else null;
 
         var sc = try pf.Scratch.init(eng, T, token_s, token_z, 16, 4, 32);
         defer sc.deinit();
 
-        const out1 = try self.mod1.forward(eng, T, s_inputs_aff, z_masked, rep_coords, cross_mask_buf, &sc, z_mod1_out);
-        const out2 = try self.mod2.forward(eng, T, s_inputs_aff, z_masked, rep_coords, cross_mask_buf, &sc, z_mod2_out);
+        const out1 = try self.mod1.forward(eng, T, s_inputs_aff, z_masked, rep_coords_opt, cross_mask_buf, &sc, z_mod1_out);
+        const out2 = try self.mod2.forward(eng, T, s_inputs_aff, z_masked, rep_coords_opt, cross_mask_buf, &sc, z_mod2_out);
 
         var ens_val: f32 = 0.5 * (out1.pred_value + out2.pred_value);
         const ens_prob: f32 = 0.5 * (out1.prob_binary + out2.prob_binary);
