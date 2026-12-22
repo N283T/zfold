@@ -182,6 +182,7 @@ pub const Engine = struct {
     p_ef2_swa_attn: metal.Pipeline,
     p_ef2_row_attn_pool: metal.Pipeline,
     p_ef2_plddt_atom: metal.Pipeline,
+    p_px2_atom_pair_init: metal.Pipeline,
 
     pub fn init() !Engine {
         var diag: metal.Diag = .{};
@@ -258,6 +259,7 @@ pub const Engine = struct {
             .p_ef2_swa_attn = try dev.pipeline("ef2_swa_attn", &diag),
             .p_ef2_row_attn_pool = try dev.pipeline("ef2_row_attn_pool", &diag),
             .p_ef2_plddt_atom = try dev.pipeline("ef2_plddt_atom", &diag),
+            .p_px2_atom_pair_init = try dev.pipeline("px2_atom_pair_init", &diag),
         };
     }
 
@@ -322,6 +324,7 @@ pub const Engine = struct {
         self.p_ef2_swa_attn.deinit();
         self.p_ef2_row_attn_pool.deinit();
         self.p_ef2_plddt_atom.deinit();
+        self.p_px2_atom_pair_init.deinit();
         self.dummy.deinit();
         self.dev.deinit();
     }
@@ -825,6 +828,19 @@ pub const Engine = struct {
 
     pub fn atomPairInit(self: *const Engine, enc: *const metal.Encoder, ref_pos: metal.Buffer, atom_mask: metal.Buffer, atom_uid: metal.Buffer, w_pos: metal.Buffer, w_dist: metal.Buffer, w_mask: metal.Buffer, out_p: metal.Buffer, N_pad: u32, atom_z: u32) void {
         enc.setPipeline(self.p_atom_pair_init);
+        enc.setBuffer(ref_pos, 0, 0);
+        enc.setBuffer(atom_mask, 0, 1);
+        enc.setBuffer(atom_uid, 0, 2);
+        enc.setBuffer(w_pos, 0, 3);
+        enc.setBuffer(w_dist, 0, 4);
+        enc.setBuffer(w_mask, 0, 5);
+        enc.setBuffer(out_p, 0, 6);
+        enc.setValue(AtomPairInitParams{ .N_pad = N_pad, .atom_z = atom_z }, 7);
+        enc.dispatchThreads(.{ .width = atom_z, .height = 128, .depth = N_pad }, .{ .width = @min(atom_z, 16), .height = 16, .depth = 1 });
+    }
+
+    pub fn px2AtomPairInit(self: *const Engine, enc: *const metal.Encoder, ref_pos: metal.Buffer, atom_mask: metal.Buffer, atom_uid: metal.Buffer, w_pos: metal.Buffer, w_dist: metal.Buffer, w_mask: metal.Buffer, out_p: metal.Buffer, N_pad: u32, atom_z: u32) void {
+        enc.setPipeline(self.p_px2_atom_pair_init);
         enc.setBuffer(ref_pos, 0, 0);
         enc.setBuffer(atom_mask, 0, 1);
         enc.setBuffer(atom_uid, 0, 2);

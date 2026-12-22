@@ -2120,3 +2120,35 @@ kernel void ef2_plddt_atom(
         out_plddt[a] = exp_val / max(tot, 1e-30f);
     }
 }
+
+// Protenix-2 / AF3 windowed atom-pair geometry + initial linear embedding:
+// Same as atom_pair_init except d = ref_pos[q] - ref_pos[k] (AF3 / Protenix-2 sign convention).
+kernel void px2_atom_pair_init(
+    device const float *ref_pos [[buffer(0)]],
+    device const float *atom_mask [[buffer(1)]],
+    device const uint *atom_uid [[buffer(2)]],
+    device const float *w_pos [[buffer(3)]],
+    device const float *w_dist [[buffer(4)]],
+    device const float *w_mask [[buffer(5)]],
+    device float *P [[buffer(6)]],
+    constant AtomPairInitParams &p [[buffer(7)]],
+    uint3 gid [[thread_position_in_grid]]
+) {
+    const uint c = gid.x;
+    const uint t = gid.y;
+    const uint q = gid.z;
+    if (c >= p.atom_z || t >= 128 || q >= p.N_pad) return;
+
+    const int k_w = int(q / 32);
+    const int k = k_w * 32 - 48 + int(t);
+    float val = 0.0f;
+    if (k >= 0 && k < int(p.N_pad) && atom_mask[q] > 0.5f && atom_mask[k] > 0.5f && atom_uid[q] == atom_uid[k]) {
+        const float dx = ref_pos[(ulong)q * 3 + 0] - ref_pos[(ulong)k * 3 + 0];
+        const float dy = ref_pos[(ulong)q * 3 + 1] - ref_pos[(ulong)k * 3 + 1];
+        const float dz = ref_pos[(ulong)q * 3 + 2] - ref_pos[(ulong)k * 3 + 2];
+        const float dn = 1.0f / (1.0f + dx * dx + dy * dy + dz * dz);
+        const ulong wp = (ulong)c * 3;
+        val = w_pos[wp + 0] * dx + w_pos[wp + 1] * dy + w_pos[wp + 2] * dz + w_dist[c] * dn + w_mask[c];
+    }
+    P[((ulong)q * 128 + t) * p.atom_z + c] = val;
+}
