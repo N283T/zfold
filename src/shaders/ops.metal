@@ -4511,3 +4511,218 @@ kernel void chai_mask_rows(
     if (c >= p.dim || r >= p.rows) return;
     if (mask[r] <= 0.5f) X[(ulong)r * p.dim + c] = 0.0f;
 }
+
+// ============================================================================
+// AlphaFold 3 Clamped-Window Atom Cross-Attention Kernels
+// ============================================================================
+// In official AF3 (`features.py:1950-1967`), each 32-atom query subset w attends
+// to 128 keys starting at k_base = clamp(w * 32 - 48, 0, max(0, N_real - 128)).
+
+struct Af3AtomPairInitParams { uint N_pad; uint N_real; uint atom_z; };
+kernel void af3_atom_pair_init(
+    device const float *ref_pos [[buffer(0)]],
+    device const float *atom_mask [[buffer(1)]],
+    device const uint *atom_uid [[buffer(2)]],
+    device const float *w_pos [[buffer(3)]],
+    device const float *w_dist [[buffer(4)]],
+    device const float *w_mask [[buffer(5)]],
+    device float *P [[buffer(6)]],
+    constant Af3AtomPairInitParams &p [[buffer(7)]],
+    uint3 gid [[thread_position_in_grid]]
+) {
+    const uint c = gid.x;
+    const uint t = gid.y;
+    const uint q = gid.z;
+    if (c >= p.atom_z || t >= 128 || q >= p.N_pad) return;
+
+    const int k_w = int(q / 32);
+    const int max_k0 = max(0, int(p.N_real) - 128);
+    const int k_base = clamp(k_w * 32 - 48, 0, max_k0);
+    const int k = k_base + int(t);
+    float val = 0.0f;
+    if (k >= 0 && k < int(p.N_pad) && atom_mask[q] > 0.5f && atom_mask[k] > 0.5f && atom_uid[q] == atom_uid[k]) {
+        const float dx = ref_pos[(ulong)q * 3 + 0] - ref_pos[(ulong)k * 3 + 0];
+        const float dy = ref_pos[(ulong)q * 3 + 1] - ref_pos[(ulong)k * 3 + 1];
+        const float dz = ref_pos[(ulong)q * 3 + 2] - ref_pos[(ulong)k * 3 + 2];
+        const float dn = 1.0f / (1.0f + dx * dx + dy * dy + dz * dz);
+        const ulong wp = (ulong)c * 3;
+        val = w_pos[wp + 0] * dx + w_pos[wp + 1] * dy + w_pos[wp + 2] * dz + w_dist[c] * dn + w_mask[c];
+    }
+    P[((ulong)q * 128 + t) * p.atom_z + c] = val;
+}
+
+struct Af3AtomPairAddParams { uint N_pad; uint N_real; uint T; uint atom_z; uint has_z; };
+kernel void af3_atom_pair_add(
+    device float *P [[buffer(0)]],
+    device const float *c_q [[buffer(1)]],
+    device const float *c_k [[buffer(2)]],
+    device const float *z_p [[buffer(3)]],
+    device const uint *atom_tok [[buffer(4)]],
+    device const float *atom_mask [[buffer(5)]],
+    constant Af3AtomPairAddParams &p [[buffer(6)]],
+    uint3 gid [[thread_position_in_grid]]
+) {
+    const uint c = gid.x;
+    const uint t = gid.y;
+    const uint q = gid.z;
+    if (c >= p.atom_z || t >= 128 || q >= p.N_pad) return;
+
+    const int k_w = int(q / 32);
+    const int max_k0 = max(0, int(p.N_real) - 128);
+    const int k_base = clamp(k_w * 32 - 48, 0, max_k0);
+    const int k = k_base + int(t);
+    float acc = c_q[(ulong)q * p.atom_z + c];
+    if (k >= 0 && k < int(p.N_pad)) {
+        acc += c_k[(ulong)k * p.atom_z + c];
+        if (p.has_z != 0 && atom_mask[q] > 0.5f && atom_mask[k] > 0.5f) {
+            const uint tq = atom_tok[q];
+            const uint tk = atom_tok[k];
+            acc += z_p[((ulong)tq * p.T + tk) * p.atom_z + c];
+        }
+    }
+    P[((ulong)q * 128 + t) * p.atom_z + c] += acc;
+}
+
+struct Af3AtomWindowSdpaParams {
+    uint N_pad;
+    uint N_real;
+    uint H;
+    uint D;
+    float scale;
+    uint bias_stride;
+    uint bias_off;
+};
+kernel void af3_atom_window_sdpa(
+    device const float *Q [[buffer(0)]],
+    device const float *K [[buffer(1)]],
+    device const float *V [[buffer(2)]],
+    device const float *G [[buffer(3)]],
+    device const float *bias [[buffer(4)]],
+    device const float *atom_mask [[buffer(5)]],
+    device float *O [[buffer(6)]],
+    constant Af3AtomWindowSdpaParams &p [[buffer(7)]],
+    uint2 tg [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]
+) {
+    const uint sg = tid >> 5;
+    const uint lane = tid & 31;
+    const uint sg_q0 = tg.x * 32 + sg * 8;
+    const uint h = tg.y;
+    if (h >= p.H) return;
+
+    const ulong hd = (ulong)p.H * p.D;
+    const int max_k0 = max(0, int(p.N_real) - 128);
+    const int k_base_idx = clamp(int(tg.x) * 32 - 48, 0, max_k0);
+
+    constexpr uint LD = 36;
+    threadgroup float Ks[32 * LD];
+    threadgroup float Vs[32 * LD];
+    threadgroup float Ss[32 * LD];
+    threadgroup float *S_sg = Ss + sg * 8 * LD;
+    const uint d_tiles = (p.D + 7) >> 3;
+
+    for (uint r = 0; r < 8; r++) {
+        const uint q = sg_q0 + r;
+        S_sg[r * LD + lane] = (q < p.N_pad && lane < p.D) ? Q[(ulong)q * hd + (ulong)h * p.D + lane] : 0.0f;
+    }
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+
+    simdgroup_float8x8 q_m[4];
+    for (uint t = 0; t < d_tiles; t++) simdgroup_load(q_m[t], S_sg + t * 8, LD);
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+
+    float m_i[8];
+    float l_i[8];
+    float o_acc[8];
+    UNROLL for (uint r = 0; r < 8; r++) {
+        m_i[r] = -INFINITY;
+        l_i[r] = 0.0f;
+        o_acc[r] = 0.0f;
+    }
+
+    for (uint t0 = 0; t0 < 128; t0 += 32) {
+        for (uint r = 0; r < 8; r++) {
+            const uint kk = sg * 8 + r;
+            const int k = k_base_idx + int(t0 + kk);
+            const bool ok = (k >= 0 && k < int(p.N_pad) && atom_mask[k] > 0.5f);
+            if (ok && lane < p.D) {
+                const ulong kv_base = (ulong)k * hd + (ulong)h * p.D;
+                Ks[kk * LD + lane] = K[kv_base + lane];
+                Vs[kk * LD + lane] = V[kv_base + lane];
+            } else {
+                Ks[kk * LD + lane] = 0.0f;
+                Vs[kk * LD + lane] = 0.0f;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        simdgroup_float8x8 s_m[4];
+        UNROLL for (uint b = 0; b < 4; b++) s_m[b] = simdgroup_float8x8(0.0f);
+        for (uint t = 0; t < d_tiles; t++) {
+            UNROLL for (uint b = 0; b < 4; b++) {
+                simdgroup_float8x8 k_m;
+                simdgroup_load(k_m, Ks + (b * 8) * LD + t * 8, LD, ulong2(0, 0), true);
+                simdgroup_multiply_accumulate(s_m[b], q_m[t], k_m, s_m[b]);
+            }
+        }
+        UNROLL for (uint b = 0; b < 4; b++) simdgroup_store(s_m[b], S_sg + b * 8, LD);
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+
+        float alpha[8];
+        const int k_lane = k_base_idx + int(t0 + lane);
+        const bool k_ok = (k_lane >= 0 && k_lane < int(p.N_pad) && atom_mask[k_lane] > 0.5f);
+        for (uint r = 0; r < 8; r++) {
+            const uint q = sg_q0 + r;
+            if (q < p.N_pad) {
+                float s_val = -INFINITY;
+                if (k_ok) {
+                    s_val = S_sg[r * LD + lane] * p.scale
+                        + bias[((ulong)q * 128 + (t0 + lane)) * p.bias_stride + p.bias_off + h];
+                }
+                const float row_max = simd_max(s_val);
+                const float m_new = max(m_i[r], row_max);
+                const float a = (m_i[r] == -INFINITY || m_new == -INFINITY) ? 0.0f : exp(m_i[r] - m_new);
+                const float p_val = (k_ok && s_val > -INFINITY) ? exp(s_val - m_new) : 0.0f;
+                l_i[r] = l_i[r] * a + simd_sum(p_val);
+                m_i[r] = m_new;
+                alpha[r] = a;
+                S_sg[r * LD + lane] = p_val;
+            } else {
+                alpha[r] = 0.0f;
+                S_sg[r * LD + lane] = 0.0f;
+            }
+        }
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+
+        simdgroup_float8x8 pv[4];
+        for (uint b = 0; b < d_tiles; b++) pv[b] = simdgroup_float8x8(0.0f);
+        UNROLL for (uint t = 0; t < 4; t++) {
+            simdgroup_float8x8 p_m;
+            simdgroup_load(p_m, S_sg + t * 8, LD);
+            for (uint b = 0; b < d_tiles; b++) {
+                simdgroup_float8x8 v_m;
+                simdgroup_load(v_m, Vs + (t * 8) * LD + b * 8, LD);
+                simdgroup_multiply_accumulate(pv[b], p_m, v_m, pv[b]);
+            }
+        }
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint b = 0; b < d_tiles; b++) simdgroup_store(pv[b], S_sg + b * 8, LD);
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+
+        UNROLL for (uint r = 0; r < 8; r++) {
+            o_acc[r] = o_acc[r] * alpha[r] + S_sg[r * LD + lane];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    if (lane < p.D) {
+        for (uint r = 0; r < 8; r++) {
+            const uint q = sg_q0 + r;
+            if (q < p.N_pad) {
+                const ulong q_base = (ulong)q * hd + (ulong)h * p.D;
+                const float inv_l = (l_i[r] > 0.0f) ? (1.0f / l_i[r]) : 0.0f;
+                O[q_base + lane] = sigmoid_f(G[q_base + lane]) * (o_acc[r] * inv_l);
+            }
+        }
+    }
+}

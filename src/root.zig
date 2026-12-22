@@ -25,6 +25,7 @@ pub const posebusters = @import("posebusters.zig");
 pub const bioemu2 = @import("bioemu2.zig");
 pub const af2_constants = @import("af2_constants.zig");
 pub const af2 = @import("af2.zig");
+pub const af3 = @import("af3.zig");
 pub const esmfold2_constants = @import("esmfold2_constants.zig");
 pub const esmfold2 = @import("esmfold2.zig");
 pub const protenix2 = @import("protenix2.zig");
@@ -50,6 +51,7 @@ test {
     _ = posebusters;
     _ = bioemu2;
     _ = af2;
+    _ = af3;
     _ = esmfold2;
     _ = protenix2;
     _ = esm2;

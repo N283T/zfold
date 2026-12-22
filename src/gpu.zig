@@ -93,6 +93,9 @@ pub const ChaiOpmParams = extern struct { S: u32, T: u32 };
 pub const ChaiPairTransParams = extern struct { T: u32, C: u32 };
 pub const ChaiAddConstParams = extern struct { n: u32, val: f32 };
 pub const ChaiMaskRowsParams = extern struct { rows: u32, dim: u32 };
+pub const Af3AtomPairInitParams = extern struct { N_pad: u32, N_real: u32, atom_z: u32 };
+pub const Af3AtomPairAddParams = extern struct { N_pad: u32, N_real: u32, T: u32, atom_z: u32, has_z: u32 };
+pub const Af3AtomWindowSdpaParams = extern struct { N_pad: u32, N_real: u32, H: u32, D: u32, scale: f32, bias_stride: u32, bias_off: u32 };
 
 pub const SdpaMaskMode = enum(u32) {
     none = 0,
@@ -221,6 +224,9 @@ pub const Engine = struct {
     p_chai_pair_transpose: metal.Pipeline,
     p_chai_add_const: metal.Pipeline,
     p_chai_mask_rows: metal.Pipeline,
+    p_af3_atom_pair_init: metal.Pipeline,
+    p_af3_atom_pair_add: metal.Pipeline,
+    p_af3_atom_window_sdpa: metal.Pipeline,
 
     pub fn init() !Engine {
         var diag: metal.Diag = .{};
@@ -311,6 +317,9 @@ pub const Engine = struct {
             .p_chai_pair_transpose = try dev.pipeline("chai_pair_transpose", &diag),
             .p_chai_add_const = try dev.pipeline("chai_add_const", &diag),
             .p_chai_mask_rows = try dev.pipeline("chai_mask_rows", &diag),
+            .p_af3_atom_pair_init = try dev.pipeline("af3_atom_pair_init", &diag),
+            .p_af3_atom_pair_add = try dev.pipeline("af3_atom_pair_add", &diag),
+            .p_af3_atom_window_sdpa = try dev.pipeline("af3_atom_window_sdpa", &diag),
         };
     }
 
@@ -389,6 +398,9 @@ pub const Engine = struct {
         self.p_chai_pair_transpose.deinit();
         self.p_chai_add_const.deinit();
         self.p_chai_mask_rows.deinit();
+        self.p_af3_atom_pair_init.deinit();
+        self.p_af3_atom_pair_add.deinit();
+        self.p_af3_atom_window_sdpa.deinit();
         self.dummy.deinit();
         self.dev.deinit();
     }
@@ -1436,6 +1448,45 @@ pub const Engine = struct {
         enc.setBuffer(pooled, 0, 2);
         enc.setValue(Ef2RowPoolParams{ .T = T, .C = C }, 3);
         enc.dispatchGroups(.{ .width = T }, .{ .width = normThreads(C) });
+    }
+
+    pub fn af3AtomPairInit(self: *const Engine, enc: *const metal.Encoder, ref_pos: metal.Buffer, atom_mask: metal.Buffer, atom_uid: metal.Buffer, w_pos: metal.Buffer, w_dist: metal.Buffer, w_mask: metal.Buffer, p_buf: metal.Buffer, N_pad: u32, N_real: u32, atom_z: u32) void {
+        enc.setPipeline(self.p_af3_atom_pair_init);
+        enc.setBuffer(ref_pos, 0, 0);
+        enc.setBuffer(atom_mask, 0, 1);
+        enc.setBuffer(atom_uid, 0, 2);
+        enc.setBuffer(w_pos, 0, 3);
+        enc.setBuffer(w_dist, 0, 4);
+        enc.setBuffer(w_mask, 0, 5);
+        enc.setBuffer(p_buf, 0, 6);
+        enc.setValue(Af3AtomPairInitParams{ .N_pad = N_pad, .N_real = N_real, .atom_z = atom_z }, 7);
+        enc.dispatchThreads(.{ .width = atom_z, .height = 128, .depth = N_pad }, .{ .width = @min(atom_z, 16), .height = 16, .depth = 1 });
+    }
+
+    pub fn af3AtomPairAdd(self: *const Engine, enc: *const metal.Encoder, p_buf: metal.Buffer, c_q: metal.Buffer, c_k: metal.Buffer, z_p: ?metal.Buffer, atom_tok: metal.Buffer, atom_mask: metal.Buffer, N_pad: u32, N_real: u32, T: u32, atom_z: u32) void {
+        enc.setPipeline(self.p_af3_atom_pair_add);
+        enc.setBuffer(p_buf, 0, 0);
+        enc.setBuffer(c_q, 0, 1);
+        enc.setBuffer(c_k, 0, 2);
+        enc.setBuffer(z_p orelse self.dummy, 0, 3);
+        enc.setBuffer(atom_tok, 0, 4);
+        enc.setBuffer(atom_mask, 0, 5);
+        enc.setValue(Af3AtomPairAddParams{ .N_pad = N_pad, .N_real = N_real, .T = T, .atom_z = atom_z, .has_z = @intFromBool(z_p != null) }, 6);
+        enc.dispatchThreads(.{ .width = atom_z, .height = 128, .depth = N_pad }, .{ .width = @min(atom_z, 16), .height = 16, .depth = 1 });
+    }
+
+    pub fn af3AtomWindowSdpa(self: *const Engine, enc: *const metal.Encoder, q: metal.Buffer, k: metal.Buffer, v: metal.Buffer, g: metal.Buffer, bias: metal.Buffer, atom_mask: metal.Buffer, out: metal.Buffer, N_pad: u32, N_real: u32, H: u32, D: u32, bias_stride: u32, bias_off: u32) void {
+        enc.setPipeline(self.p_af3_atom_window_sdpa);
+        enc.setBuffer(q, 0, 0);
+        enc.setBuffer(k, 0, 1);
+        enc.setBuffer(v, 0, 2);
+        enc.setBuffer(g, 0, 3);
+        enc.setBuffer(bias, 0, 4);
+        enc.setBuffer(atom_mask, 0, 5);
+        enc.setBuffer(out, 0, 6);
+        const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(D)));
+        enc.setValue(Af3AtomWindowSdpaParams{ .N_pad = N_pad, .N_real = N_real, .H = H, .D = D, .scale = scale, .bias_stride = bias_stride, .bias_off = bias_off }, 7);
+        enc.dispatchGroups(.{ .width = (N_pad + 31) / 32, .height = H }, .{ .width = 128 });
     }
 
     pub fn ef2PlddtAtom(self: *const Engine, enc: *const metal.Encoder, single_ln: metal.Buffer, atom_to_token: metal.Buffer, atom_slot: metal.Buffer, plddt_w: metal.Buffer, out_plddt: metal.Buffer, A: u32, D: u32, n_bins: u32) void {
