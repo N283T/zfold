@@ -1128,13 +1128,7 @@ test "triAttnMasked matches exact CPU FP32 reference for starting and ending mod
         }
     }
 
-    const q = q_buf.slice(f32);
-    const k = k_buf.slice(f32);
-    const v = v_buf.slice(f32);
-    const g = g_buf.slice(f32);
-    const b = b_buf.slice(f32);
     const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(D)));
-
     for ([_]bool{ true, false }) |starting| {
         const cb = try eng.dev.commandBuffer(&eng.diag);
         const enc = try cb.encoder(&eng.diag);
@@ -1143,6 +1137,12 @@ test "triAttnMasked matches exact CPU FP32 reference for starting and ending mod
         cb.commit();
         try cb.wait(&eng.diag);
 
+        const q = q_buf.slice(f32);
+        const k = k_buf.slice(f32);
+        const v = v_buf.slice(f32);
+        const g = g_buf.slice(f32);
+        const b = b_buf.slice(f32);
+        const pm_s = mask_buf.slice(f32);
         const gpu_out = out_buf.slice(f32);
         var max_err: f32 = 0.0;
 
@@ -1160,7 +1160,7 @@ test "triAttnMasked matches exact CPU FP32 reference for starting and ending mod
                         for (0..D) |d| dot += q[q_off + d] * k[k_off + d];
                         const b_idx = if (starting) (j * T + kk) * H + h else (kk * T + i) * H + h;
                         const m_idx = if (starting) (i * T + kk) else (kk * T + j);
-                        const logit = dot * scale + b[b_idx] + (pm[m_idx] - 1.0) * 1.0e9;
+                        const logit = dot * scale + b[b_idx] + (pm_s[m_idx] - 1.0) * 1.0e9;
                         logits[kk] = logit;
                         if (logit > max_l) max_l = logit;
                     }

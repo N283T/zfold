@@ -74,7 +74,7 @@ const usage_text =
     \\      --q8                 Quantize bulk linear weights to 8-bit INT8 (G=32, fused Metal GEMM, ~3.5x smaller than FP32)
     \\      --q4                 Quantize bulk linear weights to 4-bit INT4 (G=32 affine, fused Metal GEMM, ~6.4x smaller than FP32)
     \\      --quant MODE         Weight precision: none, bf16, q8, q4 (auto-detects pre-quantized safetensors)
-    \\      --device MODE        Compute device: auto (Metal on Apple Silicon, CPU fallback on Linux), metal, or cpu
+    \\      --device MODE        Compute device: auto (Metal on macOS, CUDA on Linux, CPU fallback), metal, cuda, or cpu
     \\      --threads N          CPU worker threads when running with --device cpu (default: auto CPU count)
     \\      --cache-dir DIR      Weight cache root (default: ~/.cache/simplefold2)
     \\      --boltz2-dir DIR     Override Boltz-2 safetensors directory (default: ~/.cache/zfold/boltz2)
@@ -505,9 +505,11 @@ fn parseArgs(arena: std.mem.Allocator, args: []const []const u8) !Config {
                 c.device_mode = .auto;
             } else if (std.ascii.eqlIgnoreCase(v, "metal") or std.ascii.eqlIgnoreCase(v, "gpu")) {
                 c.device_mode = .metal;
+            } else if (std.ascii.eqlIgnoreCase(v, "cuda")) {
+                c.device_mode = .cuda;
             } else if (std.ascii.eqlIgnoreCase(v, "cpu")) {
                 c.device_mode = .cpu;
-            } else fail("invalid --device '{s}' (want auto, metal, or cpu)", .{v});
+            } else fail("invalid --device '{s}' (want auto, metal, cuda, or cpu)", .{v});
         } else if (std.mem.eql(u8, a, "--threads") or std.mem.eql(u8, a, "-j")) {
             const v = nextVal(args, &i, a);
             c.threads = std.fmt.parseInt(usize, v, 10) catch fail("invalid --threads '{s}'", .{v});

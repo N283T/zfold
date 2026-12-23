@@ -8,34 +8,11 @@ const std = @import("std");
 const builtin = @import("builtin");
 
 pub const enabled = builtin.os.tag == .macos and builtin.cpu.arch == .aarch64;
+pub const cuda = @import("cuda.zig");
 
-pub const Error = error{
-    MetalUnavailable,
-    ShaderCompileFailed,
-    PipelineFailed,
-    GpuOutOfMemory,
-    GpuCommandFailed,
-};
-
-pub const Diag = struct {
-    buf: [2048]u8 = undefined,
-    len: usize = 0,
-
-    pub fn message(self: *const Diag) []const u8 {
-        return self.buf[0..self.len];
-    }
-
-    pub fn set(self: *Diag, comptime fmt: []const u8, args: anytype) void {
-        const s = std.fmt.bufPrint(&self.buf, fmt, args) catch self.buf[0..];
-        self.len = s.len;
-    }
-};
-
-pub const Size = extern struct {
-    width: usize,
-    height: usize = 1,
-    depth: usize = 1,
-};
+pub const Error = cuda.Error;
+pub const Diag = cuda.Diag;
+pub const Size = cuda.Size;
 
 pub const Id = *anyopaque;
 pub const Sel = *anyopaque;
@@ -142,8 +119,20 @@ pub const AutoreleasePool = struct {
     }
 };
 
+pub const CudaBuf = struct {
+    dev_ptr: u64,
+    host_ptr: ?[*]align(64) u8 = null,
+    len: usize,
+    host_dirty: bool = false,
+    dev_dirty: bool = false,
+    is_zeroed: bool = false,
+    read_only: bool = false,
+    dev: *cuda.Device,
+};
+
 pub const Buffer = struct {
     obj: ?Id = null,
+    cuda_buf: ?*CudaBuf = null,
     ptr: [*]u8,
     len: usize,
     base_off: usize = 0,
@@ -152,6 +141,14 @@ pub const Buffer = struct {
 
     pub fn deinit(self: Buffer) void {
         if (self.is_sub) return;
+        if (self.cuda_buf) |cb| {
+            cb.dev.freeDevice(cb.dev_ptr, cb.len);
+            if (cb.host_ptr) |hp| {
+                std.heap.smp_allocator.free(hp[0..cb.len]);
+            }
+            std.heap.smp_allocator.destroy(cb);
+            return;
+        }
         if (self.obj) |o| {
             if (comptime enabled) release(o);
         } else if (self.cpu_alloc_len > 0) {
@@ -164,7 +161,8 @@ pub const Buffer = struct {
         std.debug.assert(byte_off + len <= self.len);
         return .{
             .obj = self.obj,
-            .ptr = self.ptr + byte_off,
+            .cuda_buf = self.cuda_buf,
+            .ptr = if (self.cuda_buf != null) self.ptr else self.ptr + byte_off,
             .len = len,
             .base_off = self.base_off + byte_off,
             .cpu_alloc_len = 0,
@@ -172,18 +170,93 @@ pub const Buffer = struct {
         };
     }
 
+    fn ensureHostSync(self: Buffer) [*]u8 {
+        const cb = self.cuda_buf.?;
+        if (cb.host_ptr == null) {
+            const mem = std.heap.smp_allocator.alignedAlloc(u8, .@"64", cb.len) catch @panic("OOM allocating CUDA host shadow buffer");
+            cb.host_ptr = mem.ptr;
+            if (cb.is_zeroed and !cb.dev_dirty) {
+                @memset(mem, 0);
+                cb.is_zeroed = false;
+            } else if (cb.dev_dirty or cb.read_only) {
+                var diag: Diag = .{};
+                cb.dev.downloadSync(mem.ptr, cb.dev_ptr, cb.len, &diag) catch {
+                    std.debug.print("CUDA downloadSync failed: {s}\n", .{diag.message()});
+                    @panic("CUDA downloadSync failed");
+                };
+            }
+        } else if (cb.dev_dirty) {
+            var diag: Diag = .{};
+            cb.dev.downloadSync(cb.host_ptr.?, cb.dev_ptr, cb.len, &diag) catch {
+                std.debug.print("CUDA downloadSync failed: {s}\n", .{diag.message()});
+                @panic("CUDA downloadSync failed");
+            };
+        }
+        cb.dev_dirty = false;
+        cb.host_dirty = true;
+        return cb.host_ptr.? + self.base_off;
+    }
+
+    /// On CUDA, upload any host-written weight data to VRAM and immediately free
+    /// the host shadow buffer. Marks the buffer read-only so future kernel launches
+    /// never treat it as dirty. No-op on Metal and CPU.
+    pub fn freezeWeight(self: Buffer) void {
+        const cb = self.cuda_buf orelse return;
+        if (cb.host_dirty) {
+            if (cb.host_ptr) |hp| {
+                var diag: Diag = .{};
+                cb.dev.uploadSync(cb.dev_ptr, hp, cb.len, &diag) catch {
+                    std.debug.print("CUDA freezeWeight upload failed: {s}\n", .{diag.message()});
+                    @panic("CUDA freezeWeight upload failed");
+                };
+            }
+        }
+        if (cb.host_ptr) |hp| {
+            std.heap.smp_allocator.free(hp[0..cb.len]);
+            cb.host_ptr = null;
+        }
+        cb.host_dirty = false;
+        cb.dev_dirty = false;
+        cb.is_zeroed = false;
+        cb.read_only = true;
+    }
+
     pub fn slice(self: Buffer, comptime T: type) []T {
-        const p: [*]T = @ptrCast(@alignCast(self.ptr));
+        const base: [*]u8 = if (self.cuda_buf != null) self.ensureHostSync() else self.ptr;
+        const p: [*]T = @ptrCast(@alignCast(base));
         return p[0 .. self.len / @sizeOf(T)];
     }
 
     pub fn bytes(self: Buffer) []u8 {
-        return self.ptr[0..self.len];
+        const base: [*]u8 = if (self.cuda_buf != null) self.ensureHostSync() else self.ptr;
+        return base[0..self.len];
+    }
+
+    /// Return the CUDA device pointer offset by `offset` (valid only on CUDA buffers).
+    /// Flushes pending host writes asynchronously on the device stream if needed.
+    pub fn cudaDevicePtr(self: Buffer, offset: usize, mark_dirty: bool) u64 {
+        const cb = self.cuda_buf.?;
+        if (cb.host_dirty) {
+            if (cb.host_ptr) |hp| {
+                var diag: Diag = .{};
+                cb.dev.uploadAsync(cb.dev_ptr, hp, cb.len, &diag) catch {
+                    if (cb.dev.enc.failed == null) cb.dev.enc.failed = error.GpuCommandFailed;
+                };
+            }
+            cb.host_dirty = false;
+            cb.is_zeroed = false;
+        }
+        if (mark_dirty and !cb.read_only) {
+            cb.dev_dirty = true;
+            cb.is_zeroed = false;
+        }
+        return cb.dev_ptr + self.base_off + offset;
     }
 };
 
 pub const Pipeline = struct {
     obj: ?Id = null,
+    cuda_func: ?cuda.CUfunction = null,
     max_threads: usize = 0,
     simd_width: usize = 0,
 
@@ -198,12 +271,17 @@ pub const Device = struct {
     obj: ?Id = null,
     queue: ?Id = null,
     library: ?Id = null,
+    cuda_dev: ?*cuda.Device = null,
     is_cpu: bool = false,
     cpu_threads: usize = 1,
     name_buf: [128]u8 = undefined,
     name_len: usize = 0,
     max_buffer: usize,
     working_set: usize,
+
+    pub fn isCuda(self: *const Device) bool {
+        return self.cuda_dev != null;
+    }
 
     pub fn openCpu(requested_threads: usize) Device {
         const hw = std.Thread.getCpuCount() catch 1;
@@ -294,8 +372,27 @@ pub const Device = struct {
         return self;
     }
 
+    pub fn openCuda(source: [:0]const u8, diag: *Diag) Error!Device {
+        const cdev = try cuda.Device.open(std.heap.smp_allocator, source, diag);
+        var self: Device = .{
+            .cuda_dev = cdev,
+            .is_cpu = false,
+            .max_buffer = cdev.max_buffer,
+            .working_set = cdev.working_set,
+        };
+        const cname = cdev.name();
+        self.name_len = @min(cname.len, self.name_buf.len);
+        @memcpy(self.name_buf[0..self.name_len], cname[0..self.name_len]);
+        return self;
+    }
+
     pub fn deinit(self: *Device) void {
         if (self.is_cpu) {
+            self.* = undefined;
+            return;
+        }
+        if (self.cuda_dev) |cdev| {
+            cdev.destroy();
             self.* = undefined;
             return;
         }
@@ -312,12 +409,17 @@ pub const Device = struct {
 
     pub fn allocatedBytes(self: *const Device) usize {
         if (self.is_cpu) return 0;
+        if (self.cuda_dev) |cdev| return cdev.alloc_bytes;
         if (comptime !enabled) return 0;
         return send(fn (Id, Sel) callconv(.c) usize)(self.obj.?, sel("currentAllocatedSize"));
     }
 
     pub fn pipeline(self: *Device, comptime kernel: [:0]const u8, diag: *Diag) Error!Pipeline {
         if (self.is_cpu) return .{};
+        if (self.cuda_dev) |cdev| {
+            const p = try cdev.pipeline(kernel, diag);
+            return .{ .cuda_func = p.func, .max_threads = p.max_threads, .simd_width = 32 };
+        }
         if (comptime !enabled) return error.MetalUnavailable;
         const pool = AutoreleasePool.push();
         defer pool.pop();
@@ -339,7 +441,7 @@ pub const Device = struct {
         };
     }
 
-    /// Allocate a shared (CPU+GPU unified memory) or 64-byte aligned CPU buffer of `len` bytes
+    /// Allocate a shared (CPU+GPU unified memory), lazy-coherent CUDA VRAM, or 64-byte aligned CPU buffer of `len` bytes
     /// without zero-initializing (for weight tensors overwritten immediately after allocation).
     pub fn bufferUninit(self: *Device, len: usize, diag: *Diag) Error!Buffer {
         if (self.is_cpu) {
@@ -349,6 +451,17 @@ pub const Device = struct {
                 return error.GpuOutOfMemory;
             };
             return .{ .obj = null, .ptr = mem.ptr, .len = n, .base_off = 0, .cpu_alloc_len = n };
+        }
+        if (self.cuda_dev) |cdev| {
+            const n = @max(len, 16);
+            const dev_ptr = try cdev.allocDevice(n, false, diag);
+            errdefer cdev.freeDevice(dev_ptr, n);
+            const cb = std.heap.smp_allocator.create(CudaBuf) catch {
+                diag.set("out of memory allocating CudaBuf", .{});
+                return error.GpuOutOfMemory;
+            };
+            cb.* = .{ .dev_ptr = dev_ptr, .host_ptr = null, .len = n, .host_dirty = false, .dev_dirty = false, .is_zeroed = false, .read_only = false, .dev = cdev };
+            return .{ .obj = null, .cuda_buf = cb, .ptr = @ptrFromInt(0x1000), .len = n, .base_off = 0 };
         }
         if (comptime !enabled) return error.MetalUnavailable;
         const n = @max(len, 16);
@@ -367,22 +480,34 @@ pub const Device = struct {
         return .{ .obj = obj, .ptr = p, .len = n };
     }
 
-    /// Allocate a shared or CPU buffer of `len` bytes, zero-initialized.
+    /// Allocate a shared, CUDA VRAM, or CPU buffer of `len` bytes, zero-initialized.
     pub fn buffer(self: *Device, len: usize, diag: *Diag) Error!Buffer {
+        if (self.cuda_dev) |cdev| {
+            const n = @max(len, 16);
+            const dev_ptr = try cdev.allocDevice(n, true, diag);
+            errdefer cdev.freeDevice(dev_ptr, n);
+            const cb = std.heap.smp_allocator.create(CudaBuf) catch {
+                diag.set("out of memory allocating CudaBuf", .{});
+                return error.GpuOutOfMemory;
+            };
+            cb.* = .{ .dev_ptr = dev_ptr, .host_ptr = null, .len = n, .host_dirty = false, .dev_dirty = false, .is_zeroed = true, .read_only = false, .dev = cdev };
+            return .{ .obj = null, .cuda_buf = cb, .ptr = @ptrFromInt(0x1000), .len = n, .base_off = 0 };
+        }
         const b = try self.bufferUninit(len, diag);
         @memset(b.ptr[0..b.len], 0);
         return b;
     }
 
-    /// Allocate a shared or CPU buffer initialized from `src` bytes.
+    /// Allocate a shared, CUDA VRAM, or CPU buffer initialized from `src` bytes.
     pub fn bufferWithBytes(self: *Device, src: []const u8, diag: *Diag) Error!Buffer {
         const b = try self.buffer(src.len, diag);
-        if (src.len > 0) @memcpy(b.ptr[0..src.len], src);
+        if (src.len > 0) @memcpy(b.bytes()[0..src.len], src);
         return b;
     }
 
     pub fn commandBuffer(self: *Device, diag: *Diag) Error!CommandBuffer {
         if (self.is_cpu) return .{ .obj = null };
+        if (self.cuda_dev) |cdev| return .{ .obj = null, .cuda_dev = cdev };
         if (comptime !enabled) return error.MetalUnavailable;
         const cb = send(fn (Id, Sel) callconv(.c) ?Id)(self.queue.?, sel("commandBufferWithUnretainedReferences")) orelse {
             diag.set("cannot create Metal command buffer", .{});
@@ -394,10 +519,17 @@ pub const Device = struct {
 
 pub const CommandBuffer = struct {
     obj: ?Id = null,
+    cuda_dev: ?*cuda.Device = null,
 
     pub const Status = enum(usize) { not_enqueued = 0, enqueued = 1, committed = 2, scheduled = 3, completed = 4, @"error" = 5, _ };
 
     pub fn encoder(self: CommandBuffer, diag: *Diag) Error!Encoder {
+        if (self.cuda_dev) |cdev| {
+            cdev.enc.failed = null;
+            cdev.enc.diag = diag;
+            cdev.enc.pipe = null;
+            return .{ .obj = null, .cuda_dev = cdev };
+        }
         const o = self.obj orelse return .{ .obj = null };
         if (comptime !enabled) return .{ .obj = null };
         const e = send(fn (Id, Sel) callconv(.c) ?Id)(o, sel("computeCommandEncoder")) orelse {
@@ -408,18 +540,23 @@ pub const CommandBuffer = struct {
     }
 
     pub fn commit(self: CommandBuffer) void {
+        if (self.cuda_dev != null) return;
         const o = self.obj orelse return;
         if (comptime !enabled) return;
         send(fn (Id, Sel) callconv(.c) void)(o, sel("commit"));
     }
 
     pub fn status(self: CommandBuffer) Status {
+        if (self.cuda_dev != null) return .completed;
         const o = self.obj orelse return .completed;
         if (comptime !enabled) return .completed;
         return @fromBackingInt(@intCast(send(fn (Id, Sel) callconv(.c) usize)(o, sel("status"))));
     }
 
     pub fn wait(self: CommandBuffer, diag: *Diag) Error!void {
+        if (self.cuda_dev) |cdev| {
+            return cdev.sync(diag);
+        }
         const o = self.obj orelse return;
         if (comptime !enabled) return;
         send(fn (Id, Sel) callconv(.c) void)(o, sel("waitUntilCompleted"));
@@ -434,21 +571,50 @@ pub const CommandBuffer = struct {
 
 pub const Encoder = struct {
     obj: ?Id = null,
+    cuda_dev: ?*cuda.Device = null,
 
     pub fn setPipeline(self: *const Encoder, p: Pipeline) void {
+        if (self.cuda_dev) |cdev| {
+            cdev.enc.pipe = p.cuda_func;
+            return;
+        }
         const o = self.obj orelse return;
         if (comptime !enabled) return;
         send(fn (Id, Sel, Id) callconv(.c) void)(o, sel("setComputePipelineState:"), p.obj.?);
     }
 
     pub fn setBuffer(self: *const Encoder, b: Buffer, offset: usize, index: usize) void {
+        if (self.cuda_dev) |cdev| {
+            std.debug.assert(offset <= b.len);
+            std.debug.assert(index < cuda.EncoderState.max_args);
+            const ptr: u64 = b.cudaDevicePtr(offset, true);
+            @memcpy(cdev.enc.slots[index][0..@sizeOf(u64)], std.mem.asBytes(&ptr));
+            return;
+        }
         const o = self.obj orelse return;
         if (comptime !enabled) return;
         std.debug.assert(offset <= b.len);
         send(fn (Id, Sel, Id, usize, usize) callconv(.c) void)(o, sel("setBuffer:offset:atIndex:"), b.obj.?, b.base_off + offset, index);
     }
 
+    pub fn setBufferRo(self: *const Encoder, b: Buffer, offset: usize, index: usize) void {
+        if (self.cuda_dev) |cdev| {
+            std.debug.assert(offset <= b.len);
+            std.debug.assert(index < cuda.EncoderState.max_args);
+            const ptr: u64 = b.cudaDevicePtr(offset, false);
+            @memcpy(cdev.enc.slots[index][0..@sizeOf(u64)], std.mem.asBytes(&ptr));
+            return;
+        }
+        self.setBuffer(b, offset, index);
+    }
+
     pub fn setBytes(self: *const Encoder, raw: []const u8, index: usize) void {
+        if (self.cuda_dev) |cdev| {
+            std.debug.assert(raw.len <= cuda.EncoderState.slot_bytes);
+            std.debug.assert(index < cuda.EncoderState.max_args);
+            @memcpy(cdev.enc.slots[index][0..raw.len], raw);
+            return;
+        }
         const o = self.obj orelse return;
         if (comptime !enabled) return;
         std.debug.assert(raw.len <= 4096);
@@ -460,18 +626,37 @@ pub const Encoder = struct {
     }
 
     pub fn dispatchGroups(self: *const Encoder, groups: Size, threads: Size) void {
+        if (self.cuda_dev) |cdev| {
+            const func = cdev.enc.pipe orelse return;
+            cdev.launch(func, groups, threads);
+            return;
+        }
         const o = self.obj orelse return;
         if (comptime !enabled) return;
         send(fn (Id, Sel, Size, Size) callconv(.c) void)(o, sel("dispatchThreadgroups:threadsPerThreadgroup:"), groups, threads);
     }
 
     pub fn dispatchThreads(self: *const Encoder, n: Size, threads: Size) void {
+        if (self.cuda_dev) |cdev| {
+            if (n.width == 0 or n.height == 0 or n.depth == 0) return;
+            const func = cdev.enc.pipe orelse return;
+            const tw = @max(threads.width, 1);
+            const th = @max(threads.height, 1);
+            const td = @max(threads.depth, 1);
+            cdev.launch(func, .{
+                .width = (n.width + tw - 1) / tw,
+                .height = (n.height + th - 1) / th,
+                .depth = (n.depth + td - 1) / td,
+            }, .{ .width = tw, .height = th, .depth = td });
+            return;
+        }
         const o = self.obj orelse return;
         if (comptime !enabled) return;
         send(fn (Id, Sel, Size, Size) callconv(.c) void)(o, sel("dispatchThreads:threadsPerThreadgroup:"), n, threads);
     }
 
     pub fn end(self: *const Encoder) void {
+        if (self.cuda_dev != null) return;
         const o = self.obj orelse return;
         if (comptime !enabled) return;
         send(fn (Id, Sel) callconv(.c) void)(o, sel("endEncoding"));

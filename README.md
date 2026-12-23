@@ -1,6 +1,6 @@
 # zfold
 
-Standalone multi-model biomolecular structure prediction & equilibrium ensemble engine written in **pure Zig 0.17.1 + native Apple Metal GPU & cross-platform multi-threaded SIMD CPU** (`--device auto|metal|cpu`, macOS & Linux `x86_64`/`aarch64`), with **zero Python, PyTorch, MLX, RDKit, or Xcode CLI dependencies** at runtime.
+Standalone multi-model biomolecular structure prediction & equilibrium ensemble engine written in **pure Zig 0.17.1 + native Apple Metal GPU, NVIDIA CUDA GPU (`dlopen` + NVRTC + cuBLAS), & cross-platform multi-threaded SIMD CPU** (`--device auto|metal|cuda|cpu`, macOS & Linux `x86_64`/`aarch64`), with **zero Python, PyTorch, MLX, RDKit, Xcode CLI, or compile-time CUDA SDK dependencies**.
 
 ### Supported Models
 
@@ -331,6 +331,28 @@ uv run --with torch --with safetensors --with numpy python3 scripts/quantize_saf
 ./zig-out/bin/zfold --model boltz2 --bf16 --sequence "$PROT" --smiles "$LIG" --pocket A:35,37,67,79,88,98 -o pocket_dock.cif
 ./zig-out/bin/zfold --model af3 --bf16 --sequence "$PROT" --smiles "$LIG" --pocket A:1-10@B:6.0 -o af3_pocket.cif
 ```
+
+## NVIDIA CUDA Support (Linux / WSL2, `--device cuda`)
+
+- **Zero compile-time CUDA SDK dependency** (`src/cuda.zig`, `src/shaders/cuda_{common,gemm,core,models}.cu`): loads `libcuda.so.1`, `libnvrtc.so`, and optional `libcublas.so` at runtime via `dlopen`, compiles all 77 kernels to PTX for the detected SM architecture with NVRTC (`~/.cache/zfold/` disk cache), and preloads `libnvrtc-builtins.so` for non-FHS loaders. Linux builds should target `-Dtarget=x86_64-linux-gnu` so system glibc resolves WSL2/CUDA libraries cleanly.
+- **Pure `cuMemAlloc` VRAM + lazy host shadow** (`src/metal.zig`): WSL2 reports `CONCURRENT_MANAGED_ACCESS=0` (measured `cuMemAllocManaged` `37.7 GB/s` vs `cuMemAlloc` `804.2 GB/s`, 21× gap on RTX 5080). Weights call `freezeWeight()` once to live exclusively in VRAM; activations stay in VRAM between kernels and sync lazily on `.slice()`/`.bytes()`.
+- **cuBLAS fast path**: FP32 always uses `cublasSgemm_v2`; BF16 uses `cublasGemmEx` (`CUDA_R_16BF` → FP32 accumulate) for `M >= 32`.
+
+### RTX 5080 CUDA (`sm_120+cuBLAS`, WSL2) vs Apple M5 Ultra Metal vs Ryzen 9 9950X CPU (32T)
+
+| Model & Target | **RTX 5080 CUDA** | **M5 Ultra Metal** | **9950X CPU (32T)** | Notes / Caveats |
+|---|---:|---:|---:|---|
+| **AF2** `1UBQ` (BF16) | **`0.76 s`** (`pLDDT=48.98`, `pTM=0.4083`) | `0.47 s` (`48.77`, `0.4073`) | `75.65 s` (`49.12`, `0.4081`) | **100× wall / 129× fold** vs 32T CPU |
+| **OpenFold** `1UBQ` (BF16) | **`0.74 s`** (`pLDDT=75.78`, `pTM=0.5508`) | `0.41 s` (`74.50`, `0.5413`) | — | `176.2 MiB` VRAM |
+| **Boltz-2** `1UBQ` (BF16, 50s) | **`2.37 s`** (`pLDDT=91.39`, `pTM=0.8914`) | `1.62 s` (`91.40`, `0.8927`) | `200.97 s` (`91.45`, `0.8937`) | **85× wall / 142× trunk** vs 32T CPU (`965.6 MiB`) |
+| **Boltz-2** `1UBQ` (Q8, 50s) | `4.63 s` (`pLDDT=91.40`, `pTM=0.8922`) | `1.78 s` (`91.40`, `0.8920`) | — | **44% less VRAM (`543.7 MiB`)**; scalar FP32 Q8 kernel (slower than cuBLAS BF16) |
+| **Boltz-2 + Aspirin + Aff** `1L2Y` | **`2.04 s`** (`dG=-7.68`, `P=0.1905`, `PB 10/10`) | `1.14 s` (`dG=-7.68`, `P=0.1911`, `PB 10/10`) | — | Affinity head `32 ms`, exact `dG` match |
+| **AF3** `1UBQ` (BF16, 50s) | **`1.86 s`** (`pLDDT=89.93`, `pTM=0.8304`) | `1.24 s` (`90.10`, `0.8329`) | — | `701.6 MiB` VRAM |
+| **AF3 + RNA** `1L2Y` (BF16, 50s) | **`2.03 s`** (`pLDDT=93.01`, `ipSAE=0.6050`, `LIS=0.7717`) | `1.02 s` (`92.96`, `0.6060`, `0.7717`) | — | `ΔLIS=0.0000` |
+| **Protenix-2** `1UBQ` (BF16, 50s) | **`2.53 s`** (`pLDDT=68.48`, `pTM=0.6268`) | `1.67 s` (`68.75`, `0.6295`) | — | `885.2 MiB` VRAM |
+| **BioEmu2** `1L2Y` (BF16, 50s) | **`2.17 s`** (`trunk=141 ms`, `diff=1493 ms`) | `1.29 s` (`107 ms`, `1013 ms`) | — | `973.4 MiB` VRAM |
+
+*Limitations*: Custom CUDA kernels for `TriAttn` / `AtomWindowSdpa` / `Q8` / `Q4` do not yet use Tensor Core WMMA/MMA (only `cublasGemmEx` BF16 uses Tensor Cores), leaving further optimization headroom. `ESMC-6B` / `Chai-1` weights were not yet synced to WSL2 during this benchmark pass (their model-specific CUDA kernels passed synthetic unit parity against CPU: `39/42` pass, `3` Metal skip).
 
 ## License
 

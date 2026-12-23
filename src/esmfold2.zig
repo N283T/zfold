@@ -1420,8 +1420,8 @@ pub const Model = struct {
                     defer acc_buf.deinit();
                     @memset(acc_buf.slice(f32), 0.0);
 
-                    const li_s = layer_in.slice(f32);
                     for (0..lm_layers) |k| {
+                        const li_s = layer_in.slice(f32);
                         for (0..seq.len) |pos| {
                             @memcpy(li_s[pos * d_lm ..][0..d_lm], hs[(pos * lm_layers + k) * d_lm ..][0..d_lm]);
                         }
@@ -1440,12 +1440,13 @@ pub const Model = struct {
             }
         }
 
+        const s_lm_host_fill = s_lm_buf.slice(f32);
         for (0..T) |t| {
             const pi = inp.token_to_prot_idx[t];
             if (pi >= 0) {
-                @memcpy(s_lm_host[t * d_pair ..][0..d_pair], prot_s_lm[@as(usize, @intCast(pi)) * d_pair ..][0..d_pair]);
+                @memcpy(s_lm_host_fill[t * d_pair ..][0..d_pair], prot_s_lm[@as(usize, @intCast(pi)) * d_pair ..][0..d_pair]);
             } else {
-                @memcpy(s_lm_host[t * d_pair ..][0..d_pair], zp[0..d_pair]);
+                @memcpy(s_lm_host_fill[t * d_pair ..][0..d_pair], zp[0..d_pair]);
             }
         }
 

@@ -1866,7 +1866,9 @@ test "BioEmu2 GPU adalnZeroMapped, gatedAddMapped, and gatherColsMasked match CP
     cb.commit();
     try cb.wait(&eng.diag);
 
+    const xs_out = x_buf.slice(f32);
     const ys = y_buf.slice(f32);
+    const cs_out = cond_buf.slice(f32);
     for (0..rows) |r| {
         const m = r % cond_rows;
         var orig: [dim]f32 = undefined;
@@ -1883,12 +1885,12 @@ test "BioEmu2 GPU adalnZeroMapped, gatedAddMapped, and gatherColsMasked match CP
         }
         const inv = 1.0 / @sqrt(v / @as(f32, @floatFromInt(dim)) + ln_eps);
         for (0..dim) |d| {
-            const al = cs[m * stride + d];
-            const be = cs[m * stride + dim + d];
-            const ga = cs[m * stride + 2 * dim + d];
+            const al = cs_out[m * stride + d];
+            const be = cs_out[m * stride + dim + d];
+            const ga = cs_out[m * stride + 2 * dim + d];
             const exp_y = (orig[d] - mean) * inv * (1.0 + al) + be;
             try std.testing.expectApproxEqAbs(exp_y, ys[r * dim + d], 1e-5);
-            try std.testing.expectApproxEqAbs(orig[d] + ga * exp_y, xs[r * dim + d], 1e-5);
+            try std.testing.expectApproxEqAbs(orig[d] + ga * exp_y, xs_out[r * dim + d], 1e-5);
         }
     }
 }
