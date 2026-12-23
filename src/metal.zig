@@ -119,7 +119,11 @@ pub const AutoreleasePool = struct {
     }
 };
 
+var next_cuda_buf_id: std.atomic.Value(u64) = .init(1);
+
 pub const CudaBuf = struct {
+    id: u64,
+    version: u64 = 1,
     dev_ptr: u64,
     host_ptr: ?[*]align(64) u8 = null,
     len: usize,
@@ -142,6 +146,7 @@ pub const Buffer = struct {
     pub fn deinit(self: Buffer) void {
         if (self.is_sub) return;
         if (self.cuda_buf) |cb| {
+            if (cb.dev.scratch_bf16_src_id == cb.id) cb.dev.invalidateScratchBf16();
             cb.dev.freeDevice(cb.dev_ptr, cb.len);
             if (cb.host_ptr) |hp| {
                 std.heap.smp_allocator.free(hp[0..cb.len]);
@@ -194,6 +199,7 @@ pub const Buffer = struct {
         }
         cb.dev_dirty = false;
         cb.host_dirty = true;
+        cb.version +%= 1;
         return cb.host_ptr.? + self.base_off;
     }
 
@@ -205,10 +211,11 @@ pub const Buffer = struct {
         if (cb.host_dirty) {
             if (cb.host_ptr) |hp| {
                 var diag: Diag = .{};
-                cb.dev.uploadSync(cb.dev_ptr, hp, cb.len, &diag) catch {
+                cb.dev.uploadWeightSync(cb.dev_ptr, hp, cb.len, &diag) catch {
                     std.debug.print("CUDA freezeWeight upload failed: {s}\n", .{diag.message()});
                     @panic("CUDA freezeWeight upload failed");
                 };
+                cb.version +%= 1;
             }
         }
         if (cb.host_ptr) |hp| {
@@ -245,10 +252,12 @@ pub const Buffer = struct {
             }
             cb.host_dirty = false;
             cb.is_zeroed = false;
+            cb.version +%= 1;
         }
         if (mark_dirty and !cb.read_only) {
             cb.dev_dirty = true;
             cb.is_zeroed = false;
+            cb.version +%= 1;
         }
         return cb.dev_ptr + self.base_off + offset;
     }
@@ -460,7 +469,7 @@ pub const Device = struct {
                 diag.set("out of memory allocating CudaBuf", .{});
                 return error.GpuOutOfMemory;
             };
-            cb.* = .{ .dev_ptr = dev_ptr, .host_ptr = null, .len = n, .host_dirty = false, .dev_dirty = false, .is_zeroed = false, .read_only = false, .dev = cdev };
+            cb.* = .{ .id = next_cuda_buf_id.fetchAdd(1, .monotonic), .dev_ptr = dev_ptr, .host_ptr = null, .len = n, .host_dirty = false, .dev_dirty = false, .is_zeroed = false, .read_only = false, .dev = cdev };
             return .{ .obj = null, .cuda_buf = cb, .ptr = @ptrFromInt(0x1000), .len = n, .base_off = 0 };
         }
         if (comptime !enabled) return error.MetalUnavailable;
@@ -490,7 +499,7 @@ pub const Device = struct {
                 diag.set("out of memory allocating CudaBuf", .{});
                 return error.GpuOutOfMemory;
             };
-            cb.* = .{ .dev_ptr = dev_ptr, .host_ptr = null, .len = n, .host_dirty = false, .dev_dirty = false, .is_zeroed = true, .read_only = false, .dev = cdev };
+            cb.* = .{ .id = next_cuda_buf_id.fetchAdd(1, .monotonic), .dev_ptr = dev_ptr, .host_ptr = null, .len = n, .host_dirty = false, .dev_dirty = false, .is_zeroed = true, .read_only = false, .dev = cdev };
             return .{ .obj = null, .cuda_buf = cb, .ptr = @ptrFromInt(0x1000), .len = n, .base_off = 0 };
         }
         const b = try self.bufferUninit(len, diag);

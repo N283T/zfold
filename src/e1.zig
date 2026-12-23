@@ -367,7 +367,8 @@ pub const Model = struct {
             try cb.wait(&eng.diag);
 
             if (li + 1 < num_layers) {
-                copyQuerySlice(out, xs, li + 1, query_start, seq_len);
+                // Call `x_buf.slice(f32)` fresh each iteration so discrete-VRAM backends (CUDA) sync after cb.wait().
+                copyQuerySlice(out, x_buf.slice(f32), li + 1, query_start, seq_len);
             } else {
                 copyQuerySlice(out, h_buf.slice(f32), num_layers, query_start, seq_len);
             }

@@ -15,6 +15,7 @@ const st = @import("safetensors.zig");
 pub const shader_source: [:0]const u8 = @embedFile("shaders/ops.metal");
 pub const cuda_shader_source: [:0]const u8 =
     @embedFile("shaders/cuda_common.cu") ++ "\n" ++
+    @embedFile("shaders/cuda_flash.cu") ++ "\n" ++
     @embedFile("shaders/cuda_gemm.cu") ++ "\n" ++
     @embedFile("shaders/cuda_core.cu") ++ "\n" ++
     @embedFile("shaders/cuda_models.cu");
@@ -245,6 +246,14 @@ pub const Engine = struct {
     p_af3_atom_window_sdpa: metal.Pipeline = .{},
     p_add_bias_rows: metal.Pipeline = .{},
     p_f32_to_bf16_vec: metal.Pipeline = .{},
+    p_dequant_q8_to_bf16: metal.Pipeline = .{},
+    p_dequant_q4_to_bf16: metal.Pipeline = .{},
+    p_tri_packed_to_ch_bf16: metal.Pipeline = .{},
+    p_tri_split_to_ch_bf16: metal.Pipeline = .{},
+    p_tri_ch_f32_to_row: metal.Pipeline = .{},
+    p_layer_norm_vec: metal.Pipeline = .{},
+    p_rms_norm_vec: metal.Pipeline = .{},
+    p_modulate_ln_vec: metal.Pipeline = .{},
 
     pub fn init() !Engine {
         return initWithOptions(.auto, 0);
@@ -345,6 +354,14 @@ pub const Engine = struct {
             .p_af3_atom_window_sdpa = try dev.pipeline("af3_atom_window_sdpa", &d),
             .p_add_bias_rows = if (is_cuda) try dev.pipeline("add_bias_rows", &d) else .{},
             .p_f32_to_bf16_vec = if (is_cuda) try dev.pipeline("f32_to_bf16_vec", &d) else .{},
+            .p_dequant_q8_to_bf16 = if (is_cuda) try dev.pipeline("dequant_q8_to_bf16", &d) else .{},
+            .p_dequant_q4_to_bf16 = if (is_cuda) try dev.pipeline("dequant_q4_to_bf16", &d) else .{},
+            .p_tri_packed_to_ch_bf16 = if (is_cuda) try dev.pipeline("tri_packed_to_ch_bf16", &d) else .{},
+            .p_tri_split_to_ch_bf16 = if (is_cuda) try dev.pipeline("tri_split_to_ch_bf16", &d) else .{},
+            .p_tri_ch_f32_to_row = if (is_cuda) try dev.pipeline("tri_ch_f32_to_row", &d) else .{},
+            .p_layer_norm_vec = if (is_cuda) try dev.pipeline("layer_norm_vec", &d) else .{},
+            .p_rms_norm_vec = if (is_cuda) try dev.pipeline("rms_norm_vec", &d) else .{},
+            .p_modulate_ln_vec = if (is_cuda) try dev.pipeline("modulate_ln_vec", &d) else .{},
         };
     }
 
@@ -483,6 +500,14 @@ pub const Engine = struct {
         self.p_af3_atom_window_sdpa.deinit();
         self.p_add_bias_rows.deinit();
         self.p_f32_to_bf16_vec.deinit();
+        self.p_dequant_q8_to_bf16.deinit();
+        self.p_dequant_q4_to_bf16.deinit();
+        self.p_tri_packed_to_ch_bf16.deinit();
+        self.p_tri_split_to_ch_bf16.deinit();
+        self.p_tri_ch_f32_to_row.deinit();
+        self.p_layer_norm_vec.deinit();
+        self.p_rms_norm_vec.deinit();
+        self.p_modulate_ln_vec.deinit();
         self.dummy.deinit();
         self.dev.deinit();
     }
@@ -746,7 +771,10 @@ pub const Engine = struct {
             cpu_ops.gemmNT(pool, x, w, bias, y, m, n, k, accumulate);
             return;
         }
-        // CUDA cuBLAS fast path (F32 always; BF16 when M >= 32 for Tensor Core throughput)
+        // CUDA cuBLAS fast path:
+        //   - F32: cuBLAS SGEMM always
+        //   - BF16 (M >= 16): cached BF16 activation conversion + cuBLAS GemmEx (Tensor Cores, FP32 accum)
+        //   - Q8 / Q4 (M >= 16): cached BF16 activation + GPU vectorized dequant to BF16 + cuBLAS GemmEx
         if (self.dev.cuda_dev) |cdev| {
             if (cdev.hasCublas()) {
                 if (w.kind == .f32) {
@@ -754,39 +782,77 @@ pub const Engine = struct {
                     const w_ptr = w.buf.cudaDevicePtr(0, false);
                     const y_ptr = y.cudaDevicePtr(0, true);
                     if (cdev.gemmSgemm(m, n, k, w_ptr, x_ptr, y_ptr, accumulate)) {
-                        if (bias) |b_buf| {
-                            enc.setPipeline(self.p_add_bias_rows);
-                            enc.setBuffer(y, 0, 0);
-                            enc.setBufferRo(b_buf, 0, 1);
-                            enc.setValue(m, 2);
-                            enc.setValue(n, 3);
-                            enc.dispatchThreads(.{ .width = n, .height = m }, .{ .width = @min(n, 32), .height = @min(m, 8) });
-                        }
+                        if (bias) |b_buf| self.launchAddBiasRowsCuda(enc, y, b_buf, m, n);
                         return;
                     }
-                } else if (w.kind == .bf16 and m >= 32) {
+                } else if (m >= 16 and (w.kind == .bf16 or w.kind == .q8 or w.kind == .q4)) {
                     const mk: usize = @as(usize, m) * k;
                     var tmp_diag: metal.Diag = .{};
                     if (cdev.ensureScratchBf16(mk, &tmp_diag)) |x_bf16_ptr| {
                         const x_ptr = x.cudaDevicePtr(0, false);
-                        const w_ptr = w.buf.cudaDevicePtr(0, false);
-                        const y_ptr = y.cudaDevicePtr(0, true);
-                        const mk_u32: u32 = @intCast(mk);
-                        enc.setPipeline(self.p_f32_to_bf16_vec);
-                        @memcpy(cdev.enc.slots[0][0..@sizeOf(u64)], std.mem.asBytes(&x_ptr));
-                        @memcpy(cdev.enc.slots[1][0..@sizeOf(u64)], std.mem.asBytes(&x_bf16_ptr));
-                        enc.setValue(mk_u32, 2);
-                        enc.dispatchThreads(.{ .width = mk_u32 }, .{ .width = @min(mk_u32, 256) });
-                        if (cdev.gemmBf16(m, n, k, w_ptr, x_bf16_ptr, y_ptr, accumulate)) {
-                            if (bias) |b_buf| {
-                                enc.setPipeline(self.p_add_bias_rows);
-                                enc.setBuffer(y, 0, 0);
-                                enc.setBufferRo(b_buf, 0, 1);
-                                enc.setValue(m, 2);
+                        const xcb = x.cuda_buf.?;
+                        const cache_hit = (cdev.scratch_bf16_src_id == xcb.id and
+                            cdev.scratch_bf16_src_ver == xcb.version and
+                            cdev.scratch_bf16_src_off == x.base_off and
+                            cdev.scratch_bf16_src_n == mk);
+                        if (!cache_hit) {
+                            const mk_u32: u32 = @intCast(mk);
+                            const vec_ok = (mk_u32 & 3) == 0 and ((x_ptr | x_bf16_ptr) & 15) == 0;
+                            const n_threads: u32 = if (vec_ok) (mk_u32 >> 2) else mk_u32;
+                            enc.setPipeline(self.p_f32_to_bf16_vec);
+                            @memcpy(cdev.enc.slots[0][0..@sizeOf(u64)], std.mem.asBytes(&x_ptr));
+                            @memcpy(cdev.enc.slots[1][0..@sizeOf(u64)], std.mem.asBytes(&x_bf16_ptr));
+                            enc.setValue(mk_u32, 2);
+                            enc.dispatchThreads(.{ .width = n_threads }, .{ .width = @min(n_threads, 256) });
+                            cdev.scratch_bf16_src_id = xcb.id;
+                            cdev.scratch_bf16_src_ver = xcb.version;
+                            cdev.scratch_bf16_src_off = x.base_off;
+                            cdev.scratch_bf16_src_n = mk;
+                        }
+                        const w_bf16_opt: ?u64 = switch (w.kind) {
+                            .bf16 => w.buf.cudaDevicePtr(0, false),
+                            .q8 => blk: {
+                                const nk: usize = @as(usize, n) * k;
+                                const wp = cdev.ensureScratchWBf16(nk, &tmp_diag) catch break :blk null;
+                                const w_raw_ptr = w.buf.cudaDevicePtr(0, false);
+                                const sc_ptr = w.scales.?.cudaDevicePtr(0, false);
+                                const vec_ok = (k & 3) == 0 and (wp & 7) == 0 and (w_raw_ptr & 3) == 0;
+                                const total_t: usize = if (vec_ok) (@as(usize, n) * (k >> 2)) else nk;
+                                enc.setPipeline(self.p_dequant_q8_to_bf16);
+                                @memcpy(cdev.enc.slots[0][0..@sizeOf(u64)], std.mem.asBytes(&w_raw_ptr));
+                                @memcpy(cdev.enc.slots[1][0..@sizeOf(u64)], std.mem.asBytes(&sc_ptr));
+                                @memcpy(cdev.enc.slots[2][0..@sizeOf(u64)], std.mem.asBytes(&wp));
                                 enc.setValue(n, 3);
-                                enc.dispatchThreads(.{ .width = n, .height = m }, .{ .width = @min(n, 32), .height = @min(m, 8) });
+                                enc.setValue(k, 4);
+                                enc.setValue(w.n_groups, 5);
+                                enc.dispatchThreads(.{ .width = total_t }, .{ .width = @min(total_t, 256) });
+                                break :blk wp;
+                            },
+                            .q4 => blk: {
+                                const nk: usize = @as(usize, n) * k;
+                                const wp = cdev.ensureScratchWBf16(nk, &tmp_diag) catch break :blk null;
+                                const w_raw_ptr = w.buf.cudaDevicePtr(0, false);
+                                const sc_ptr = w.scales.?.cudaDevicePtr(0, false);
+                                const vec_ok = (k & 7) == 0 and (wp & 15) == 0 and (w_raw_ptr & 3) == 0;
+                                const total_t: usize = if (vec_ok) (@as(usize, n) * (k >> 3)) else nk;
+                                enc.setPipeline(self.p_dequant_q4_to_bf16);
+                                @memcpy(cdev.enc.slots[0][0..@sizeOf(u64)], std.mem.asBytes(&w_raw_ptr));
+                                @memcpy(cdev.enc.slots[1][0..@sizeOf(u64)], std.mem.asBytes(&sc_ptr));
+                                @memcpy(cdev.enc.slots[2][0..@sizeOf(u64)], std.mem.asBytes(&wp));
+                                enc.setValue(n, 3);
+                                enc.setValue(k, 4);
+                                enc.setValue(w.n_groups, 5);
+                                enc.dispatchThreads(.{ .width = total_t }, .{ .width = @min(total_t, 256) });
+                                break :blk wp;
+                            },
+                            .f32 => null,
+                        };
+                        if (w_bf16_opt) |w_bf16_ptr| {
+                            const y_ptr = y.cudaDevicePtr(0, true);
+                            if (cdev.gemmBf16(m, n, k, w_bf16_ptr, x_bf16_ptr, y_ptr, accumulate)) {
+                                if (bias) |b_buf| self.launchAddBiasRowsCuda(enc, y, b_buf, m, n);
+                                return;
                             }
-                            return;
                         }
                     } else |_| {}
                 }
@@ -840,6 +906,19 @@ pub const Engine = struct {
         }
     }
 
+    fn launchAddBiasRowsCuda(self: *const Engine, enc: *const metal.Encoder, y: metal.Buffer, b_buf: metal.Buffer, m: u32, n: u32) void {
+        const y_ptr = y.cudaDevicePtr(0, true);
+        const b_ptr = b_buf.cudaDevicePtr(0, false);
+        const vec_ok = (n & 3) == 0 and ((y_ptr | b_ptr) & 15) == 0;
+        const total_t: usize = if (vec_ok) (@as(usize, m) * (n >> 2)) else (@as(usize, m) * n);
+        enc.setPipeline(self.p_add_bias_rows);
+        enc.setBuffer(y, 0, 0);
+        enc.setBufferRo(b_buf, 0, 1);
+        enc.setValue(m, 2);
+        enc.setValue(n, 3);
+        enc.dispatchThreads(.{ .width = total_t }, .{ .width = @min(total_t, 256) });
+    }
+
     fn normThreads(dim: u32) usize {
         if (dim <= 256) return 32;
         return 256;
@@ -851,12 +930,26 @@ pub const Engine = struct {
             cpu_ops.layerNorm(pool, x, w, b, y, rows, dim, eps);
             return;
         }
+        const flags: u32 = (@as(u32, @intFromBool(w != null))) | (@as(u32, @intFromBool(b != null)) << 1);
+        if (self.dev.isCuda() and dim >= 128 and dim <= 512 and (dim & 3) == 0 and
+            (x.base_off & 15) == 0 and (y.base_off & 15) == 0 and
+            (if (w) |wb| (wb.base_off & 15) == 0 else true) and
+            (if (b) |bb| (bb.base_off & 15) == 0 else true))
+        {
+            enc.setPipeline(self.p_layer_norm_vec);
+            enc.setBufferRo(x, 0, 0);
+            enc.setBufferRo(w orelse self.dummy, 0, 1);
+            enc.setBufferRo(b orelse self.dummy, 0, 2);
+            enc.setBuffer(y, 0, 3);
+            enc.setValue(NormParams{ .rows = rows, .dim = dim, .eps = eps, .flags = flags }, 4);
+            enc.dispatchGroups(.{ .width = (rows + 7) / 8 }, .{ .width = 256 });
+            return;
+        }
         enc.setPipeline(self.p_layer_norm);
         enc.setBuffer(x, 0, 0);
         enc.setBuffer(w orelse self.dummy, 0, 1);
         enc.setBuffer(b orelse self.dummy, 0, 2);
         enc.setBuffer(y, 0, 3);
-        const flags: u32 = (@as(u32, @intFromBool(w != null))) | (@as(u32, @intFromBool(b != null)) << 1);
         enc.setValue(NormParams{ .rows = rows, .dim = dim, .eps = eps, .flags = flags }, 4);
         enc.dispatchGroups(.{ .width = rows }, .{ .width = normThreads(dim) });
     }
@@ -867,11 +960,23 @@ pub const Engine = struct {
             cpu_ops.rmsNorm(pool, x, w, y, rows, dim, eps, eps_outside_sqrt);
             return;
         }
+        const flags: u32 = (@as(u32, @intFromBool(w != null))) | (@as(u32, @intFromBool(eps_outside_sqrt)) << 1);
+        if (self.dev.isCuda() and dim >= 128 and dim <= 512 and (dim & 3) == 0 and
+            (x.base_off & 15) == 0 and (y.base_off & 15) == 0 and
+            (if (w) |wb| (wb.base_off & 15) == 0 else true))
+        {
+            enc.setPipeline(self.p_rms_norm_vec);
+            enc.setBufferRo(x, 0, 0);
+            enc.setBufferRo(w orelse self.dummy, 0, 1);
+            enc.setBuffer(y, 0, 2);
+            enc.setValue(NormParams{ .rows = rows, .dim = dim, .eps = eps, .flags = flags }, 3);
+            enc.dispatchGroups(.{ .width = (rows + 7) / 8 }, .{ .width = 256 });
+            return;
+        }
         enc.setPipeline(self.p_rms_norm);
         enc.setBuffer(x, 0, 0);
         enc.setBuffer(w orelse self.dummy, 0, 1);
         enc.setBuffer(y, 0, 2);
-        const flags: u32 = (@as(u32, @intFromBool(w != null))) | (@as(u32, @intFromBool(eps_outside_sqrt)) << 1);
         enc.setValue(NormParams{ .rows = rows, .dim = dim, .eps = eps, .flags = flags }, 3);
         enc.dispatchGroups(.{ .width = rows }, .{ .width = normThreads(dim) });
     }
@@ -880,6 +985,18 @@ pub const Engine = struct {
         if (rows == 0 or dim == 0) return;
         if (self.cpu_pool) |pool| {
             cpu_ops.modulateLN(pool, x, mod, y, rows, dim, eps, shift_off, scale_off);
+            return;
+        }
+        if (self.dev.isCuda() and dim >= 128 and dim <= 512 and (dim & 3) == 0 and
+            (x.base_off & 15) == 0 and (y.base_off & 15) == 0 and (mod.base_off & 15) == 0 and
+            (shift_off & 3) == 0 and (scale_off & 3) == 0)
+        {
+            enc.setPipeline(self.p_modulate_ln_vec);
+            enc.setBufferRo(x, 0, 0);
+            enc.setBufferRo(mod, 0, 1);
+            enc.setBuffer(y, 0, 2);
+            enc.setValue(ModParams{ .rows = rows, .dim = dim, .eps = eps, .shift_off = shift_off, .scale_off = scale_off }, 3);
+            enc.dispatchGroups(.{ .width = (rows + 7) / 8 }, .{ .width = 256 });
             return;
         }
         enc.setPipeline(self.p_modulate_ln);
@@ -1068,7 +1185,11 @@ pub const Engine = struct {
             .n_queries = n_queries,
             .n_keys = n_keys,
         }, 5);
-        enc.dispatchGroups(.{ .width = L, .height = H_q }, .{ .width = 32 });
+        if (self.dev.isCuda() and D <= 128) {
+            enc.dispatchGroups(.{ .width = (L + 63) / 64, .height = H_q }, .{ .width = 128 });
+        } else {
+            enc.dispatchGroups(.{ .width = L, .height = H_q }, .{ .width = 32 });
+        }
     }
 
     pub fn gatherRows(self: *const Engine, enc: *const metal.Encoder, src: metal.Buffer, idx: metal.Buffer, out: metal.Buffer, n_out: u32, dim: u32) void {
@@ -1201,6 +1322,53 @@ pub const Engine = struct {
             cpu_ops.triMulContract(pool, a, b, out, T, C, outgoing);
             return;
         }
+        if (self.dev.cuda_dev) |cdev| {
+            if (T >= 32 and cdev.hasCublasStridedBatched() and cdev.cc_major >= 8) {
+                const Tp = std.mem.alignForward(u32, T, 8);
+                const plane_elems: usize = @as(usize, Tp) * Tp;
+                const plane_bytes: usize = plane_elems * 8; // 2B a_ch + 2B b_ch + 4B o_ch
+                const max_chunk: u32 = @intCast(@max(@as(usize, 1), @min(@as(usize, C), (128 * 1024 * 1024) / plane_bytes)));
+                var tmp_diag: metal.Diag = .{};
+                if (cdev.ensureScratchTri(@as(usize, max_chunk) * plane_bytes, &tmp_diag)) |base_ptr| {
+                    const a_ptr = a.cudaDevicePtr(0, false);
+                    const b_ptr = b.cudaDevicePtr(0, false);
+                    const o_ptr = out.cudaDevicePtr(0, true);
+                    const a_ch_bytes = @as(usize, max_chunk) * plane_elems * 2;
+                    const a_ch_ptr = base_ptr;
+                    const b_ch_ptr = base_ptr + a_ch_bytes;
+                    const o_ch_ptr = base_ptr + 2 * a_ch_bytes;
+                    const stride: i64 = @intCast(plane_elems);
+                    var c_off: u32 = 0;
+                    while (c_off < C) : (c_off += max_chunk) {
+                        const chunk: u32 = @min(max_chunk, C - c_off);
+                        enc.setPipeline(self.p_tri_split_to_ch_bf16);
+                        @memcpy(cdev.enc.slots[0][0..@sizeOf(u64)], std.mem.asBytes(&a_ptr));
+                        @memcpy(cdev.enc.slots[1][0..@sizeOf(u64)], std.mem.asBytes(&b_ptr));
+                        @memcpy(cdev.enc.slots[2][0..@sizeOf(u64)], std.mem.asBytes(&a_ch_ptr));
+                        @memcpy(cdev.enc.slots[3][0..@sizeOf(u64)], std.mem.asBytes(&b_ch_ptr));
+                        enc.setValue(T, 4);
+                        enc.setValue(Tp, 5);
+                        enc.setValue(C, 6);
+                        enc.setValue(c_off, 7);
+                        enc.setValue(chunk, 8);
+                        enc.dispatchGroups(.{ .width = (Tp * Tp + 31) / 32, .height = (chunk + 31) / 32 }, .{ .width = 32, .height = 8 });
+
+                        if (!cdev.gemmBf16StridedBatched(outgoing, !outgoing, Tp, Tp, Tp, b_ch_ptr, stride, a_ch_ptr, stride, o_ch_ptr, stride, chunk)) break;
+
+                        enc.setPipeline(self.p_tri_ch_f32_to_row);
+                        @memcpy(cdev.enc.slots[0][0..@sizeOf(u64)], std.mem.asBytes(&o_ch_ptr));
+                        @memcpy(cdev.enc.slots[1][0..@sizeOf(u64)], std.mem.asBytes(&o_ptr));
+                        enc.setValue(T, 2);
+                        enc.setValue(Tp, 3);
+                        enc.setValue(C, 4);
+                        enc.setValue(c_off, 5);
+                        enc.setValue(chunk, 6);
+                        enc.dispatchGroups(.{ .width = (T * T + 31) / 32, .height = (chunk + 31) / 32 }, .{ .width = 32, .height = 8 });
+                    }
+                    if (c_off >= C) return;
+                } else |_| {}
+            }
+        }
         enc.setPipeline(self.p_tri_mul_contract);
         enc.setBuffer(a, 0, 0);
         enc.setBuffer(b, 0, 1);
@@ -1242,6 +1410,51 @@ pub const Engine = struct {
             cpu_ops.triMulPacked(pool, ab, out, T, C, outgoing);
             return;
         }
+        if (self.dev.cuda_dev) |cdev| {
+            if (T >= 32 and cdev.hasCublasStridedBatched() and cdev.cc_major >= 8) {
+                const Tp = std.mem.alignForward(u32, T, 8);
+                const plane_elems: usize = @as(usize, Tp) * Tp;
+                const plane_bytes: usize = plane_elems * 8;
+                const max_chunk: u32 = @intCast(@max(@as(usize, 1), @min(@as(usize, C), (128 * 1024 * 1024) / plane_bytes)));
+                var tmp_diag: metal.Diag = .{};
+                if (cdev.ensureScratchTri(@as(usize, max_chunk) * plane_bytes, &tmp_diag)) |base_ptr| {
+                    const ab_ptr = ab.cudaDevicePtr(0, false);
+                    const o_ptr = out.cudaDevicePtr(0, true);
+                    const a_ch_bytes = @as(usize, max_chunk) * plane_elems * 2;
+                    const a_ch_ptr = base_ptr;
+                    const b_ch_ptr = base_ptr + a_ch_bytes;
+                    const o_ch_ptr = base_ptr + 2 * a_ch_bytes;
+                    const stride: i64 = @intCast(plane_elems);
+                    var c_off: u32 = 0;
+                    while (c_off < C) : (c_off += max_chunk) {
+                        const chunk: u32 = @min(max_chunk, C - c_off);
+                        enc.setPipeline(self.p_tri_packed_to_ch_bf16);
+                        @memcpy(cdev.enc.slots[0][0..@sizeOf(u64)], std.mem.asBytes(&ab_ptr));
+                        @memcpy(cdev.enc.slots[1][0..@sizeOf(u64)], std.mem.asBytes(&a_ch_ptr));
+                        @memcpy(cdev.enc.slots[2][0..@sizeOf(u64)], std.mem.asBytes(&b_ch_ptr));
+                        enc.setValue(T, 3);
+                        enc.setValue(Tp, 4);
+                        enc.setValue(C, 5);
+                        enc.setValue(c_off, 6);
+                        enc.setValue(chunk, 7);
+                        enc.dispatchGroups(.{ .width = (Tp * Tp + 31) / 32, .height = (chunk + 31) / 32 }, .{ .width = 32, .height = 8 });
+
+                        if (!cdev.gemmBf16StridedBatched(outgoing, !outgoing, Tp, Tp, Tp, b_ch_ptr, stride, a_ch_ptr, stride, o_ch_ptr, stride, chunk)) break;
+
+                        enc.setPipeline(self.p_tri_ch_f32_to_row);
+                        @memcpy(cdev.enc.slots[0][0..@sizeOf(u64)], std.mem.asBytes(&o_ch_ptr));
+                        @memcpy(cdev.enc.slots[1][0..@sizeOf(u64)], std.mem.asBytes(&o_ptr));
+                        enc.setValue(T, 2);
+                        enc.setValue(Tp, 3);
+                        enc.setValue(C, 4);
+                        enc.setValue(c_off, 5);
+                        enc.setValue(chunk, 6);
+                        enc.dispatchGroups(.{ .width = (T * T + 31) / 32, .height = (chunk + 31) / 32 }, .{ .width = 32, .height = 8 });
+                    }
+                    if (c_off >= C) return;
+                } else |_| {}
+            }
+        }
         enc.setPipeline(self.p_tri_mul_packed);
         enc.setBuffer(ab, 0, 0);
         enc.setBuffer(out, 0, 1);
@@ -1268,7 +1481,11 @@ pub const Engine = struct {
         const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(D)));
         enc.setValue(TriAttnParams{ .T = T, .H = H, .D = D, .scale = scale, .starting = @intFromBool(starting), .has_mask = @intFromBool(pair_mask != null) }, 6);
         enc.setBuffer(pair_mask orelse self.dummy, 0, 7);
-        enc.dispatchGroups(.{ .width = (T + 31) / 32, .height = T, .depth = H }, .{ .width = 128 });
+        if (self.dev.isCuda() and D <= 64) {
+            enc.dispatchGroups(.{ .width = (T + 63) / 64, .height = T, .depth = H }, .{ .width = 128 });
+        } else {
+            enc.dispatchGroups(.{ .width = (T + 31) / 32, .height = T, .depth = H }, .{ .width = 128 });
+        }
     }
 
     pub fn pairSoftmaxJ(self: *const Engine, enc: *const metal.Encoder, b: metal.Buffer, T: u32, H: u32) void {
@@ -1351,7 +1568,11 @@ pub const Engine = struct {
         enc.setBuffer(out, 0, 5);
         const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(D)));
         enc.setValue(SdpaBiasGatedParams{ .T = T, .H = H, .D = D, .scale = scale, .bias_stride = bias_stride, .bias_off = bias_off }, 6);
-        enc.dispatchGroups(.{ .width = (T + 31) / 32, .height = H }, .{ .width = 128 });
+        if (self.dev.isCuda() and D <= 64) {
+            enc.dispatchGroups(.{ .width = (T + 31) / 32, .height = H }, .{ .width = 64 });
+        } else {
+            enc.dispatchGroups(.{ .width = (T + 31) / 32, .height = H }, .{ .width = 128 });
+        }
     }
 
     pub fn atomPairInit(self: *const Engine, enc: *const metal.Encoder, ref_pos: metal.Buffer, atom_mask: metal.Buffer, atom_uid: metal.Buffer, w_pos: metal.Buffer, w_dist: metal.Buffer, w_mask: metal.Buffer, out_p: metal.Buffer, N_pad: u32, atom_z: u32) void {
@@ -1438,7 +1659,8 @@ pub const Engine = struct {
         enc.setBuffer(out, 0, 7);
         const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(D)));
         enc.setValue(AtomWindowSdpaParams{ .N_pad = N_pad, .H = H, .D = D, .scale = scale, .bias_stride = bias_stride, .bias_off = bias_off }, 8);
-        enc.dispatchGroups(.{ .width = (N_pad + 31) / 32, .height = H }, .{ .width = 128 });
+        const tw: usize = if (self.dev.isCuda() and D <= 32) 64 else 128;
+        enc.dispatchGroups(.{ .width = (N_pad + 31) / 32, .height = H }, .{ .width = tw });
     }
 
     pub fn chaiOpm8Head(self: *const Engine, enc: *const metal.Encoder, a: metal.Buffer, b: metal.Buffer, out: metal.Buffer, S: u32, T: u32) void {
@@ -1520,7 +1742,8 @@ pub const Engine = struct {
         enc.setBuffer(out, 0, 6);
         const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(D)));
         enc.setValue(AtomWindowSdpaParams{ .N_pad = N_pad, .H = H, .D = D, .scale = scale, .bias_stride = bias_stride, .bias_off = bias_off }, 7);
-        enc.dispatchGroups(.{ .width = (N_pad + 31) / 32, .height = H }, .{ .width = 128 });
+        const tw: usize = if (self.dev.isCuda() and D <= 32) 64 else 128;
+        enc.dispatchGroups(.{ .width = (N_pad + 31) / 32, .height = H }, .{ .width = tw });
     }
 
     pub fn pairOuterAddPair(self: *const Engine, enc: *const metal.Encoder, z: metal.Buffer, a: metal.Buffer, b: metal.Buffer, T: u32, C: u32) void {
@@ -1681,7 +1904,11 @@ pub const Engine = struct {
         enc.setBuffer(mask, 0, 5);
         enc.setBuffer(o, 0, 6);
         enc.setValue(Af2MsaAttnParams{ .S = S, .L = L, .H = H, .D = D, .scale = 1.0 / @sqrt(@as(f32, @floatFromInt(D))) }, 7);
-        enc.dispatchGroups(.{ .width = (L + 31) / 32, .height = S, .depth = H }, .{ .width = 128 });
+        if (self.dev.isCuda() and D <= 64) {
+            enc.dispatchGroups(.{ .width = (L + 63) / 64, .height = S, .depth = H }, .{ .width = 128 });
+        } else {
+            enc.dispatchGroups(.{ .width = (L + 31) / 32, .height = S, .depth = H }, .{ .width = 128 });
+        }
     }
 
     pub fn af2MsaColAttn(self: *const Engine, enc: *const metal.Encoder, q: metal.Buffer, k: metal.Buffer, v: metal.Buffer, g: metal.Buffer, mask: metal.Buffer, o: metal.Buffer, S: u32, L: u32, H: u32, D: u32) void {
@@ -1697,7 +1924,11 @@ pub const Engine = struct {
         enc.setBuffer(mask, 0, 4);
         enc.setBuffer(o, 0, 5);
         enc.setValue(Af2MsaAttnParams{ .S = S, .L = L, .H = H, .D = D, .scale = 1.0 / @sqrt(@as(f32, @floatFromInt(D))) }, 6);
-        enc.dispatchGroups(.{ .width = (S + 31) / 32, .height = L, .depth = H }, .{ .width = 128 });
+        if (self.dev.isCuda() and D <= 64) {
+            enc.dispatchGroups(.{ .width = (S + 63) / 64, .height = L, .depth = H }, .{ .width = 128 });
+        } else {
+            enc.dispatchGroups(.{ .width = (S + 31) / 32, .height = L, .depth = H }, .{ .width = 128 });
+        }
     }
 
     pub fn af2MaskedColMean(self: *const Engine, enc: *const metal.Encoder, x: metal.Buffer, mask: metal.Buffer, y: metal.Buffer, S: u32, L: u32, C: u32) void {
@@ -1949,7 +2180,8 @@ pub const Engine = struct {
         enc.setBuffer(out, 0, 6);
         const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(D)));
         enc.setValue(Af3AtomWindowSdpaParams{ .N_pad = N_pad, .N_real = N_real, .H = H, .D = D, .scale = scale, .bias_stride = bias_stride, .bias_off = bias_off }, 7);
-        enc.dispatchGroups(.{ .width = (N_pad + 31) / 32, .height = H }, .{ .width = 128 });
+        const tw: usize = if (self.dev.isCuda() and D <= 32) 64 else 128;
+        enc.dispatchGroups(.{ .width = (N_pad + 31) / 32, .height = H }, .{ .width = tw });
     }
 
     pub fn ef2PlddtAtom(self: *const Engine, enc: *const metal.Encoder, single_ln: metal.Buffer, atom_to_token: metal.Buffer, atom_slot: metal.Buffer, plddt_w: metal.Buffer, out_plddt: metal.Buffer, A: u32, D: u32, n_bins: u32) void {
@@ -2081,7 +2313,7 @@ fn runKernelParitySuite(eng: *Engine) !void {
             for (0..D) |d| {
                 var acc: f32 = 0.0;
                 for (0..L) |k| acc += (scores[k] / sum_e) * vs[(k * H + h) * D + d];
-                try std.testing.expectApproxEqAbs(acc, os[(l * H + h) * D + d], 1e-4);
+                try std.testing.expectApproxEqAbs(acc, os[(l * H + h) * D + d], @as(f32, if (eng.dev.isCuda()) 4e-3 else 1e-4));
             }
         }
     }
@@ -2216,7 +2448,7 @@ fn runKernelParitySuite(eng: *Engine) !void {
                 for (0..D2) |d| {
                     var acc: f32 = 0;
                     for (klo..khi) |k| acc += (scores[k] / sum_e) * vs2[(k * H2 + h) * D2 + d];
-                    try std.testing.expectApproxEqAbs(acc, os2[(l * H2 + h) * D2 + d], 1e-4);
+                    try std.testing.expectApproxEqAbs(acc, os2[(l * H2 + h) * D2 + d], @as(f32, if (eng.dev.isCuda()) 4e-3 else 1e-4));
                 }
             }
         }
@@ -2336,7 +2568,7 @@ fn runKernelParitySuite(eng: *Engine) !void {
                         for (0..T) |k| if (valid_k[k]) {
                             acc += (scores[k] / sum_e) * vs3[(k * H3 + h) * D3 + d];
                         };
-                        try std.testing.expectApproxEqAbs(acc, got[(l * H3 + h) * D3 + d], 1e-4);
+                        try std.testing.expectApproxEqAbs(acc, got[(l * H3 + h) * D3 + d], @as(f32, if (eng.dev.isCuda()) 4e-3 else 1e-4));
                     }
                 }
             }
@@ -2510,7 +2742,7 @@ fn runKernelParitySuite(eng: *Engine) !void {
                                 acc += (scores[kk] / se) * vts[kvb + d];
                             }
                             const gv = 1.0 / (1.0 + @exp(-gts[qb + d]));
-                            try std.testing.expectApproxEqAbs(gv * acc, got[qb + d], 1e-4);
+                            try std.testing.expectApproxEqAbs(gv * acc, got[qb + d], @as(f32, if (eng.dev.isCuda()) 4e-3 else 1e-4));
                         }
                     }
                 }
@@ -2561,7 +2793,7 @@ fn runKernelParitySuite(eng: *Engine) !void {
                         for (0..T) |j| acc += (w_row[j] / se) * pvs[((s * T + j) * H_pwa + h) * D_pwa + d];
                         const idx = ((s * T + i) * H_pwa + h) * D_pwa + d;
                         const gv = 1.0 / (1.0 + @exp(-pgs[idx]));
-                        try std.testing.expectApproxEqAbs(gv * acc, pos_p[idx], 1e-4);
+                        try std.testing.expectApproxEqAbs(gv * acc, pos_p[idx], @as(f32, if (eng.dev.isCuda()) 4e-3 else 1e-4));
                     }
                 }
             }
@@ -2606,7 +2838,7 @@ fn runKernelParitySuite(eng: *Engine) !void {
                         acc += (scores[t] / se) * avs[kvb + d];
                     };
                     const gv = 1.0 / (1.0 + @exp(-ags[qb + d]));
-                    try std.testing.expectApproxEqAbs(gv * acc, aos[qb + d], 1e-4);
+                    try std.testing.expectApproxEqAbs(gv * acc, aos[qb + d], @as(f32, if (eng.dev.isCuda()) 4e-3 else 1e-4));
                 }
             }
         }
@@ -2792,7 +3024,7 @@ fn runKernelParitySuite(eng: *Engine) !void {
                         var acc: f32 = 0;
                         for (0..L_a) |k| acc += (rsc[k] / rse) * vms[((s * L_a + k) * H_a + h) * D_a + d];
                         const gv = 1.0 / (1.0 + @exp(-gms[qb + d]));
-                        try std.testing.expectApproxEqAbs(gv * acc, orows[qb + d], 1e-4);
+                        try std.testing.expectApproxEqAbs(gv * acc, orows[qb + d], @as(f32, if (eng.dev.isCuda()) 4e-3 else 1e-4));
                     }
                     // Col attn
                     var csc: [S_a]f32 = undefined;
@@ -2813,7 +3045,7 @@ fn runKernelParitySuite(eng: *Engine) !void {
                         var acc: f32 = 0;
                         for (0..S_a) |k| acc += (csc[k] / cse) * vms[((k * L_a + i) * H_a + h) * D_a + d];
                         const gv = 1.0 / (1.0 + @exp(-gms[qb + d]));
-                        try std.testing.expectApproxEqAbs(gv * acc, ocols[qb + d], 1e-4);
+                        try std.testing.expectApproxEqAbs(gv * acc, ocols[qb + d], @as(f32, if (eng.dev.isCuda()) 4e-3 else 1e-4));
                     }
                 }
             }
@@ -2907,7 +3139,7 @@ fn runKernelParitySuite(eng: *Engine) !void {
                                 acc += (scs[kk] / se) * v64s[kvb + d];
                             }
                             const gv = 1.0 / (1.0 + @exp(-g64s[qb + d]));
-                            try std.testing.expectApproxEqAbs(gv * acc, got[qb + d], 1e-4);
+                            try std.testing.expectApproxEqAbs(gv * acc, got[qb + d], @as(f32, if (eng.dev.isCuda()) 4e-3 else 1e-4));
                         }
                     }
                 }
@@ -2942,7 +3174,7 @@ fn runKernelParitySuite(eng: *Engine) !void {
                     var acc: f32 = 0;
                     for (0..T_48) |kk| acc += (scs[kk] / se) * v48s[(kk * H_48 + h) * D_48 + d];
                     const gv = 1.0 / (1.0 + @exp(-g48s[qb + d]));
-                    try std.testing.expectApproxEqAbs(gv * acc, o48s[qb + d], 1e-4);
+                    try std.testing.expectApproxEqAbs(gv * acc, o48s[qb + d], @as(f32, if (eng.dev.isCuda()) 4e-3 else 1e-4));
                 }
             }
         }
@@ -3305,7 +3537,7 @@ test "CUDA all-model kernel parity vs CPU" {
         enc.end();
         cb.commit();
         try cb.wait(&gpu_eng.diag);
-        try check("af2MsaRowAttn", og.slice(f32)[0 .. S * L * H * D], oc.slice(f32)[0 .. S * L * H * D], 1e-4);
+        try check("af2MsaRowAttn", og.slice(f32)[0 .. S * L * H * D], oc.slice(f32)[0 .. S * L * H * D], 4e-3);
         try check("af2OpmRaw", opmg.slice(f32)[0 .. L * L * C * C], opmc.slice(f32)[0 .. L * L * C * C], 1e-4);
         try check("af2DivAddPair", zg.slice(f32)[0 .. L * L * C * C], zc.slice(f32)[0 .. L * L * C * C], 1e-4);
 
@@ -3320,7 +3552,7 @@ test "CUDA all-model kernel parity vs CPU" {
         enc2.end();
         cb2.commit();
         try cb2.wait(&gpu_eng.diag);
-        try check("af2MsaColAttn", og2.slice(f32)[0 .. S * L * H * D], oc2.slice(f32)[0 .. S * L * H * D], 1e-4);
+        try check("af2MsaColAttn", og2.slice(f32)[0 .. S * L * H * D], oc2.slice(f32)[0 .. S * L * H * D], 4e-3);
     }
 
     // 3. ESMFold2: gelu, ef2PairJoin, ef2SwaQkNormRope, ef2SwaAttn, ef2RowAttnPool
@@ -3458,7 +3690,7 @@ test "CUDA all-model kernel parity vs CPU" {
         cb.commit();
         try cb.wait(&gpu_eng.diag);
         try check("chaiOpm8Head", og.slice(f32)[0 .. T * T * 512], oc.slice(f32)[0 .. T * T * 512], 1e-4);
-        try check("af3AtomWindowSdpa", oag.slice(f32)[0 .. N_pad * H_a * D_a], oac.slice(f32)[0 .. N_pad * H_a * D_a], 1e-4);
+        try check("af3AtomWindowSdpa", oag.slice(f32)[0 .. N_pad * H_a * D_a], oac.slice(f32)[0 .. N_pad * H_a * D_a], 4e-3);
 
         const pm_g = try gpu_eng.allocF32(T * T);
         defer pm_g.deinit();
@@ -3492,6 +3724,457 @@ test "CUDA all-model kernel parity vs CPU" {
         enc2.end();
         cb2.commit();
         try cb2.wait(&gpu_eng.diag);
-        try check("triAttnMasked(start)", to_g.slice(f32)[0 .. T * T * H_a * D_a], to_c.slice(f32)[0 .. T * T * H_a * D_a], 1e-4);
+        try check("triAttnMasked(start)", to_g.slice(f32)[0 .. T * T * H_a * D_a], to_c.slice(f32)[0 .. T * T * H_a * D_a], 4e-3);
+    }
+}
+
+test "CUDA Tensor Core FlashAttention-2, batched TriMul, vec norms, and BF16 cache parity vs CPU" {
+    var gpu_eng = Engine.initWithOptions(.cuda, 0) catch |err| {
+        if (err == error.CudaUnavailable) return error.SkipZigTest;
+        return err;
+    };
+    defer gpu_eng.deinit();
+    var cpu_eng = try Engine.initWithOptions(.cpu, 4);
+    defer cpu_eng.deinit();
+    const cenc: metal.Encoder = .{};
+
+    var prng = std.Random.DefaultPrng.init(0xFA20_1200);
+    const rng = prng.random();
+    const fillF32 = struct {
+        fn run(r: std.Random, b: metal.Buffer, scale: f32) void {
+            for (b.slice(f32)) |*v| v.* = (r.float(f32) - 0.5) * 2.0 * scale;
+        }
+    }.run;
+    const checkFiniteTol = struct {
+        fn run(name: []const u8, a: []const f32, b: []const f32, tol: f32) !void {
+            var max_e: f32 = 0.0;
+            var max_i: usize = 0;
+            for (a, b, 0..) |x, y, i| {
+                if (!std.math.isFinite(x)) {
+                    std.debug.print("Non-finite CUDA value in {s}[{d}]: {d}\n", .{ name, i, x });
+                    return error.TestExpectedEqual;
+                }
+                const e = @abs(x - y);
+                if (e > max_e) {
+                    max_e = e;
+                    max_i = i;
+                }
+            }
+            if (max_e > tol) {
+                std.debug.print("CUDA/CPU mismatch in {s}[{d}]: gpu={d} cpu={d} max_err={e} (tol={e})\n", .{ name, max_i, a[max_i], b[max_i], max_e, tol });
+                return error.TestExpectedEqual;
+            }
+        }
+    }.run;
+
+    // 1. triAttn & triAttnMasked across D = 16, 32, 48, 64 and T = 17, 65 (with all-masked row!)
+    for ([_]u32{ 17, 65 }) |T| {
+        for ([_]u32{ 16, 32, 48, 64 }) |D| {
+            const H: u32 = 2;
+            const TT: usize = @as(usize, T) * T;
+            const n_q: usize = TT * H * D;
+            const n_b: usize = TT * H;
+            const qg = try gpu_eng.allocF32(n_q);
+            defer qg.deinit();
+            const qc = try cpu_eng.allocF32(n_q);
+            defer qc.deinit();
+            const kg = try gpu_eng.allocF32(n_q);
+            defer kg.deinit();
+            const kc = try cpu_eng.allocF32(n_q);
+            defer kc.deinit();
+            const vg = try gpu_eng.allocF32(n_q);
+            defer vg.deinit();
+            const vc = try cpu_eng.allocF32(n_q);
+            defer vc.deinit();
+            const gg = try gpu_eng.allocF32(n_q);
+            defer gg.deinit();
+            const gc = try cpu_eng.allocF32(n_q);
+            defer gc.deinit();
+            const bg = try gpu_eng.allocF32(n_b);
+            defer bg.deinit();
+            const bc = try cpu_eng.allocF32(n_b);
+            defer bc.deinit();
+            const mg = try gpu_eng.allocF32(TT);
+            defer mg.deinit();
+            const mc = try cpu_eng.allocF32(TT);
+            defer mc.deinit();
+            const og = try gpu_eng.allocF32(n_q);
+            defer og.deinit();
+            const oc = try cpu_eng.allocF32(n_q);
+            defer oc.deinit();
+
+            fillF32(rng, qg, 0.8);
+            @memcpy(qc.slice(f32), qg.slice(f32));
+            fillF32(rng, kg, 0.8);
+            @memcpy(kc.slice(f32), kg.slice(f32));
+            fillF32(rng, vg, 0.8);
+            @memcpy(vc.slice(f32), vg.slice(f32));
+            fillF32(rng, gg, 1.0);
+            @memcpy(gc.slice(f32), gg.slice(f32));
+            fillF32(rng, bg, 0.5);
+            @memcpy(bc.slice(f32), bg.slice(f32));
+            for (0..T) |i| {
+                for (0..T) |j| {
+                    // Force row 0 & col 0 all-masked to verify zero NaNs on -inf rows!
+                    const mval: f32 = if (i == 0 or j == 0 or ((i * 7 + j * 13) % 5 == 0)) 0.0 else 1.0;
+                    mg.slice(f32)[i * T + j] = mval;
+                    mc.slice(f32)[i * T + j] = mval;
+                }
+            }
+            for ([_]bool{ true, false }) |starting| {
+                for ([_]bool{ false, true }) |masked| {
+                    const cb = try gpu_eng.dev.commandBuffer(&gpu_eng.diag);
+                    const enc = try cb.encoder(&gpu_eng.diag);
+                    gpu_eng.triAttnMasked(&enc, qg, kg, vg, gg, bg, if (masked) mg else null, og, T, H, D, starting);
+                    enc.end();
+                    cb.commit();
+                    try cb.wait(&gpu_eng.diag);
+                    cpu_eng.triAttnMasked(&cenc, qc, kc, vc, gc, bc, if (masked) mc else null, oc, T, H, D, starting);
+                    if (masked) {
+                        // On all-masked rows (i==0 when starting, j==0 when ending), CUDA true -inf masking produces exact 0.0
+                        // (finite, zero NaNs), whereas CPU adds -1e9 and averages uniformly.
+                        const hd_u: usize = @as(usize, H) * D;
+                        const go = og.slice(f32)[0..n_q];
+                        const co = oc.slice(f32)[0..n_q];
+                        var max_e: f32 = 0.0;
+                        for (0..T) |ri| {
+                            for (0..T) |rj| {
+                                const all_masked = if (starting) (ri == 0) else (rj == 0);
+                                const base = (ri * T + rj) * hd_u;
+                                for (0..hd_u) |c| {
+                                    const x = go[base + c];
+                                    try std.testing.expect(std.math.isFinite(x));
+                                    if (all_masked) {
+                                        try std.testing.expectEqual(@as(f32, 0.0), x);
+                                    } else {
+                                        max_e = @max(max_e, @abs(x - co[base + c]));
+                                    }
+                                }
+                            }
+                        }
+                        if (max_e > 6e-3) {
+                            std.debug.print("CUDA/CPU mismatch in triAttnMasked T={d} D={d} start={}: max_err={e}\n", .{ T, D, starting, max_e });
+                            return error.TestExpectedEqual;
+                        }
+                    } else {
+                        try checkFiniteTol("triAttnMasked", og.slice(f32)[0..n_q], oc.slice(f32)[0..n_q], 6e-3);
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. sdpaPairBiasGated across D = 24, 32, 48, 64 and T = 35, 73
+    for ([_]u32{ 35, 73 }) |T| {
+        for ([_]u32{ 24, 32, 48, 64 }) |D| {
+            const H: u32 = 4;
+            const n_q: usize = @as(usize, T) * H * D;
+            const n_b: usize = @as(usize, T) * T * H;
+            const qg = try gpu_eng.allocF32(n_q);
+            defer qg.deinit();
+            const qc = try cpu_eng.allocF32(n_q);
+            defer qc.deinit();
+            const kg = try gpu_eng.allocF32(n_q);
+            defer kg.deinit();
+            const kc = try cpu_eng.allocF32(n_q);
+            defer kc.deinit();
+            const vg = try gpu_eng.allocF32(n_q);
+            defer vg.deinit();
+            const vc = try cpu_eng.allocF32(n_q);
+            defer vc.deinit();
+            const gg = try gpu_eng.allocF32(n_q);
+            defer gg.deinit();
+            const gc = try cpu_eng.allocF32(n_q);
+            defer gc.deinit();
+            const bg = try gpu_eng.allocF32(n_b);
+            defer bg.deinit();
+            const bc = try cpu_eng.allocF32(n_b);
+            defer bc.deinit();
+            const og = try gpu_eng.allocF32(n_q);
+            defer og.deinit();
+            const oc = try cpu_eng.allocF32(n_q);
+            defer oc.deinit();
+            fillF32(rng, qg, 0.8);
+            @memcpy(qc.slice(f32), qg.slice(f32));
+            fillF32(rng, kg, 0.8);
+            @memcpy(kc.slice(f32), kg.slice(f32));
+            fillF32(rng, vg, 0.8);
+            @memcpy(vc.slice(f32), vg.slice(f32));
+            fillF32(rng, gg, 1.0);
+            @memcpy(gc.slice(f32), gg.slice(f32));
+            fillF32(rng, bg, 0.5);
+            @memcpy(bc.slice(f32), bg.slice(f32));
+            const cb = try gpu_eng.dev.commandBuffer(&gpu_eng.diag);
+            const enc = try cb.encoder(&gpu_eng.diag);
+            gpu_eng.sdpaPairBiasGated(&enc, qg, kg, vg, gg, bg, og, T, H, D, H, 0);
+            enc.end();
+            cb.commit();
+            try cb.wait(&gpu_eng.diag);
+            cpu_eng.sdpaPairBiasGated(&cenc, qc, kc, vc, gc, bc, oc, T, H, D, H, 0);
+            try checkFiniteTol("sdpaPairBiasGated", og.slice(f32)[0..n_q], oc.slice(f32)[0..n_q], 6e-3);
+        }
+    }
+
+    // 3. atomWindowSdpa, af3AtomWindowSdpa, chaiAtomWindowSdpa (N_pad=96, N_real=77)
+    {
+        const N_pad: u32 = 96;
+        const N_real: u32 = 77;
+        const H: u32 = 4;
+        const D: u32 = 32;
+        const n_q: usize = @as(usize, N_pad) * H * D;
+        const n_b: usize = @as(usize, N_pad) * 128 * H;
+        const qg = try gpu_eng.allocF32(n_q);
+        defer qg.deinit();
+        const qc = try cpu_eng.allocF32(n_q);
+        defer qc.deinit();
+        const kg = try gpu_eng.allocF32(n_q);
+        defer kg.deinit();
+        const kc = try cpu_eng.allocF32(n_q);
+        defer kc.deinit();
+        const vg = try gpu_eng.allocF32(n_q);
+        defer vg.deinit();
+        const vc = try cpu_eng.allocF32(n_q);
+        defer vc.deinit();
+        const gg = try gpu_eng.allocF32(n_q);
+        defer gg.deinit();
+        const gc = try cpu_eng.allocF32(n_q);
+        defer gc.deinit();
+        const bg = try gpu_eng.allocF32(n_b);
+        defer bg.deinit();
+        const bc = try cpu_eng.allocF32(n_b);
+        defer bc.deinit();
+        const mg = try gpu_eng.allocF32(N_pad);
+        defer mg.deinit();
+        const mc = try cpu_eng.allocF32(N_pad);
+        defer mc.deinit();
+        const uidg = try gpu_eng.allocU32(N_pad);
+        defer uidg.deinit();
+        const uidc = try cpu_eng.allocU32(N_pad);
+        defer uidc.deinit();
+        const og = try gpu_eng.allocF32(n_q);
+        defer og.deinit();
+        const oc = try cpu_eng.allocF32(n_q);
+        defer oc.deinit();
+        fillF32(rng, qg, 0.8);
+        @memcpy(qc.slice(f32), qg.slice(f32));
+        fillF32(rng, kg, 0.8);
+        @memcpy(kc.slice(f32), kg.slice(f32));
+        fillF32(rng, vg, 0.8);
+        @memcpy(vc.slice(f32), vg.slice(f32));
+        fillF32(rng, gg, 1.0);
+        @memcpy(gc.slice(f32), gg.slice(f32));
+        fillF32(rng, bg, 0.5);
+        @memcpy(bc.slice(f32), bg.slice(f32));
+        for (0..N_pad) |i| {
+            const mv: f32 = if (i < N_real) 1.0 else 0.0;
+            mg.slice(f32)[i] = mv;
+            mc.slice(f32)[i] = mv;
+            const u: u32 = @intCast(i / 24);
+            uidg.slice(u32)[i] = u;
+            uidc.slice(u32)[i] = u;
+        }
+        const cb = try gpu_eng.dev.commandBuffer(&gpu_eng.diag);
+        const enc = try cb.encoder(&gpu_eng.diag);
+        gpu_eng.atomWindowSdpa(&enc, qg, kg, vg, gg, bg, mg, og, N_pad, H, D, H, 0);
+        enc.end();
+        cb.commit();
+        try cb.wait(&gpu_eng.diag);
+        cpu_eng.atomWindowSdpa(&cenc, qc, kc, vc, gc, bc, mc, oc, N_pad, H, D, H, 0);
+        try checkFiniteTol("atomWindowSdpa(96)", og.slice(f32)[0..n_q], oc.slice(f32)[0..n_q], 6e-3);
+
+        const cb2 = try gpu_eng.dev.commandBuffer(&gpu_eng.diag);
+        const enc2 = try cb2.encoder(&gpu_eng.diag);
+        gpu_eng.af3AtomWindowSdpa(&enc2, qg, kg, vg, gg, bg, mg, og, N_pad, N_real, H, D, H, 0);
+        enc2.end();
+        cb2.commit();
+        try cb2.wait(&gpu_eng.diag);
+        cpu_eng.af3AtomWindowSdpa(&cenc, qc, kc, vc, gc, bc, mc, oc, N_pad, N_real, H, D, H, 0);
+        try checkFiniteTol("af3AtomWindowSdpa(96)", og.slice(f32)[0..n_q], oc.slice(f32)[0..n_q], 6e-3);
+
+        const cb3 = try gpu_eng.dev.commandBuffer(&gpu_eng.diag);
+        const enc3 = try cb3.encoder(&gpu_eng.diag);
+        gpu_eng.chaiAtomWindowSdpa(&enc3, qg, kg, vg, gg, bg, mg, uidg, og, N_pad, H, D, H, 0);
+        enc3.end();
+        cb3.commit();
+        try cb3.wait(&gpu_eng.diag);
+        cpu_eng.chaiAtomWindowSdpa(&cenc, qc, kc, vc, gc, bc, mc, uidc, oc, N_pad, H, D, H, 0);
+        try checkFiniteTol("chaiAtomWindowSdpa(96)", og.slice(f32)[0..n_q], oc.slice(f32)[0..n_q], 6e-3);
+    }
+
+    // 4. Batched cuBLAS BF16 Tensor Core TriMul (packed & contract, outgoing & incoming, odd & even T)
+    for ([_]u32{ 37, 76 }) |T| {
+        for ([_]u32{ 64, 128 }) |C| {
+            const TT: usize = @as(usize, T) * T;
+            const abg = try gpu_eng.allocF32(TT * 2 * C);
+            defer abg.deinit();
+            const abc = try cpu_eng.allocF32(TT * 2 * C);
+            defer abc.deinit();
+            const ag = try gpu_eng.allocF32(TT * C);
+            defer ag.deinit();
+            const ac = try cpu_eng.allocF32(TT * C);
+            defer ac.deinit();
+            const bg = try gpu_eng.allocF32(TT * C);
+            defer bg.deinit();
+            const bc = try cpu_eng.allocF32(TT * C);
+            defer bc.deinit();
+            const og = try gpu_eng.allocF32(TT * C);
+            defer og.deinit();
+            const oc = try cpu_eng.allocF32(TT * C);
+            defer oc.deinit();
+            fillF32(rng, abg, 0.35);
+            @memcpy(abc.slice(f32), abg.slice(f32));
+            fillF32(rng, ag, 0.35);
+            @memcpy(ac.slice(f32), ag.slice(f32));
+            fillF32(rng, bg, 0.35);
+            @memcpy(bc.slice(f32), bg.slice(f32));
+            for ([_]bool{ true, false }) |outgoing| {
+                const cb = try gpu_eng.dev.commandBuffer(&gpu_eng.diag);
+                const enc = try cb.encoder(&gpu_eng.diag);
+                gpu_eng.triMulPacked(&enc, abg, og, T, C, outgoing);
+                enc.end();
+                cb.commit();
+                try cb.wait(&gpu_eng.diag);
+                cpu_eng.triMulPacked(&cenc, abc, oc, T, C, outgoing);
+                try checkFiniteTol("triMulPacked(batched)", og.slice(f32)[0 .. TT * C], oc.slice(f32)[0 .. TT * C], 2e-2);
+
+                const cb2 = try gpu_eng.dev.commandBuffer(&gpu_eng.diag);
+                const enc2 = try cb2.encoder(&gpu_eng.diag);
+                gpu_eng.triMulContract(&enc2, ag, bg, og, T, C, outgoing);
+                enc2.end();
+                cb2.commit();
+                try cb2.wait(&gpu_eng.diag);
+                cpu_eng.triMulContract(&cenc, ac, bc, oc, T, C, outgoing);
+                try checkFiniteTol("triMulContract(batched)", og.slice(f32)[0 .. TT * C], oc.slice(f32)[0 .. TT * C], 2e-2);
+            }
+        }
+    }
+
+    // 5. Vectorized 8-warp norms (dim = 128, 256, 384, 512)
+    for ([_]u32{ 128, 256, 384, 512 }) |dim| {
+        const rows: u32 = 37;
+        const n: usize = @as(usize, rows) * dim;
+        const xg = try gpu_eng.allocF32(n);
+        defer xg.deinit();
+        const xc = try cpu_eng.allocF32(n);
+        defer xc.deinit();
+        const wg = try gpu_eng.allocF32(dim);
+        defer wg.deinit();
+        const wc = try cpu_eng.allocF32(dim);
+        defer wc.deinit();
+        const bg = try gpu_eng.allocF32(dim);
+        defer bg.deinit();
+        const bc = try cpu_eng.allocF32(dim);
+        defer bc.deinit();
+        const mg = try gpu_eng.allocF32(dim * 2);
+        defer mg.deinit();
+        const mc = try cpu_eng.allocF32(dim * 2);
+        defer mc.deinit();
+        const yg = try gpu_eng.allocF32(n);
+        defer yg.deinit();
+        const yc = try cpu_eng.allocF32(n);
+        defer yc.deinit();
+        fillF32(rng, xg, 1.5);
+        @memcpy(xc.slice(f32), xg.slice(f32));
+        fillF32(rng, wg, 0.8);
+        @memcpy(wc.slice(f32), wg.slice(f32));
+        fillF32(rng, bg, 0.3);
+        @memcpy(bc.slice(f32), bg.slice(f32));
+        fillF32(rng, mg, 0.5);
+        @memcpy(mc.slice(f32), mg.slice(f32));
+
+        const cb = try gpu_eng.dev.commandBuffer(&gpu_eng.diag);
+        const enc = try cb.encoder(&gpu_eng.diag);
+        gpu_eng.layerNorm(&enc, xg, wg, bg, yg, rows, dim, 1e-5);
+        enc.end();
+        cb.commit();
+        try cb.wait(&gpu_eng.diag);
+        cpu_eng.layerNorm(&cenc, xc, wc, bc, yc, rows, dim, 1e-5);
+        try checkFiniteTol("layerNorm_vec", yg.slice(f32)[0..n], yc.slice(f32)[0..n], 1e-4);
+
+        const cb2 = try gpu_eng.dev.commandBuffer(&gpu_eng.diag);
+        const enc2 = try cb2.encoder(&gpu_eng.diag);
+        gpu_eng.rmsNorm(&enc2, xg, wg, yg, rows, dim, 1e-5, true);
+        enc2.end();
+        cb2.commit();
+        try cb2.wait(&gpu_eng.diag);
+        cpu_eng.rmsNorm(&cenc, xc, wc, yc, rows, dim, 1e-5, true);
+        try checkFiniteTol("rmsNorm_vec", yg.slice(f32)[0..n], yc.slice(f32)[0..n], 1e-4);
+
+        const cb3 = try gpu_eng.dev.commandBuffer(&gpu_eng.diag);
+        const enc3 = try cb3.encoder(&gpu_eng.diag);
+        gpu_eng.modulateLN(&enc3, xg, mg, yg, rows, dim, 1e-5, 0, dim);
+        enc3.end();
+        cb3.commit();
+        try cb3.wait(&gpu_eng.diag);
+        cpu_eng.modulateLN(&cenc, xc, mc, yc, rows, dim, 1e-5, 0, dim);
+        try checkFiniteTol("modulateLN_vec", yg.slice(f32)[0..n], yc.slice(f32)[0..n], 1e-4);
+    }
+
+    // 6. Sound BF16 activation cache invalidation test (GPU mutation + host mutation)
+    {
+        const M: u32 = 32;
+        const N: u32 = 64;
+        const K: u32 = 64;
+        const x = try gpu_eng.allocF32(M * K);
+        defer x.deinit();
+        const delta = try gpu_eng.allocF32(M * K);
+        defer delta.deinit();
+        const w_host = try std.testing.allocator.alloc(f32, N * K);
+        defer std.testing.allocator.free(w_host);
+        fillF32(rng, x, 1.0);
+        fillF32(rng, delta, 0.5);
+        for (w_host) |*v| v.* = (rng.float(f32) - 0.5) * 0.4;
+        gpu_eng.quant_mode = .none;
+        const lin = try gpu_eng.createLinearFromF32(w_host, N, K, null, true);
+        defer lin.deinit();
+        const y1 = try gpu_eng.allocF32(M * N);
+        defer y1.deinit();
+        const y2 = try gpu_eng.allocF32(M * N);
+        defer y2.deinit();
+        const y3 = try gpu_eng.allocF32(M * N);
+        defer y3.deinit();
+
+        // Two GEMMs back-to-back (second hits cache), then GPU mutate X, then third GEMM
+        {
+            const cb = try gpu_eng.dev.commandBuffer(&gpu_eng.diag);
+            const enc = try cb.encoder(&gpu_eng.diag);
+            gpu_eng.linear(&enc, x, lin, y1, M);
+            gpu_eng.linear(&enc, x, lin, y2, M);
+            gpu_eng.addScaled(&enc, x, delta, M * K, 1.0);
+            gpu_eng.linear(&enc, x, lin, y3, M);
+            enc.end();
+            cb.commit();
+            try cb.wait(&gpu_eng.diag);
+        }
+        try checkFiniteTol("bf16_cache_hit", y1.slice(f32), y2.slice(f32), 1e-6);
+        var max_diff_gpu: f32 = 0.0;
+        for (y1.slice(f32), y3.slice(f32)) |a, b| max_diff_gpu = @max(max_diff_gpu, @abs(a - b));
+        try std.testing.expect(max_diff_gpu > 0.1);
+
+        // Now verify exact updated result via CPU reference
+        const x_cpu = try cpu_eng.allocF32(M * K);
+        defer x_cpu.deinit();
+        @memcpy(x_cpu.slice(f32), x.slice(f32));
+        cpu_eng.quant_mode = .none;
+        const lin_cpu = try cpu_eng.createLinearFromF32(w_host, N, K, null, false);
+        defer lin_cpu.deinit();
+        const yc = try cpu_eng.allocF32(M * N);
+        defer yc.deinit();
+        cpu_eng.linear(&cenc, x_cpu, lin_cpu, yc, M);
+        try checkFiniteTol("bf16_cache_gpu_mutate", y3.slice(f32), yc.slice(f32), 1e-2);
+
+        // Host mutate X and re-run GEMM
+        for (x.slice(f32)) |*v| v.* = -v.*;
+        @memcpy(x_cpu.slice(f32), x.slice(f32));
+        {
+            const cb = try gpu_eng.dev.commandBuffer(&gpu_eng.diag);
+            const enc = try cb.encoder(&gpu_eng.diag);
+            gpu_eng.linear(&enc, x, lin, y3, M);
+            enc.end();
+            cb.commit();
+            try cb.wait(&gpu_eng.diag);
+        }
+        cpu_eng.linear(&cenc, x_cpu, lin_cpu, yc, M);
+        try checkFiniteTol("bf16_cache_host_mutate", y3.slice(f32), yc.slice(f32), 1e-2);
     }
 }

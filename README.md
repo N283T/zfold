@@ -334,25 +334,56 @@ uv run --with torch --with safetensors --with numpy python3 scripts/quantize_saf
 
 ## NVIDIA CUDA Support (Linux / WSL2, `--device cuda`)
 
-- **Zero compile-time CUDA SDK dependency** (`src/cuda.zig`, `src/shaders/cuda_{common,gemm,core,models}.cu`): loads `libcuda.so.1`, `libnvrtc.so`, and optional `libcublas.so` at runtime via `dlopen`, compiles all 77 kernels to PTX for the detected SM architecture with NVRTC (`~/.cache/zfold/` disk cache), and preloads `libnvrtc-builtins.so` for non-FHS loaders. Linux builds should target `-Dtarget=x86_64-linux-gnu` so system glibc resolves WSL2/CUDA libraries cleanly.
-- **Pure `cuMemAlloc` VRAM + lazy host shadow** (`src/metal.zig`): WSL2 reports `CONCURRENT_MANAGED_ACCESS=0` (measured `cuMemAllocManaged` `37.7 GB/s` vs `cuMemAlloc` `804.2 GB/s`, 21× gap on RTX 5080). Weights call `freezeWeight()` once to live exclusively in VRAM; activations stay in VRAM between kernels and sync lazily on `.slice()`/`.bytes()`.
-- **cuBLAS fast path**: FP32 always uses `cublasSgemm_v2`; BF16 uses `cublasGemmEx` (`CUDA_R_16BF` → FP32 accumulate) for `M >= 32`.
+- **Zero compile-time CUDA SDK dependency** (`src/cuda.zig`, `src/shaders/cuda_{common,flash,gemm,core,models}.cu`): loads `libcuda.so.1`, `libnvrtc.so`, and optional `libcublas.so` at runtime via `dlopen`, compiles all 87 kernels to PTX for the detected SM architecture with NVRTC (`~/.cache/zfold/` disk cache), and preloads `libnvrtc-builtins.so` for non-FHS loaders. Linux builds should target `-Dtarget=x86_64-linux-gnu` so system glibc resolves WSL2/CUDA libraries cleanly.
+- **Pure `cuMemAlloc` VRAM + lazy host shadow** (`src/metal.zig`): WSL2 reports `CONCURRENT_MANAGED_ACCESS=0` (measured `cuMemAllocManaged` `37.7 GB/s` vs `cuMemAlloc` `804.2 GB/s`, 21× gap on RTX 5080). Weights call `freezeWeight()` once via `uploadWeightSync()` to live exclusively in VRAM; activations stay in VRAM between kernels and sync lazily on `.slice()`/`.bytes()` (including re-fetching `x_buf.slice(f32)` inside multi-layer loops in `src/esmc.zig` and `src/e1.zig` so discrete VRAM updates are never shadowed).
+- **Tensor Core FlashAttention-2 (`src/shaders/cuda_flash.cu`)**: zero-header inline PTX (`mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32`, `ldmatrix`, `ex2.approx.ftz.f32`, guarded `-inf` softmax to avoid NaNs on all-masked rows) wired into `tri_attn`, `sdpa_pair_bias_gated`, `atom_window_sdpa`, `sdpa`, `af2_msa_row_attn`, `af2_msa_col_attn`, `chai_atom_window_sdpa`, and `af3_atom_window_sdpa`.
+- **cuBLAS Tensor Core GEMM, batched `TriMul`, & GPU-dequantized Q8/Q4**: FP32 uses `cublasSgemm_v2`; BF16 uses `cublasGemmEx` (`CUBLAS_GEMM_DEFAULT_TENSOR_OP`) for `M >= 16`; `triMulContract` / `triMulPacked` (`T >= 32`) use `cublasGemmStridedBatchedEx` with coalesced 32×32 SMEM tile pack/unpack kernels. Q8/Q4 weights dequantize on GPU (`dequant_q8_to_bf16`, `dequant_q4_to_bf16`) into reusable VRAM scratch buffers for cuBLAS Tensor Core execution, paired with a buffer-`(id, version, off, n)`-keyed BF16 activation cache, 8-warp single-pass `float4` norms (`layer_norm_vec`, `rms_norm_vec`, `modulate_ln_vec`), and `float4` elementwise kernels.
 
-### RTX 5080 CUDA (`sm_120+cuBLAS`, WSL2) vs Apple M5 Ultra Metal vs Ryzen 9 9950X CPU (32T)
+### 1. `nsys profile` — Boltz-2 `L=262` (`r=1, steps=5`, RTX 5080 `sm_120+cuBLAS`)
 
-| Model & Target | **RTX 5080 CUDA** | **M5 Ultra Metal** | **9950X CPU (32T)** | Notes / Caveats |
+| Kernel | Before (BF16) | After (BF16) | Speedup | Optimization |
 |---|---:|---:|---:|---|
-| **AF2** `1UBQ` (BF16) | **`0.76 s`** (`pLDDT=48.98`, `pTM=0.4083`) | `0.47 s` (`48.77`, `0.4073`) | `75.65 s` (`49.12`, `0.4081`) | **100× wall / 129× fold** vs 32T CPU |
-| **OpenFold** `1UBQ` (BF16) | **`0.74 s`** (`pLDDT=75.78`, `pTM=0.5508`) | `0.41 s` (`74.50`, `0.5413`) | — | `176.2 MiB` VRAM |
-| **Boltz-2** `1UBQ` (BF16, 50s) | **`2.37 s`** (`pLDDT=91.39`, `pTM=0.8914`) | `1.62 s` (`91.40`, `0.8927`) | `200.97 s` (`91.45`, `0.8937`) | **85× wall / 142× trunk** vs 32T CPU (`965.6 MiB`) |
-| **Boltz-2** `1UBQ` (Q8, 50s) | `4.63 s` (`pLDDT=91.40`, `pTM=0.8922`) | `1.78 s` (`91.40`, `0.8920`) | — | **44% less VRAM (`543.7 MiB`)**; scalar FP32 Q8 kernel (slower than cuBLAS BF16) |
-| **Boltz-2 + Aspirin + Aff** `1L2Y` | **`2.04 s`** (`dG=-7.68`, `P=0.1905`, `PB 10/10`) | `1.14 s` (`dG=-7.68`, `P=0.1911`, `PB 10/10`) | — | Affinity head `32 ms`, exact `dG` match |
-| **AF3** `1UBQ` (BF16, 50s) | **`1.86 s`** (`pLDDT=89.93`, `pTM=0.8304`) | `1.24 s` (`90.10`, `0.8329`) | — | `701.6 MiB` VRAM |
-| **AF3 + RNA** `1L2Y` (BF16, 50s) | **`2.03 s`** (`pLDDT=93.01`, `ipSAE=0.6050`, `LIS=0.7717`) | `1.02 s` (`92.96`, `0.6060`, `0.7717`) | — | `ΔLIS=0.0000` |
-| **Protenix-2** `1UBQ` (BF16, 50s) | **`2.53 s`** (`pLDDT=68.48`, `pTM=0.6268`) | `1.67 s` (`68.75`, `0.6295`) | — | `885.2 MiB` VRAM |
-| **BioEmu2** `1L2Y` (BF16, 50s) | **`2.17 s`** (`trunk=141 ms`, `diff=1493 ms`) | `1.29 s` (`107 ms`, `1013 ms`) | — | `973.4 MiB` VRAM |
+| `tri_attn` | `4,025.4 ms` (77.2%) | **`291.1 ms`** (27.4%) | **13.8×** | BF16 Tensor Core FA-2 |
+| `sdpa_pair_bias_gated` | `196.5 ms` (3.8%) | **`14.9 ms`** (1.4%) | **13.2×** | BF16 Tensor Core FA-2 |
+| `atom_window_sdpa` | `12.4 ms` (0.2%) | **`1.5 ms`** (0.1%) | **8.1×** | BF16 Tensor Core FA-2 |
+| `tri_mul_packed` | `180.3 ms` (3.5%) | **`76.5 ms`** | **2.4×** | cuBLAS `gemmBf16StridedBatched` |
+| `f32_to_bf16_vec` | `226.4 ms` (4.3%, 6878×) | **`91.2 ms`** (8.6%, 3790×) | **2.5×** | `float4` + versioned BF16 cache |
+| `layer_norm` → `layer_norm_vec` | `106.3 ms` (2.0%) | **`71.4 ms`** | **1.5×** | 8-warp single-pass `float4` |
+| `gemm_q8_nt` → `dequant_q8_to_bf16` | `751.9 ms` (13.7%, Q8) | **`11.4 ms`** (1.1%, Q8) | **66× dequant** | GPU dequant → cuBLAS BF16 Tensor Core |
+| **Total GPU kernel time (BF16)** | **`5,210 ms`** | **`~1,060 ms`** | **4.9×** | Q8 total ≈ BF16 (`1.07 s` vs `1.06 s`) |
 
-*Limitations*: Custom CUDA kernels for `TriAttn` / `AtomWindowSdpa` / `Q8` / `Q4` do not yet use Tensor Core WMMA/MMA (only `cublasGemmEx` BF16 uses Tensor Cores), leaving further optimization headroom. `ESMC-6B` / `Chai-1` weights were not yet synced to WSL2 during this benchmark pass (their model-specific CUDA kernels passed synthetic unit parity against CPU: `39/42` pass, `3` Metal skip).
+### 2. Longer-Sequence `L=262` Before vs After (`3 recycles, 50 steps`, RTX 5080 vs M5 Ultra)
+
+| Model & Precision | RTX 5080 Before | **RTX 5080 After** | Speedup (wall / trunk) | M5 Ultra Metal | Accuracy (After vs Before / Metal) |
+|---|---:|---:|---:|---:|---|
+| **Boltz-2 `L=262` BF16** | `13.41 s` (`trunk 9849 ms, diff 2212 ms`) | **`3.69 s`** (`trunk 2132 ms, diff 652 ms, conf 220 ms`) | **3.6× / 4.6×** | `5.60 s` (`trunk 3692 ms, diff 1525 ms`) | **`1.52× faster than M5 Ultra`**; `pLDDT=38.42 vs 38.35 / 38.28`, `pTM=0.4011 vs 0.3985 / 0.3993` |
+| **Boltz-2 `L=262` Q8** | `15.35 s` (`trunk 10155 ms, diff 2612 ms`) | **`5.49 s`** (`trunk 2160 ms, diff 983 ms, conf 212 ms`) | **2.8× / 4.7×** | — | `543.7 MiB` (-44%), `pLDDT=38.71, pTM=0.4052` (`load 2102 ms`) |
+| **Boltz-2 `L=262` Q4** | `16.45 s` (`trunk 10740 ms, diff 3956 ms`) | **`4.67 s`** (`trunk 2158 ms, diff 873 ms, conf 217 ms`) | **3.5× / 5.0×** | — | `302.5 MiB` (-69%), `pLDDT=34.62, pTM=0.3268` |
+| **AF2 `L=262` BF16** | `8.38 s` (`fold 8125 ms`) | **`2.41 s`** (`fold 2223 ms`) | **3.5× / 3.7×** | — | `176.7 MiB`, `pLDDT=35.07 vs 34.99`, `pTM=0.2766 vs 0.2744` |
+| **AF3 `L=262` BF16** | `10.22 s` (`trunk 7694 ms, diff+conf 2059 ms`) | **`2.93 s`** (`trunk 1730 ms, diff+conf 732 ms`) | **3.5× / 4.4×** | — | `701.6 MiB`, `pLDDT=46.19 vs 46.32`, `pTM=0.3786 vs 0.3807` |
+
+### 3. All 9 Folding Models — Post-Opt RTX 5080 CUDA vs Apple M5 Ultra Metal (`1UBQ` `L=76` / `1L2Y` `L=20`)
+
+| Model & Target | **RTX 5080 CUDA (After)** | **M5 Ultra Metal** | Notes / Parity |
+|---|---|---|---|
+| **ESMFold2** `1UBQ` BF16 (`12,441.3 MiB`) | **`3.88 s`** (`load 3297 ms, trunk 259 ms, diff+conf 182 ms`, `pLDDT=82.08, pTM=0.7689`) | — | Fits in 16 GB VRAM |
+| **ESMFold2** `1UBQ` Q8 (`6,999.9 MiB`) | **`8.13 s`** (`load 7449 ms, trunk 327 ms, diff+conf 200 ms`, `pLDDT=82.14, pTM=0.7697`) | `load 1565 ms, trunk 406 ms, diff+conf 137 ms` (`pLDDT=82.14, pTM=0.7699`) | `ΔpLDDT=0.00, ΔpTM=0.0002`; trunk **1.24× faster** than M5 Ultra |
+| **ESMFold2** `1UBQ` Q4 (`3,890.6 MiB`) | **`5.01 s`** (`load 4384 ms, trunk 302 ms, diff+conf 184 ms`, `pLDDT=79.84, pTM=0.7288`) | `load 1514 ms, trunk 512 ms, diff+conf 122 ms` (`pLDDT=79.93, pTM=0.7298`) | `ΔpLDDT=0.09, ΔpTM=0.0010`; trunk **1.70× faster** than M5 Ultra |
+| **Chai-1** `1UBQ` BF16 (`5,999.7 MiB`, 50s) | **`3.25 s`** (`load 2193 ms, trunk 238 ms, diff+conf 749 ms`, `pLDDT=90.69, pTM=0.9081`) | `2.51 s` (`load 908 ms, trunk 517 ms, diff+conf 1069 ms`, `pLDDT=90.71, pTM=0.9081`) | `ΔpLDDT=0.02, ΔpTM=0.0000`; trunk **2.17× / diff 1.43× faster** |
+| **Chai-1** `1UBQ` Q8 (`3,376.2 MiB`, 50s) | **`6.69 s`** (`load 5673 ms, trunk 295 ms, diff+conf 683 ms`, `pLDDT=90.75, pTM=0.9089`) | `2.56 s` (`load 941 ms, trunk 525 ms, diff+conf 1074 ms`, `pLDDT=90.75, pTM=0.9088`) | `ΔpLDDT=0.00, ΔpTM=0.0001`; compute **1.64× faster** |
+| **Chai-1** `1L2Y + Aspirin` BF16 (50s) | **`3.17 s`** (`trunk 232 ms, diff+conf 684 ms`, `pLDDT=94.17, pTM=0.7418, ipTM=0.5118, PB 10/10`) | — | `min_prot_d=3.32 Å, vol_ov=0.00%` |
+| **SimpleFold2-155M** `1UBQ` Q8 (`7,747.2 MiB`, 50s) | **`8.58 s`** (`E1: 914+57 ms, ESMC-6B: 6614+159 ms, SF2: 298+336 ms`) | `E1: 150+51 ms, ESMC-6B: 1458+211 ms, SF2: 62+378 ms` | `Core(1–70) dRMSD=0.125 Å` (`Full=0.218 Å`); `ESMC-6B` infer **1.33×** / `SF2` sample **1.13×** faster |
+| **AF2** `1UBQ` BF16 (`176.7 MiB`) | **`0.51 s`** (`fold 294 ms`, `pLDDT=49.04, pTM=0.4088`) | `0.47 s` (`48.77, 0.4073`) | Pre-opt `0.76 s` → **1.5× faster** (9950X 32T CPU: `75.65 s`) |
+| **OpenFold** `1UBQ` BF16 (`176.2 MiB`) | **`0.60 s`** (`fold 424 ms`, `pLDDT=75.76, pTM=0.5507`) | `0.41 s` (`74.50, 0.5413`) | Pre-opt `0.74 s` → **1.2× faster** |
+| **Boltz-2** `1UBQ` BF16 (`965.6 MiB`, 50s) | **`1.49 s`** (`trunk 387 ms, diff 483 ms, conf 29 ms`, `pLDDT=91.46, pTM=0.8937`) | `1.62 s` (`91.40, 0.8927`) | Pre-opt `2.37 s` → **1.6× faster** (`1.09×` faster than M5 Ultra; 9950X CPU: `200.97 s`) |
+| **Boltz-2** `1UBQ` Q8 (`543.7 MiB`, 50s) | **`3.33 s`** (`trunk 441 ms, diff 735 ms, conf 30 ms`, `pLDDT=91.47, pTM=0.8933`) | `1.78 s` (`91.40, 0.8920`) | Pre-opt `4.63 s` → **1.4× faster** (`load 2109 ms`) |
+| **Boltz-2 + Aspirin + Aff** `1L2Y` (50s) | **`1.67 s`** (`trunk 378 ms, diff 571 ms, aff 41 ms`, `dG=-7.70, P=0.1909, PB 10/10`) | `1.14 s` (`dG=-7.68, P=0.1911, PB 10/10`) | Pre-opt `2.04 s` → **1.2× faster** |
+| **AF3** `1UBQ` BF16 (`701.6 MiB`, 50s) | **`1.37 s`** (`trunk 371 ms, diff+conf 521 ms`, `pLDDT=90.11, pTM=0.8330`) | `1.24 s` (`90.10, 0.8329`) | Pre-opt `1.86 s` → **1.4× faster** |
+| **AF3 + RNA** `1L2Y` (`AAUCCAUUGCACUCCGGAUUU`, 50s) | **`1.24 s`** (`trunk 233 ms, diff+conf 564 ms`, `pLDDT=74.79, pTM=0.4603, ipTM=0.2956, ipSAE=0.1184, LIS=0.3926`) | `1.07 s` (`trunk 236 ms, diff+conf 724 ms`, `pLDDT=73.89, pTM=0.4533, ipTM=0.2763, ipSAE=0.1049, LIS=0.3538`) | Matches M5 Ultra on same RNA sequence |
+| **Protenix-2** `1UBQ` BF16 (`885.2 MiB`, 50s) | **`1.95 s`** (`trunk 358 ms, diff+conf 775 ms`, `pLDDT=68.45, pTM=0.6262`) | `1.67 s` (`68.75, 0.6295`) | Pre-opt `2.53 s` → **1.3× faster** |
+| **BioEmu2** `1L2Y` BF16 (`973.4 MiB`, 50s) | **`1.88 s`** (`trunk 227 ms, diff 700 ms`) | `1.29 s` (`107 ms, 1013 ms`) | Pre-opt `2.17 s` → `diff` **2.1× faster** |
+
+*Caveats & Limitations*: On-the-fly CPU quantization + synchronous `cuMemcpyHtoD` currently dominates cold-start `load` time for Q8/Q4 on WSL2 (e.g., `ESMC-6B Q8` `6.6 s` vs M5 Ultra `1.46 s`), even though RTX 5080 compute itself exceeds M5 Ultra across most models. Pre-quantizing checkpoints (`scripts/quantize_safetensors.py`) avoids the CPU quantization overhead. Minor metric deltas (e.g., `ΔpLDDT ≤ 0.9` on short stochastic `AF3+RNA` runs, `0.125 Å` core dRMSD on 80-layer `SimpleFold2-155M`) reflect BF16 Tensor Core MMA + `ex2.approx.ftz.f32` rounding versus Metal. `SimpleFold2-Confidence` weights were not synced to WSL2 during this run, so `SimpleFold2-155M` parity was verified directly via Cα distance RMSD against M5 Ultra. CUDA unit/parity tests (`zig build test -Dtarget=x86_64-linux-gnu`) pass on RTX 5080 (`40/43` pass, `3` Metal skip; re-run exit 0 after `esmc.zig`/`e1.zig` fix).
 
 ## License
 

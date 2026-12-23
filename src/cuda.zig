@@ -70,6 +70,7 @@ const CUBLAS_OP_N: c_int = 0;
 const CUBLAS_OP_T: c_int = 1;
 const CUBLAS_COMPUTE_32F: c_int = 68;
 const CUBLAS_GEMM_DEFAULT: c_int = -1;
+const CUBLAS_GEMM_DEFAULT_TENSOR_OP: c_int = 99;
 
 const CublasRuntime = struct {
     create: *const fn (*?cublasHandle_t) callconv(.c) cublasStatus_t,
@@ -109,6 +110,31 @@ const CublasRuntime = struct {
         CUdeviceptr, // C
         c_int, // Ctype
         c_int, // ldc
+        c_int, // computeType
+        c_int, // algo
+    ) callconv(.c) cublasStatus_t,
+    gemmStridedBatchedEx: ?*const fn (
+        cublasHandle_t,
+        c_int, // transa
+        c_int, // transb
+        c_int, // m
+        c_int, // n
+        c_int, // k
+        *const anyopaque, // alpha
+        CUdeviceptr, // A
+        c_int, // Atype
+        c_int, // lda
+        i64, // strideA
+        CUdeviceptr, // B
+        c_int, // Btype
+        c_int, // ldb
+        i64, // strideB
+        *const anyopaque, // beta
+        CUdeviceptr, // C
+        c_int, // Ctype
+        c_int, // ldc
+        i64, // strideC
+        c_int, // batchCount
         c_int, // computeType
         c_int, // algo
     ) callconv(.c) cublasStatus_t,
@@ -201,6 +227,7 @@ fn loadCublas() ?CublasRuntime {
         .setStream = sym(@FieldType(CublasRuntime, "setStream"), h, "cublasSetStream_v2") orelse return null,
         .sgemm = sym(@FieldType(CublasRuntime, "sgemm"), h, "cublasSgemm_v2") orelse return null,
         .gemmEx = sym(@FieldType(CublasRuntime, "gemmEx"), h, "cublasGemmEx") orelse return null,
+        .gemmStridedBatchedEx = sym(@typeInfo(@FieldType(CublasRuntime, "gemmStridedBatchedEx")).optional.child, h, "cublasGemmStridedBatchedEx"),
     };
 }
 
@@ -304,6 +331,14 @@ pub const Device = struct {
     cublas_handle: ?cublasHandle_t = null,
     scratch_bf16_ptr: CUdeviceptr = 0,
     scratch_bf16_bytes: usize = 0,
+    scratch_bf16_src_id: u64 = 0,
+    scratch_bf16_src_ver: u64 = 0,
+    scratch_bf16_src_off: usize = 0,
+    scratch_bf16_src_n: usize = 0,
+    scratch_w_bf16_ptr: CUdeviceptr = 0,
+    scratch_w_bf16_bytes: usize = 0,
+    scratch_tri_ptr: CUdeviceptr = 0,
+    scratch_tri_bytes: usize = 0,
     alloc_bytes: usize = 0,
     name_buf: [128]u8 = undefined,
     name_len: usize = 0,
@@ -439,6 +474,16 @@ pub const Device = struct {
             self.scratch_bf16_ptr = 0;
             self.scratch_bf16_bytes = 0;
         }
+        if (self.scratch_w_bf16_ptr != 0) {
+            _ = r.cuMemFree(self.scratch_w_bf16_ptr);
+            self.scratch_w_bf16_ptr = 0;
+            self.scratch_w_bf16_bytes = 0;
+        }
+        if (self.scratch_tri_ptr != 0) {
+            _ = r.cuMemFree(self.scratch_tri_ptr);
+            self.scratch_tri_ptr = 0;
+            self.scratch_tri_bytes = 0;
+        }
         if (self.cublas_handle) |h| {
             if (r.cublas) |cb| _ = cb.destroy(h);
         }
@@ -456,6 +501,19 @@ pub const Device = struct {
     pub fn hasCublas(self: *const Device) bool {
         if (comptime !enabled) return false;
         return self.cublas_handle != null and rt().cublas != null;
+    }
+
+    pub fn hasCublasStridedBatched(self: *const Device) bool {
+        if (comptime !enabled) return false;
+        const cb = rt().cublas orelse return false;
+        return self.cublas_handle != null and cb.gemmStridedBatchedEx != null;
+    }
+
+    pub fn invalidateScratchBf16(self: *Device) void {
+        self.scratch_bf16_src_id = 0;
+        self.scratch_bf16_src_ver = 0;
+        self.scratch_bf16_src_off = 0;
+        self.scratch_bf16_src_n = 0;
     }
 
     pub fn pipeline(self: *Device, comptime kernel: [:0]const u8, diag: *Diag) Error!struct { func: CUfunction, max_threads: usize } {
@@ -519,7 +577,55 @@ pub const Device = struct {
         const ptr = try self.allocDevice(alloc_sz, false, diag);
         self.scratch_bf16_ptr = ptr;
         self.scratch_bf16_bytes = alloc_sz;
+        self.invalidateScratchBf16();
         return ptr;
+    }
+
+    pub fn ensureScratchWBf16(self: *Device, n_elems: usize, diag: *Diag) Error!CUdeviceptr {
+        const need = @max(n_elems * @sizeOf(u16), 16);
+        if (need <= self.scratch_w_bf16_bytes and self.scratch_w_bf16_ptr != 0) return self.scratch_w_bf16_ptr;
+        const alloc_sz = std.mem.alignForward(usize, need, 1024 * 1024);
+        if (self.scratch_w_bf16_ptr != 0) {
+            _ = rt().cuStreamSynchronize(self.stream);
+            _ = rt().cuMemFree(self.scratch_w_bf16_ptr);
+            self.alloc_bytes -|= self.scratch_w_bf16_bytes;
+            self.scratch_w_bf16_ptr = 0;
+            self.scratch_w_bf16_bytes = 0;
+        }
+        const ptr = try self.allocDevice(alloc_sz, false, diag);
+        self.scratch_w_bf16_ptr = ptr;
+        self.scratch_w_bf16_bytes = alloc_sz;
+        return ptr;
+    }
+
+    pub fn ensureScratchTri(self: *Device, bytes: usize, diag: *Diag) Error!CUdeviceptr {
+        const need = @max(bytes, 16);
+        if (need <= self.scratch_tri_bytes and self.scratch_tri_ptr != 0) return self.scratch_tri_ptr;
+        const alloc_sz = std.mem.alignForward(usize, need, 1024 * 1024);
+        if (self.scratch_tri_ptr != 0) {
+            _ = rt().cuStreamSynchronize(self.stream);
+            _ = rt().cuMemFree(self.scratch_tri_ptr);
+            self.alloc_bytes -|= self.scratch_tri_bytes;
+            self.scratch_tri_ptr = 0;
+            self.scratch_tri_bytes = 0;
+        }
+        const ptr = try self.allocDevice(alloc_sz, false, diag);
+        self.scratch_tri_ptr = ptr;
+        self.scratch_tri_bytes = alloc_sz;
+        return ptr;
+    }
+
+    /// Direct synchronous HtoD upload for freshly allocated weight buffers
+    /// that have never been touched by `self.stream`.
+    pub fn uploadWeightSync(self: *Device, dev_ptr: CUdeviceptr, host_ptr: [*]const u8, len: usize, diag: *Diag) Error!void {
+        _ = self;
+        if (comptime !enabled) return error.CudaUnavailable;
+        if (len == 0) return;
+        const res = rt().cuMemcpyHtoD(dev_ptr, host_ptr, len);
+        if (res != CU_SUCCESS) {
+            diag.set("cuMemcpyHtoD({d} bytes) failed: {s}", .{ len, cuErrText(res) });
+            return error.GpuCommandFailed;
+        }
     }
 
     pub fn uploadSync(self: *Device, dev_ptr: CUdeviceptr, host_ptr: [*]const u8, len: usize, diag: *Diag) Error!void {
@@ -639,7 +745,7 @@ pub const Device = struct {
         const cb = rt().cublas orelse return false;
         const alpha: f32 = 1.0;
         const beta: f32 = if (accumulate) 1.0 else 0.0;
-        const res = cb.gemmEx(
+        var res = cb.gemmEx(
             h,
             CUBLAS_OP_T,
             CUBLAS_OP_N,
@@ -658,7 +764,85 @@ pub const Device = struct {
             CUDA_R_32F,
             @intCast(n),
             CUBLAS_COMPUTE_32F,
-            CUBLAS_GEMM_DEFAULT,
+            CUBLAS_GEMM_DEFAULT_TENSOR_OP,
+        );
+        if (res != CUBLAS_STATUS_SUCCESS) {
+            res = cb.gemmEx(
+                h,
+                CUBLAS_OP_T,
+                CUBLAS_OP_N,
+                @intCast(n),
+                @intCast(m),
+                @intCast(k),
+                &alpha,
+                w_bf16_ptr,
+                CUDA_R_16BF,
+                @intCast(k),
+                x_bf16_ptr,
+                CUDA_R_16BF,
+                @intCast(k),
+                &beta,
+                y_f32_ptr,
+                CUDA_R_32F,
+                @intCast(n),
+                CUBLAS_COMPUTE_32F,
+                CUBLAS_GEMM_DEFAULT,
+            );
+        }
+        return res == CUBLAS_STATUS_SUCCESS;
+    }
+
+    /// Column-major batched C_f32[m, n] = op(A_bf16) @ op(B_bf16) via cuBLAS GemmStridedBatchedEx (FP32 accum).
+    pub fn gemmBf16StridedBatched(
+        self: *Device,
+        trans_a: bool,
+        trans_b: bool,
+        m: u32,
+        n: u32,
+        k: u32,
+        a_ptr: CUdeviceptr,
+        stride_a: i64,
+        b_ptr: CUdeviceptr,
+        stride_b: i64,
+        c_ptr: CUdeviceptr,
+        stride_c: i64,
+        batch: u32,
+    ) bool {
+        if (comptime !enabled) return false;
+        const h = self.cublas_handle orelse return false;
+        const cb = rt().cublas orelse return false;
+        const batched = cb.gemmStridedBatchedEx orelse return false;
+        const alpha: f32 = 1.0;
+        const beta: f32 = 0.0;
+        const ta: c_int = if (trans_a) CUBLAS_OP_T else CUBLAS_OP_N;
+        const tb: c_int = if (trans_b) CUBLAS_OP_T else CUBLAS_OP_N;
+        const lda: c_int = @intCast(if (trans_a) k else m);
+        const ldb: c_int = @intCast(if (trans_b) n else k);
+        const ldc: c_int = @intCast(m);
+        const res = batched(
+            h,
+            ta,
+            tb,
+            @intCast(m),
+            @intCast(n),
+            @intCast(k),
+            &alpha,
+            a_ptr,
+            CUDA_R_16BF,
+            lda,
+            stride_a,
+            b_ptr,
+            CUDA_R_16BF,
+            ldb,
+            stride_b,
+            &beta,
+            c_ptr,
+            CUDA_R_32F,
+            ldc,
+            stride_c,
+            @intCast(batch),
+            CUBLAS_COMPUTE_32F,
+            CUBLAS_GEMM_DEFAULT_TENSOR_OP,
         );
         return res == CUBLAS_STATUS_SUCCESS;
     }

@@ -75,6 +75,78 @@ extern "C" __global__ void gather_cols_masked(
 // 10. AlphaFold 2 kernels
 // ============================================================================
 
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+template <int DP>
+__device__ __forceinline__ void af2_row_fa2_run(
+    const float * __restrict__ Q,
+    const float * __restrict__ K,
+    const float * __restrict__ V,
+    const float * __restrict__ G,
+    const float * __restrict__ B,
+    const float * __restrict__ mask,
+    float * __restrict__ O,
+    Af2MsaAttnParams p,
+    u16 *Ks,
+    u16 *Vs,
+    float *Bs,
+    u32 tid,
+    u32 lane,
+    u32 h,
+    u64 hd,
+    u64 s_row,
+    int q_block,
+    int warp_row0,
+    int i0,
+    int i1,
+    float scale_log2e,
+    u64 q_row0_off
+) {
+    constexpr int LDB = 36;
+    constexpr int LDD = DP + 8;
+    u32 qa[DP / 16][4];
+    fa2_load_q_strided<DP>(Q, q_row0_off, hd, i0, i1, (int)p.L, (int)p.D, scale_log2e, (int)lane, qa);
+    float o[DP / 8][4];
+    #pragma unroll
+    for (int et = 0; et < DP / 8; ++et) {
+        o[et][0] = 0.0f; o[et][1] = 0.0f; o[et][2] = 0.0f; o[et][3] = 0.0f;
+    }
+    float m0 = -INFINITY_F, m1 = -INFINITY_F, l0 = 0.0f, l1 = 0.0f;
+
+    for (u32 k0 = 0; k0 < p.L; k0 += 32u) {
+        for (u32 u = tid; u < 32u * (u32)DP; u += 128u) {
+            const u32 kk = u / (u32)DP;
+            const u32 d = u - kk * (u32)DP;
+            const u32 k = k0 + kk;
+            u16 kv = 0u, vv = 0u;
+            if (k < p.L && d < p.D) {
+                const u64 kvb = (s_row + k) * hd + (u64)h * p.D + d;
+                kv = f32_to_bf16_rne(__ldg(K + kvb));
+                vv = f32_to_bf16_rne(__ldg(V + kvb));
+            }
+            Ks[kk * LDD + d] = kv;
+            Vs[kk * LDD + d] = vv;
+        }
+        for (u32 u = tid; u < 64u * 32u; u += 128u) {
+            const u32 rq = u >> 5;
+            const u32 kk = u & 31u;
+            const int i = q_block + (int)rq;
+            const u32 k = k0 + kk;
+            float bv = -INFINITY_F;
+            if (i < (int)p.L && k < p.L) {
+                const float m_val = __ldg(mask + s_row + k);
+                bv = (m_val > 0.0f) ? (__ldg(B + ((u64)i * p.L + k) * p.H + h) * LOG2E_F) : -INFINITY_F;
+            }
+            Bs[rq * LDB + kk] = bv;
+        }
+        __syncthreads();
+        fa2_tile_step_bf16<DP, LDD, LDB>(qa, Ks, Vs, Bs, warp_row0, o, m0, m1, l0, l1, (int)lane);
+        __syncthreads();
+    }
+
+    fa2_store_o_gated_strided<DP>(o, l0, l1, G, O, q_row0_off, hd, i0, i1, (int)p.L, (int)p.D, (int)lane);
+}
+#endif
+
 extern "C" __global__ void af2_msa_row_attn(
     const float * __restrict__ Q,
     const float * __restrict__ K,
@@ -88,7 +160,6 @@ extern "C" __global__ void af2_msa_row_attn(
     const u32 tid = threadIdx.x;
     const u32 sg = tid >> 5;
     const u32 lane = tid & 31u;
-    const u32 sg_i0 = blockIdx.x * 32u + sg * 8u;
     const u32 s = blockIdx.y;
     const u32 h = blockIdx.z;
     if (s >= p.S || h >= p.H) return;
@@ -96,6 +167,30 @@ extern "C" __global__ void af2_msa_row_attn(
     const u64 hd = (u64)p.H * p.D;
     const u64 s_row = (u64)s * p.L;
 
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    if (p.D <= 64u) {
+        __shared__ u16 Ks[32 * 72];
+        __shared__ u16 Vs[32 * 72];
+        __shared__ float Bs[64 * 36];
+
+        const int q_block = (int)blockIdx.x * 64;
+        const int warp_row0 = (int)(sg * 16u);
+        const int i0 = q_block + warp_row0 + (int)(lane >> 2);
+        const int i1 = i0 + 8;
+        const float scale_log2e = p.scale * LOG2E_F;
+        const u64 q_row0_off = (s_row + (u64)min(i0, (int)p.L - 1)) * hd + (u64)h * p.D;
+
+        if (p.D <= 16u) {
+            af2_row_fa2_run<16>(Q, K, V, G, B, mask, O, p, Ks, Vs, Bs, tid, lane, h, hd, s_row, q_block, warp_row0, i0, i1, scale_log2e, q_row0_off);
+        } else if (p.D <= 32u) {
+            af2_row_fa2_run<32>(Q, K, V, G, B, mask, O, p, Ks, Vs, Bs, tid, lane, h, hd, s_row, q_block, warp_row0, i0, i1, scale_log2e, q_row0_off);
+        } else {
+            af2_row_fa2_run<64>(Q, K, V, G, B, mask, O, p, Ks, Vs, Bs, tid, lane, h, hd, s_row, q_block, warp_row0, i0, i1, scale_log2e, q_row0_off);
+        }
+        return;
+    }
+#endif
+    const u32 sg_i0 = blockIdx.x * 32u + sg * 8u;
     if (p.D <= 32u) {
         constexpr u32 LD = 36u;
         __shared__ float Ks[32 * LD];
@@ -219,6 +314,77 @@ extern "C" __global__ void af2_msa_row_attn(
     }
 }
 
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+template <int DP>
+__device__ __forceinline__ void af2_col_fa2_run(
+    const float * __restrict__ Q,
+    const float * __restrict__ K,
+    const float * __restrict__ V,
+    const float * __restrict__ G,
+    const float * __restrict__ mask,
+    float * __restrict__ O,
+    Af2MsaAttnParams p,
+    u16 *Ks,
+    u16 *Vs,
+    float *Bs,
+    u32 tid,
+    u32 lane,
+    u32 i,
+    u32 h,
+    u64 hd,
+    int q_block,
+    int warp_row0,
+    int s0,
+    int s1,
+    float scale_log2e,
+    u64 q_stride,
+    u64 q_row0_off
+) {
+    constexpr int LDB = 36;
+    constexpr int LDD = DP + 8;
+    u32 qa[DP / 16][4];
+    fa2_load_q_strided<DP>(Q, q_row0_off, q_stride, s0, s1, (int)p.S, (int)p.D, scale_log2e, (int)lane, qa);
+    float o[DP / 8][4];
+    #pragma unroll
+    for (int et = 0; et < DP / 8; ++et) {
+        o[et][0] = 0.0f; o[et][1] = 0.0f; o[et][2] = 0.0f; o[et][3] = 0.0f;
+    }
+    float m0 = -INFINITY_F, m1 = -INFINITY_F, l0 = 0.0f, l1 = 0.0f;
+
+    for (u32 k0 = 0; k0 < p.S; k0 += 32u) {
+        for (u32 u = tid; u < 32u * (u32)DP; u += 128u) {
+            const u32 kk = u / (u32)DP;
+            const u32 d = u - kk * (u32)DP;
+            const u32 k = k0 + kk;
+            u16 kv = 0u, vv = 0u;
+            if (k < p.S && d < p.D) {
+                const u64 kvb = ((u64)k * p.L + i) * hd + (u64)h * p.D + d;
+                kv = f32_to_bf16_rne(__ldg(K + kvb));
+                vv = f32_to_bf16_rne(__ldg(V + kvb));
+            }
+            Ks[kk * LDD + d] = kv;
+            Vs[kk * LDD + d] = vv;
+        }
+        for (u32 u = tid; u < 64u * 32u; u += 128u) {
+            const u32 rq = u >> 5;
+            const u32 kk = u & 31u;
+            const int s_idx = q_block + (int)rq;
+            const u32 k = k0 + kk;
+            float bv = -INFINITY_F;
+            if (s_idx < (int)p.S && k < p.S) {
+                bv = (__ldg(mask + (u64)k * p.L + i) > 0.0f) ? 0.0f : -INFINITY_F;
+            }
+            Bs[rq * LDB + kk] = bv;
+        }
+        __syncthreads();
+        fa2_tile_step_bf16<DP, LDD, LDB>(qa, Ks, Vs, Bs, warp_row0, o, m0, m1, l0, l1, (int)lane);
+        __syncthreads();
+    }
+
+    fa2_store_o_gated_strided<DP>(o, l0, l1, G, O, q_row0_off, q_stride, s0, s1, (int)p.S, (int)p.D, (int)lane);
+}
+#endif
+
 extern "C" __global__ void af2_msa_col_attn(
     const float * __restrict__ Q,
     const float * __restrict__ K,
@@ -231,13 +397,37 @@ extern "C" __global__ void af2_msa_col_attn(
     const u32 tid = threadIdx.x;
     const u32 sg = tid >> 5;
     const u32 lane = tid & 31u;
-    const u32 sg_s0 = blockIdx.x * 32u + sg * 8u;
     const u32 i = blockIdx.y;
     const u32 h = blockIdx.z;
     if (i >= p.L || h >= p.H) return;
 
     const u64 hd = (u64)p.H * p.D;
 
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    if (p.D <= 64u) {
+        __shared__ u16 Ks[32 * 72];
+        __shared__ u16 Vs[32 * 72];
+        __shared__ float Bs[64 * 36];
+
+        const int q_block = (int)blockIdx.x * 64;
+        const int warp_row0 = (int)(sg * 16u);
+        const int s0 = q_block + warp_row0 + (int)(lane >> 2);
+        const int s1 = s0 + 8;
+        const float scale_log2e = p.scale * LOG2E_F;
+        const u64 q_stride = (u64)p.L * hd;
+        const u64 q_row0_off = ((u64)min(s0, (int)p.S - 1) * p.L + i) * hd + (u64)h * p.D;
+
+        if (p.D <= 16u) {
+            af2_col_fa2_run<16>(Q, K, V, G, mask, O, p, Ks, Vs, Bs, tid, lane, i, h, hd, q_block, warp_row0, s0, s1, scale_log2e, q_stride, q_row0_off);
+        } else if (p.D <= 32u) {
+            af2_col_fa2_run<32>(Q, K, V, G, mask, O, p, Ks, Vs, Bs, tid, lane, i, h, hd, q_block, warp_row0, s0, s1, scale_log2e, q_stride, q_row0_off);
+        } else {
+            af2_col_fa2_run<64>(Q, K, V, G, mask, O, p, Ks, Vs, Bs, tid, lane, i, h, hd, q_block, warp_row0, s0, s1, scale_log2e, q_stride, q_row0_off);
+        }
+        return;
+    }
+#endif
+    const u32 sg_s0 = blockIdx.x * 32u + sg * 8u;
     if (p.D <= 32u) {
         constexpr u32 LD = 36u;
         __shared__ float Ks[32 * LD];
@@ -1071,12 +1261,74 @@ extern "C" __global__ void chai_atom_window_sdpa(
     const u32 tid = threadIdx.x;
     const u32 sg = tid >> 5;
     const u32 lane = tid & 31u;
-    const u32 sg_q0 = blockIdx.x * 32u + sg * 8u;
     const u32 h = blockIdx.y;
     if (h >= p.H || p.D == 0u || p.D > 32u) return;
 
     const u64 hd = (u64)p.H * p.D;
     const int k_base_idx = (int)blockIdx.x * 32 - 48;
+
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    {
+        constexpr int DP = 32;
+        constexpr int LDD = 40;
+        constexpr int LDB = 36;
+        __shared__ u16 Ks[32 * LDD];
+        __shared__ u16 Vs[32 * LDD];
+        __shared__ float Bs[32 * LDB];
+
+        const int q_block = (int)blockIdx.x * 32;
+        const int warp_row0 = (int)(sg * 16u);
+        const int q0 = q_block + warp_row0 + (int)(lane >> 2);
+        const int q1 = q0 + 8;
+        const float scale_log2e = p.scale * LOG2E_F;
+        const u64 q_row0_off = (u64)min(q0, (int)p.N_pad - 1) * hd + (u64)h * p.D;
+
+        u32 qa[DP / 16][4];
+        fa2_load_q_strided<DP>(Q, q_row0_off, hd, q0, q1, (int)p.N_pad, (int)p.D, scale_log2e, (int)lane, qa);
+        float o[DP / 8][4];
+        #pragma unroll
+        for (int et = 0; et < DP / 8; ++et) {
+            o[et][0] = 0.0f; o[et][1] = 0.0f; o[et][2] = 0.0f; o[et][3] = 0.0f;
+        }
+        float m0 = -INFINITY_F, m1 = -INFINITY_F, l0 = 0.0f, l1 = 0.0f;
+
+        for (u32 t0 = 0; t0 < 128u; t0 += 32u) {
+            for (u32 u = tid; u < 32u * 32u; u += 64u) {
+                const u32 kk = u >> 5;
+                const u32 d = u & 31u;
+                const int k = k_base_idx + (int)(t0 + kk);
+                u16 kv = 0u, vv = 0u;
+                if (k >= 0 && k < (int)p.N_pad && d < p.D && __ldg(atom_mask + k) > 0.5f) {
+                    const u64 kvb = (u64)k * hd + (u64)h * p.D + d;
+                    kv = f32_to_bf16_rne(__ldg(K + kvb));
+                    vv = f32_to_bf16_rne(__ldg(V + kvb));
+                }
+                Ks[kk * LDD + d] = kv;
+                Vs[kk * LDD + d] = vv;
+            }
+            for (u32 u = tid; u < 32u * 32u; u += 64u) {
+                const u32 rq = u >> 5;
+                const u32 kk = u & 31u;
+                const u32 t = t0 + kk;
+                const int q = q_block + (int)rq;
+                const int k = k_base_idx + (int)t;
+                float bv = -INFINITY_F;
+                if (q < (int)p.N_pad && k >= 0 && k < (int)p.N_pad &&
+                    __ldg(atom_mask + q) > 0.5f && __ldg(atom_mask + k) > 0.5f &&
+                    __ldg(atom_uid + q) == __ldg(atom_uid + k)) {
+                    bv = __ldg(bias + ((u64)q * 128u + t) * p.bias_stride + p.bias_off + h) * LOG2E_F;
+                }
+                Bs[rq * LDB + kk] = bv;
+            }
+            __syncthreads();
+            fa2_tile_step_bf16<DP, LDD, LDB>(qa, Ks, Vs, Bs, warp_row0, o, m0, m1, l0, l1, (int)lane);
+            __syncthreads();
+        }
+        fa2_store_o_gated_strided<DP>(o, l0, l1, G, O, q_row0_off, hd, q0, q1, (int)p.N_pad, (int)p.D, (int)lane);
+        return;
+    }
+#endif
+    const u32 sg_q0 = blockIdx.x * 32u + sg * 8u;
 
     constexpr u32 LD = 36u;
     __shared__ float Ks[32 * LD];
@@ -1309,13 +1561,73 @@ extern "C" __global__ void af3_atom_window_sdpa(
     const u32 tid = threadIdx.x;
     const u32 sg = tid >> 5;
     const u32 lane = tid & 31u;
-    const u32 sg_q0 = blockIdx.x * 32u + sg * 8u;
     const u32 h = blockIdx.y;
     if (h >= p.H || p.D == 0u || p.D > 32u) return;
 
     const u64 hd = (u64)p.H * p.D;
     const int max_k0 = max(0, (int)p.N_real - 128);
     const int k_base_idx = clamp_i((int)blockIdx.x * 32 - 48, 0, max_k0);
+
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    {
+        constexpr int DP = 32;
+        constexpr int LDD = 40;
+        constexpr int LDB = 36;
+        __shared__ u16 Ks[32 * LDD];
+        __shared__ u16 Vs[32 * LDD];
+        __shared__ float Bs[32 * LDB];
+
+        const int q_block = (int)blockIdx.x * 32;
+        const int warp_row0 = (int)(sg * 16u);
+        const int q0 = q_block + warp_row0 + (int)(lane >> 2);
+        const int q1 = q0 + 8;
+        const float scale_log2e = p.scale * LOG2E_F;
+        const u64 q_row0_off = (u64)min(q0, (int)p.N_pad - 1) * hd + (u64)h * p.D;
+
+        u32 qa[DP / 16][4];
+        fa2_load_q_strided<DP>(Q, q_row0_off, hd, q0, q1, (int)p.N_pad, (int)p.D, scale_log2e, (int)lane, qa);
+        float o[DP / 8][4];
+        #pragma unroll
+        for (int et = 0; et < DP / 8; ++et) {
+            o[et][0] = 0.0f; o[et][1] = 0.0f; o[et][2] = 0.0f; o[et][3] = 0.0f;
+        }
+        float m0 = -INFINITY_F, m1 = -INFINITY_F, l0 = 0.0f, l1 = 0.0f;
+
+        for (u32 t0 = 0; t0 < 128u; t0 += 32u) {
+            for (u32 u = tid; u < 32u * 32u; u += 64u) {
+                const u32 kk = u >> 5;
+                const u32 d = u & 31u;
+                const int k = k_base_idx + (int)(t0 + kk);
+                u16 kv = 0u, vv = 0u;
+                if (k >= 0 && k < (int)p.N_pad && d < p.D && __ldg(atom_mask + k) > 0.5f) {
+                    const u64 kvb = (u64)k * hd + (u64)h * p.D + d;
+                    kv = f32_to_bf16_rne(__ldg(K + kvb));
+                    vv = f32_to_bf16_rne(__ldg(V + kvb));
+                }
+                Ks[kk * LDD + d] = kv;
+                Vs[kk * LDD + d] = vv;
+            }
+            for (u32 u = tid; u < 32u * 32u; u += 64u) {
+                const u32 rq = u >> 5;
+                const u32 kk = u & 31u;
+                const u32 t = t0 + kk;
+                const int q = q_block + (int)rq;
+                const int k = k_base_idx + (int)t;
+                float bv = -INFINITY_F;
+                if (q < (int)p.N_pad && k >= 0 && k < (int)p.N_pad && __ldg(atom_mask + k) > 0.5f) {
+                    bv = __ldg(bias + ((u64)q * 128u + t) * p.bias_stride + p.bias_off + h) * LOG2E_F;
+                }
+                Bs[rq * LDB + kk] = bv;
+            }
+            __syncthreads();
+            fa2_tile_step_bf16<DP, LDD, LDB>(qa, Ks, Vs, Bs, warp_row0, o, m0, m1, l0, l1, (int)lane);
+            __syncthreads();
+        }
+        fa2_store_o_gated_strided<DP>(o, l0, l1, G, O, q_row0_off, hd, q0, q1, (int)p.N_pad, (int)p.D, (int)lane);
+        return;
+    }
+#endif
+    const u32 sg_q0 = blockIdx.x * 32u + sg * 8u;
 
     constexpr u32 LD = 36u;
     __shared__ float Ks[32 * LD];

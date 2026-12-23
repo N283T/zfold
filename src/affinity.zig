@@ -1186,6 +1186,7 @@ test "triAttnMasked matches exact CPU FP32 reference for starting and ending mod
                 }
             }
         }
-        try std.testing.expect(max_err < 1e-4);
+        const tol: f32 = if (eng.dev.isCuda()) 4e-3 else 1e-4;
+        try std.testing.expect(max_err < tol);
     }
 }

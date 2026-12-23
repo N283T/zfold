@@ -287,7 +287,8 @@ pub const Model = struct {
         for (self.blocks, 0..) |blk, bi| {
             if (include_embed_slot0) {
                 // Save input to block `bi` at slot `bi` (bi = 0 -> raw embed, bi = 1..79 -> after block bi-1)
-                copyQuerySlice(out, xs, bi, seq_len);
+                // Call `x_buf.slice(f32)` fresh each iteration so discrete-VRAM backends (CUDA) sync after cb.wait().
+                copyQuerySlice(out, x_buf.slice(f32), bi, seq_len);
             }
             const cb = try eng.dev.commandBuffer(&eng.diag);
             const enc = try cb.encoder(&eng.diag);
@@ -322,7 +323,7 @@ pub const Model = struct {
 
             if (!include_embed_slot0) {
                 // Store block output `bi` (0..79)
-                copyQuerySlice(out, xs, bi, seq_len);
+                copyQuerySlice(out, x_buf.slice(f32), bi, seq_len);
             }
             if (bi + 1 == n_layers) {
                 // Store final normalized state at slot 80
