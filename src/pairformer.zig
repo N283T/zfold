@@ -126,6 +126,23 @@ pub const Transition = struct {
         next1: ?NextLn,
         next2: ?NextLn,
     ) bool {
+        return self.forwardAddExMode(eng, enc, x, rows, x_norm, h1, h2, x_norm_ready, next1, next2, false);
+    }
+
+    pub fn forwardAddExMode(
+        self: Transition,
+        eng: *const gpu.Engine,
+        enc: *const metal.Encoder,
+        x: metal.Buffer,
+        rows: u32,
+        x_norm: metal.Buffer,
+        h1: metal.Buffer,
+        h2: metal.Buffer,
+        x_norm_ready: bool,
+        next1: ?NextLn,
+        next2: ?NextLn,
+        x_is_half: bool,
+    ) bool {
         const dim = self.fc1.in_dim;
         const hidden = self.fc1.out_dim;
         if (eng.isMetalMppBf16() and self.fc12_swiglu_bf16 != null and self.fc3.w.kind == .bf16 and
@@ -134,9 +151,33 @@ pub const Transition = struct {
             h2.len >= @as(usize, rows) * hidden * 2)
         {
             if (!x_norm_ready) {
-                eng.layerNormToBf16(enc, x, self.norm.w, self.norm.b, x_norm, rows, dim, ln_eps);
+                if (x_is_half)
+                    eng.layerNormF16ToBf16(enc, x, self.norm.w, self.norm.b, x_norm, rows, dim, ln_eps)
+                else
+                    eng.layerNormToBf16(enc, x, self.norm.w, self.norm.b, x_norm, rows, dim, ln_eps);
             }
             eng.gemmSwigluBf16(enc, x_norm, self.fc12_swiglu_bf16.?, h2, rows, hidden, dim);
+            if (x_is_half) {
+                if (self.fc3.out_dim == 128 and eng.p_mpp_gemm_bf16_64x128_x16_accum_ln_halfz_nt.obj != null) {
+                    eng.gemmAccumLnBf16HalfZ(
+                        enc,
+                        h2,
+                        self.fc3.w,
+                        x,
+                        rows,
+                        128,
+                        hidden,
+                        if (next1) |n1| n1.out else null,
+                        if (next1) |n1| n1.w else null,
+                        if (next1) |n1| n1.b else null,
+                        if (next2) |n2| n2.out else null,
+                        if (next2) |n2| n2.w else null,
+                        if (next2) |n2| n2.b else null,
+                        ln_eps,
+                    );
+                    return next1 != null;
+                }
+            }
             if (next1) |n1| {
                 if (self.fc3.out_dim == 128 and eng.p_mpp_gemm_bf16_64x128_x16_accum_ln_nt.obj != null) {
                     eng.gemmAccumLnBf16(
@@ -279,6 +320,22 @@ pub const TriMul = struct {
         z_norm_ready: bool,
         next_ln: ?NextLn,
     ) bool {
+        return self.forwardAddMaskedExMode(eng, enc, z, T, pair_mask, sc, z_norm_buf, z_norm_ready, next_ln, false);
+    }
+
+    pub fn forwardAddMaskedExMode(
+        self: TriMul,
+        eng: *const gpu.Engine,
+        enc: *const metal.Encoder,
+        z: metal.Buffer,
+        T: u32,
+        pair_mask: ?metal.Buffer,
+        sc: *const Scratch,
+        z_norm_buf: metal.Buffer,
+        z_norm_ready: bool,
+        next_ln: ?NextLn,
+        z_is_half: bool,
+    ) bool {
         const C = self.p_in.in_dim;
         const TT = T * T;
         if (eng.isMetalMppBf16() and self.pg_gate_q_bf16 != null and
@@ -289,9 +346,31 @@ pub const TriMul = struct {
             sc.z_tmp2.len >= @as(usize, TT) * C * 2)
         {
             if (!z_norm_ready) {
-                eng.layerNormToBf16(enc, z, self.norm_in.w, self.norm_in.b, z_norm_buf, TT, C, ln_eps);
+                if (z_is_half)
+                    eng.layerNormF16ToBf16(enc, z, self.norm_in.w, self.norm_in.b, z_norm_buf, TT, C, ln_eps)
+                else
+                    eng.layerNormToBf16(enc, z, self.norm_in.w, self.norm_in.b, z_norm_buf, TT, C, ln_eps);
             }
             if (eng.triMulFusedV4Bf16(enc, z_norm_buf, self.pg_gate_q_bf16.?, pair_mask, self.norm_out.w, self.norm_out.b, sc.z_tmp1, T, C, self.outgoing, ln_eps)) {
+                if (z_is_half) {
+                    if (C == 128 and eng.p_mpp_gemm_tri_dual_add_bf16_halfz_64x128.obj != null) {
+                        eng.gemmTriDualAddBf16HalfZ(
+                            enc,
+                            z_norm_buf,
+                            self.g_out.w,
+                            sc.z_tmp1,
+                            self.p_out.w,
+                            z,
+                            TT,
+                            128,
+                            if (next_ln) |nl| nl.out else null,
+                            if (next_ln) |nl| nl.w else null,
+                            if (next_ln) |nl| nl.b else null,
+                            ln_eps,
+                        );
+                        return next_ln != null;
+                    }
+                }
                 if (C == 128 and eng.p_mpp_gemm_tri_dual_add_bf16_64x128.obj != null) {
                     eng.gemmTriDualAddBf16(
                         enc,
@@ -446,6 +525,22 @@ pub const TriAttn = struct {
         z_norm_ready: bool,
         next_ln: ?NextLn,
     ) bool {
+        return self.forwardAddMaskedExMode(eng, enc, z, T, pair_mask, sc, z_norm_buf, z_norm_ready, next_ln, false);
+    }
+
+    pub fn forwardAddMaskedExMode(
+        self: TriAttn,
+        eng: *const gpu.Engine,
+        enc: *const metal.Encoder,
+        z: metal.Buffer,
+        T: u32,
+        pair_mask: ?metal.Buffer,
+        sc: *const Scratch,
+        z_norm_buf: metal.Buffer,
+        z_norm_ready: bool,
+        next_ln: ?NextLn,
+        z_is_half: bool,
+    ) bool {
         const C = self.q.in_dim;
         const TT = T * T;
         const HD = self.num_heads * self.head_dim;
@@ -461,11 +556,35 @@ pub const TriAttn = struct {
             sc.tri_o.len >= @as(usize, TT) * HD * 2)
         {
             if (!z_norm_ready) {
-                eng.layerNormToBf16(enc, z, self.norm.w, self.norm.b, z_norm_buf, TT, C, ln_eps);
+                if (z_is_half)
+                    eng.layerNormF16ToBf16(enc, z, self.norm.w, self.norm.b, z_norm_buf, TT, C, ln_eps)
+                else
+                    eng.layerNormToBf16(enc, z, self.norm.w, self.norm.b, z_norm_buf, TT, C, ln_eps);
             }
             eng.pairBiasBf16(enc, z_norm_buf, self.linear_b.w, sc.tri_bias, T, C, self.num_heads, stride, !self.starting);
             eng.gemmBf16X16(enc, z_norm_buf, self.qkvg_bf16.?, null, sc.z_trans_h1, TT, 4 * HD, C, true, false);
             _ = eng.triAttnV3Bf16(enc, sc.z_trans_h1, sc.tri_bias, pair_mask, sc.tri_o, T, self.num_heads, self.head_dim, stride, self.starting);
+            if (z_is_half) {
+                if (self.o.out_dim == 128 and eng.p_mpp_gemm_bf16_64x128_x16_accum_ln_halfz_nt.obj != null) {
+                    eng.gemmAccumLnBf16HalfZ(
+                        enc,
+                        sc.tri_o,
+                        self.o.w,
+                        z,
+                        TT,
+                        128,
+                        self.o.in_dim,
+                        if (next_ln) |nl| nl.out else null,
+                        if (next_ln) |nl| nl.w else null,
+                        if (next_ln) |nl| nl.b else null,
+                        null,
+                        null,
+                        null,
+                        ln_eps,
+                    );
+                    return next_ln != null;
+                }
+            }
             if (next_ln) |nl| {
                 if (self.o.out_dim == 128 and eng.p_mpp_gemm_bf16_64x128_x16_accum_ln_nt.obj != null) {
                     eng.gemmAccumLnBf16(enc, sc.tri_o, self.o.w, z, TT, 128, self.o.in_dim, nl.out, nl.w, nl.b, null, null, null, ln_eps);
@@ -657,6 +776,37 @@ pub const PairformerNoSeqLayer = struct {
         single_z_ln: ?LayerNorm,
         next_block_ln: ?LayerNorm,
     ) bool {
+        return self.forwardMaskedChainedMode(eng, enc, z, T, pair_mask, sc, z_norm_ready_in, single_z_ln, next_block_ln, false);
+    }
+
+    pub fn forwardMaskedChainedHalfZ(
+        self: PairformerNoSeqLayer,
+        eng: *const gpu.Engine,
+        enc: *const metal.Encoder,
+        z_half: metal.Buffer,
+        T: u32,
+        pair_mask: ?metal.Buffer,
+        sc: *const Scratch,
+        z_norm_ready_in: bool,
+        single_z_ln: ?LayerNorm,
+        next_block_ln: ?LayerNorm,
+    ) bool {
+        return self.forwardMaskedChainedMode(eng, enc, z_half, T, pair_mask, sc, z_norm_ready_in, single_z_ln, next_block_ln, true);
+    }
+
+    fn forwardMaskedChainedMode(
+        self: PairformerNoSeqLayer,
+        eng: *const gpu.Engine,
+        enc: *const metal.Encoder,
+        z: metal.Buffer,
+        T: u32,
+        pair_mask: ?metal.Buffer,
+        sc: *const Scratch,
+        z_norm_ready_in: bool,
+        single_z_ln: ?LayerNorm,
+        next_block_ln: ?LayerNorm,
+        z_is_half: bool,
+    ) bool {
         const use_chain = eng.isMetalMppBf16() and sc.z_2c_b.len >= @as(usize, T) * T * self.tri_mul_out.p_in.in_dim * 2;
         if (!use_chain) {
             self.tri_mul_out.forwardAddMasked(eng, enc, z, T, pair_mask, sc);
@@ -668,29 +818,29 @@ pub const PairformerNoSeqLayer = struct {
         }
         const buf_a = sc.z_norm;
         const buf_b = sc.z_2c_b;
-        const r1 = self.tri_mul_out.forwardAddMaskedEx(eng, enc, z, T, pair_mask, sc, buf_a, z_norm_ready_in, .{
+        const r1 = self.tri_mul_out.forwardAddMaskedExMode(eng, enc, z, T, pair_mask, sc, buf_a, z_norm_ready_in, .{
             .out = buf_b,
             .w = self.tri_mul_in.norm_in.w,
             .b = self.tri_mul_in.norm_in.b,
-        });
-        const r2 = self.tri_mul_in.forwardAddMaskedEx(eng, enc, z, T, pair_mask, sc, buf_b, r1, .{
+        }, z_is_half);
+        const r2 = self.tri_mul_in.forwardAddMaskedExMode(eng, enc, z, T, pair_mask, sc, buf_b, r1, .{
             .out = buf_a,
             .w = self.tri_att_start.norm.w,
             .b = self.tri_att_start.norm.b,
-        });
-        const r3 = self.tri_att_start.forwardAddMaskedEx(eng, enc, z, T, pair_mask, sc, buf_a, r2, .{
+        }, z_is_half);
+        const r3 = self.tri_att_start.forwardAddMaskedExMode(eng, enc, z, T, pair_mask, sc, buf_a, r2, .{
             .out = buf_b,
             .w = self.tri_att_end.norm.w,
             .b = self.tri_att_end.norm.b,
-        });
-        const r4 = self.tri_att_end.forwardAddMaskedEx(eng, enc, z, T, pair_mask, sc, buf_b, r3, .{
+        }, z_is_half);
+        const r4 = self.tri_att_end.forwardAddMaskedExMode(eng, enc, z, T, pair_mask, sc, buf_b, r3, .{
             .out = buf_a,
             .w = self.transition_z.norm.w,
             .b = self.transition_z.norm.b,
-        });
+        }, z_is_half);
         const n1: ?NextLn = if (single_z_ln) |sl| .{ .out = buf_b, .w = sl.w, .b = sl.b } else if (next_block_ln) |nb| .{ .out = buf_a, .w = nb.w, .b = nb.b } else null;
         const n2: ?NextLn = if (single_z_ln != null and next_block_ln != null) .{ .out = buf_a, .w = next_block_ln.?.w, .b = next_block_ln.?.b } else null;
-        return self.transition_z.forwardAddEx(eng, enc, z, T * T, buf_a, sc.z_trans_h1, sc.z_trans_h2, r4, n1, n2);
+        return self.transition_z.forwardAddExMode(eng, enc, z, T * T, buf_a, sc.z_trans_h1, sc.z_trans_h2, r4, n1, n2, z_is_half);
     }
 };
 
@@ -763,6 +913,44 @@ pub const PairformerLayer = struct {
         const pzl = self.attention.proj_z_lin.?;
         const can_reuse_z = emitted and eng.isMetalMppBf16() and pzl.w.kind == .bf16 and pzl.in_dim >= 32;
         self.attention.forwardFromZAddEx(eng, enc, sc.s_norm, z, s, T, sc, if (can_reuse_z) sc.z_2c_b else null);
+        self.transition_s.forwardAdd(eng, enc, s, T, sc.s_norm, sc.s_trans_h1, sc.s_trans_h2);
+        return can_reuse_z and next_block_ln != null;
+    }
+
+    pub fn forwardChainedHalfZ(
+        self: PairformerLayer,
+        eng: *const gpu.Engine,
+        enc: *const metal.Encoder,
+        s: metal.Buffer,
+        z_half: metal.Buffer,
+        T: u32,
+        sc: *const Scratch,
+        z_norm_ready_in: bool,
+        next_block_ln: ?LayerNorm,
+    ) bool {
+        const emitted = self.pair.forwardMaskedChainedHalfZ(
+            eng,
+            enc,
+            z_half,
+            T,
+            null,
+            sc,
+            z_norm_ready_in,
+            self.attention.proj_z_norm,
+            next_block_ln,
+        );
+        const token_s = self.attention.proj_q.in_dim;
+        self.pre_norm_s.forward(eng, enc, s, sc.s_norm, T, token_s);
+        const pzl = self.attention.proj_z_lin.?;
+        const can_reuse_z = emitted and eng.isMetalMppBf16() and pzl.w.kind == .bf16 and pzl.in_dim >= 32;
+        if (can_reuse_z) {
+            self.attention.forwardFromZAddEx(eng, enc, sc.s_norm, z_half, s, T, sc, sc.z_2c_b);
+        } else {
+            // Safe fallback if v4/v5 chained path did not emit BF16 norm
+            const ln = self.attention.proj_z_norm.?;
+            eng.layerNormF16ToBf16(enc, z_half, ln.w, ln.b, sc.z_2c_b, T * T, pzl.in_dim, ln_eps);
+            self.attention.forwardFromZAddEx(eng, enc, sc.s_norm, z_half, s, T, sc, sc.z_2c_b);
+        }
         self.transition_s.forwardAdd(eng, enc, s, T, sc.s_norm, sc.s_trans_h1, sc.s_trans_h2);
         return can_reuse_z and next_block_ln != null;
     }

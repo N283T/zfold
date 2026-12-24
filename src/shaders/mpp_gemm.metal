@@ -2116,3 +2116,515 @@ kernel void mpp_gemm_bf16_64x128_x16_accum_ln_nt(
         );
     }
 }
+
+// ============================================================================
+// Metal 4 TensorOps v5:
+//   - Half-precision (FP16) Pairformer residual stream kernels (halfz)
+//   - Zero-SMEM Register-Only Diffusion SDPA (D=48, QS=16, KT=64)
+//   - Small-M BF16->BF16 GEMMs (32x64, 32x128)
+//   - Fused Multiply-Inplace GEMM (32x128, 64x128)
+//   - Fused Gated-Add GEMM (32x64, 64x128)
+// ============================================================================
+
+inline float4 mpp_clamp_half4(float4 v) {
+    return clamp(v, float4(-65504.0f), float4(65504.0f));
+}
+
+kernel void mpp_gemm_tri_dual_add_bf16_halfz_64x128(
+    device bfloat *Xg [[buffer(0)]],
+    device bfloat *Wg [[buffer(1)]],
+    device bfloat *Xv [[buffer(2)]],
+    device bfloat *Wv [[buffer(3)]],
+    device half *Z [[buffer(4)]],
+    device bfloat *ln_out [[buffer(5)]],
+    device const float *sc1 [[buffer(6)]],
+    device const float *of1 [[buffer(7)]],
+    constant DualAccumLnParams &p [[buffer(8)]],
+    uint2 tg [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]
+) {
+    constexpr auto desc = matmul2d_descriptor(
+        64,
+        128,
+        static_cast<int>(dynamic_extent),
+        false,
+        true,
+        false,
+        matmul2d_descriptor::mode::multiply
+    );
+    matmul2d<desc, execution_simdgroups<4>> op;
+
+    const int m0 = int(tg.y) * 64;
+    const int M = int(p.M);
+    const int K = int(p.K);
+
+    auto tXg = tensor<device bfloat, dextents<int32_t, 2>, tensor_inline>(Xg, dextents<int32_t, 2>(K, M));
+    auto tWg = tensor<device bfloat, dextents<int32_t, 2>, tensor_inline>(Wg, dextents<int32_t, 2>(K, 128));
+    auto tXv = tensor<device bfloat, dextents<int32_t, 2>, tensor_inline>(Xv, dextents<int32_t, 2>(K, M));
+    auto tWv = tensor<device bfloat, dextents<int32_t, 2>, tensor_inline>(Wv, dextents<int32_t, 2>(K, 128));
+    auto mXg = tXg.slice(0, m0);
+    auto mWg = tWg.slice(0, 0);
+    auto mXv = tXv.slice(0, m0);
+    auto mWv = tWv.slice(0, 0);
+
+    auto cg = op.template get_destination_cooperative_tensor<decltype(mXg), decltype(mWg), float>();
+    #pragma clang loop unroll(full)
+    for (uint16_t e = 0; e < cg.get_capacity(); ++e) {
+        if (cg.is_valid_element(e)) cg[e] = 0.0f;
+    }
+    op.run(mXg, mWg, cg);
+
+    auto cv = op.template get_destination_cooperative_tensor<decltype(mXv), decltype(mWv), float>();
+    #pragma clang loop unroll(full)
+    for (uint16_t e = 0; e < cv.get_capacity(); ++e) {
+        if (cv.is_valid_element(e)) cv[e] = 0.0f;
+    }
+    op.run(mXv, mWv, cv);
+
+    const bool emit_ln = (p.flags & 1u) != 0u;
+    const int col0 = int(cv.get_multidimensional_index((uint16_t)0)[0]);
+    const ushort4 row_e(0, 4, 32, 36);
+    #pragma clang loop unroll(full)
+    for (int q = 0; q < 4; ++q) {
+        const uint16_t e0 = row_e[q];
+        const int gm = m0 + int(cv.get_multidimensional_index(e0)[1]);
+        if (gm < M) {
+            device half *zp = Z + (ulong)gm * 128ul + (ulong)col0;
+            #pragma clang loop unroll(full)
+            for (int k = 0; k < 4; ++k) {
+                const uint16_t e = uint16_t(e0 + k * 8);
+                const float4 gv(cg[e], cg[e + 1], cg[e + 2], cg[e + 3]);
+                const float4 vv(cv[e], cv[e + 1], cv[e + 2], cv[e + 3]);
+                device half4 *dp = (device half4 *)(zp + k * 32);
+                const float4 upd = float4(*dp) + vv * fast::divide(1.0f, 1.0f + fast::exp(-gv));
+                const half4 st = half4(mpp_clamp_half4(upd));
+                *dp = st;
+                if (emit_ln) {
+                    const float4 sf = float4(st);
+                    cv[e] = sf.x; cv[e + 1] = sf.y; cv[e + 2] = sf.z; cv[e + 3] = sf.w;
+                }
+            }
+        } else if (emit_ln) {
+            #pragma clang loop unroll(full)
+            for (int k = 0; k < 4; ++k) {
+                const uint16_t e = uint16_t(e0 + k * 8);
+                cv[e] = 0.0f; cv[e + 1] = 0.0f; cv[e + 2] = 0.0f; cv[e + 3] = 0.0f;
+            }
+        }
+    }
+
+    if (emit_ln) {
+        threadgroup float part[512];
+        mpp_emit_ln_128_bf16(
+            cv, part, tid, m0, M, p.eps,
+            ln_out, (p.flags & 2u) ? sc1 : nullptr, (p.flags & 4u) ? of1 : nullptr,
+            nullptr, nullptr, nullptr
+        );
+    }
+}
+
+kernel void mpp_gemm_bf16_64x128_x16_accum_ln_halfz_nt(
+    device bfloat *X [[buffer(0)]],
+    device bfloat *W [[buffer(1)]],
+    device half *Z [[buffer(2)]],
+    device bfloat *ln_out1 [[buffer(3)]],
+    device const float *sc1 [[buffer(4)]],
+    device const float *of1 [[buffer(5)]],
+    device bfloat *ln_out2 [[buffer(6)]],
+    device const float *sc2 [[buffer(7)]],
+    device const float *of2 [[buffer(8)]],
+    constant AccumLnParams &p [[buffer(9)]],
+    uint2 tg [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]
+) {
+    constexpr auto desc = matmul2d_descriptor(
+        64,
+        128,
+        static_cast<int>(dynamic_extent),
+        false,
+        true,
+        false,
+        matmul2d_descriptor::mode::multiply
+    );
+    matmul2d<desc, execution_simdgroups<4>> op;
+
+    const int m0 = int(tg.y) * 64;
+    const int M = int(p.M);
+    const int K = int(p.K);
+
+    auto tA = tensor<device bfloat, dextents<int32_t, 2>, tensor_inline>(X, dextents<int32_t, 2>(K, M));
+    auto tB = tensor<device bfloat, dextents<int32_t, 2>, tensor_inline>(W, dextents<int32_t, 2>(K, 128));
+    auto mA = tA.slice(0, m0);
+    auto mB = tB.slice(0, 0);
+
+    auto cT = op.template get_destination_cooperative_tensor<decltype(mA), decltype(mB), float>();
+    #pragma clang loop unroll(full)
+    for (uint16_t e = 0; e < cT.get_capacity(); ++e) {
+        if (cT.is_valid_element(e)) cT[e] = 0.0f;
+    }
+    op.run(mA, mB, cT);
+
+    const bool emit1 = (p.flags & 1u) != 0u;
+    const bool emit2 = (p.flags & 2u) != 0u;
+    const int col0 = int(cT.get_multidimensional_index((uint16_t)0)[0]);
+    const ushort4 row_e(0, 4, 32, 36);
+    #pragma clang loop unroll(full)
+    for (int q = 0; q < 4; ++q) {
+        const uint16_t e0 = row_e[q];
+        const int gm = m0 + int(cT.get_multidimensional_index(e0)[1]);
+        if (gm < M) {
+            device half *zp = Z + (ulong)gm * 128ul + (ulong)col0;
+            #pragma clang loop unroll(full)
+            for (int k = 0; k < 4; ++k) {
+                const uint16_t e = uint16_t(e0 + k * 8);
+                device half4 *dp = (device half4 *)(zp + k * 32);
+                const float4 upd = float4(*dp) + float4(cT[e], cT[e + 1], cT[e + 2], cT[e + 3]);
+                const half4 st = half4(mpp_clamp_half4(upd));
+                *dp = st;
+                if (emit1) {
+                    const float4 sf = float4(st);
+                    cT[e] = sf.x; cT[e + 1] = sf.y; cT[e + 2] = sf.z; cT[e + 3] = sf.w;
+                }
+            }
+        } else if (emit1) {
+            #pragma clang loop unroll(full)
+            for (int k = 0; k < 4; ++k) {
+                const uint16_t e = uint16_t(e0 + k * 8);
+                cT[e] = 0.0f; cT[e + 1] = 0.0f; cT[e + 2] = 0.0f; cT[e + 3] = 0.0f;
+            }
+        }
+    }
+
+    if (emit1) {
+        threadgroup float part[512];
+        mpp_emit_ln_128_bf16(
+            cT, part, tid, m0, M, p.eps,
+            ln_out1, (p.flags & 4u) ? sc1 : nullptr, (p.flags & 8u) ? of1 : nullptr,
+            emit2 ? ln_out2 : nullptr, (p.flags & 16u) ? sc2 : nullptr, (p.flags & 32u) ? of2 : nullptr
+        );
+    }
+}
+
+// ---- Zero-SMEM Register-Only Diffusion SDPA (D=48, QS=16, KT=64) ----
+// qkvg: [T, 4*H*D] bfloat (Q=0, K=H*D, V=2*H*D, G=3*H*D)
+// q_bias: [H*D] float (optional, added to Q before matmul)
+// B: [H, T, bias_stride] bfloat (pre-scaled by M_LOG2E_F, -inf padded in [T..bias_stride))
+// O: [T, H*D] bfloat
+
+struct SdpaPbgV3Params {
+    uint T;
+    uint H;
+    uint D;
+    uint bias_stride;
+    float scale_log2e;
+    uint has_q_bias;
+};
+
+kernel void mpp_sdpa_pbg_v3_bf16_d48(
+    device const bfloat *qkvg [[buffer(0)]],
+    device const float *q_bias [[buffer(1)]],
+    device const bfloat *B [[buffer(2)]],
+    device bfloat *O_dev [[buffer(3)]],
+    constant SdpaPbgV3Params &p [[buffer(4)]],
+    uint2 tg [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    constexpr int D = 48;
+    constexpr int QS = 16;
+    constexpr int KT = 64;
+    const int h = int(tg.y);
+    const int n = int(p.T);
+    const int qa = int(tg.x) * 4 * QS + int(sg) * QS;
+    threadgroup bfloat Q_tg_all[4 * QS * D];
+    if (qa >= n || h >= int(p.H)) return;
+
+    const ulong hd = (ulong)p.H * uint(D);
+    const ulong qkvg_stride = 4ul * hd;
+    const ulong h_off = (ulong)h * uint(D);
+    device bfloat *base = const_cast<device bfloat *>(qkvg) + h_off;
+
+    typedef dextents<int32_t, 2> E2;
+    tensor<device bfloat, E2, tensor_inline> tQ(base, E2(D, n), array<int32_t, 2>{1, int32_t(qkvg_stride)});
+    tensor<device bfloat, E2, tensor_inline> tK(base + hd, E2(D, n), array<int32_t, 2>{1, int32_t(qkvg_stride)});
+    tensor<device bfloat, E2, tensor_inline> tV(base + 2ul * hd, E2(D, n), array<int32_t, 2>{1, int32_t(qkvg_stride)});
+    tensor<device bfloat, E2, tensor_inline> tB(
+        const_cast<device bfloat *>(B) + (ulong)h * (ulong)n * (ulong)p.bias_stride,
+        E2(int(p.bias_stride), n),
+        array<int32_t, 2>{1, int32_t(p.bias_stride)}
+    );
+
+    constexpr auto dS = matmul2d_descriptor(QS, KT, D, false, true, false);
+    constexpr auto dO = matmul2d_descriptor(QS, D, KT, false, false, false, matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<dS, execution_simdgroup> opS;
+    matmul2d<dO, execution_simdgroup> opO;
+
+    auto mQ = tQ.slice(0, qa);
+    auto mK0 = tK.slice(0, 0);
+    auto mV0 = tV.slice(0, 0);
+
+    // Avoid Apple Metal 4 bug where get_left_input_cooperative_tensor + Q.load corrupts D=48 Q@K^T.
+    // Stage q+q_bias in per-simdgroup threadgroup memory (1.5 KB/sg) and pass tensor_inline to opS.run.
+    threadgroup bfloat *q_sg = Q_tg_all + sg * uint(QS * D);
+    if (p.has_q_bias != 0u) {
+        for (uint idx = lane; idx < uint(QS * D); idx += 32u) {
+            const uint r = idx / uint(D);
+            const uint d = idx - r * uint(D);
+            const int qr = qa + int(r);
+            q_sg[idx] = (qr < n)
+                ? bfloat(float(base[(ulong)qr * qkvg_stride + d]) + q_bias[h_off + d])
+                : bfloat(0.0f);
+        }
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    tensor<threadgroup bfloat, E2, tensor_inline> mQ_tg(q_sg, E2(D, QS));
+
+    auto S = opS.template get_destination_cooperative_tensor<decltype(mQ), decltype(mK0), float>();
+    auto Sb = opS.template get_destination_cooperative_tensor<decltype(mQ), decltype(mK0), bfloat>();
+    auto Bb = opS.template get_destination_cooperative_tensor<decltype(mQ), decltype(mK0), bfloat>();
+    auto M = opS.template get_row_reduction_destination_cooperative_tensor<decltype(mQ), decltype(mK0), float>();
+    auto L = opS.template get_row_reduction_destination_cooperative_tensor<decltype(mQ), decltype(mK0), float>();
+    auto C = opS.template get_row_reduction_destination_cooperative_tensor<decltype(mQ), decltype(mK0), float>();
+    auto R = opS.template get_row_reduction_destination_cooperative_tensor<decltype(mQ), decltype(mK0), float>();
+    auto P0 = opO.template get_left_input_cooperative_tensor<bfloat, bfloat, float>(Sb);
+    auto O = opO.template get_destination_cooperative_tensor<decltype(P0), decltype(mV0), float>();
+
+    #pragma clang loop unroll(full)
+    for (uint16_t e = 0; e < O.get_capacity(); ++e) {
+        if (O.is_valid_element(e)) O[e] = 0.0f;
+    }
+    #pragma clang loop unroll(full)
+    for (uint16_t e = 0; e < M.get_capacity(); ++e) {
+        if (M.is_valid_element(e)) { M[e] = -1e30f; L[e] = 0.0f; }
+    }
+
+    for (int k0 = 0; k0 < n; k0 += KT) {
+        auto mK = tK.slice(0, k0);
+        auto mV = tV.slice(0, k0);
+        if (p.has_q_bias != 0u) opS.run(mQ_tg, mK, S); else opS.run(mQ, mK, S);
+        Bb.load(tB.slice(k0, qa));
+
+        #pragma clang loop unroll(full)
+        for (uint16_t e = 0; e < S.get_capacity(); ++e) {
+            if (S.is_valid_element(e)) S[e] = S[e] * p.scale_log2e + float(Bb[e]);
+        }
+
+        reduce_rows(S, R, reduction_operation::max, -INFINITY);
+        #pragma clang loop unroll(full)
+        for (uint16_t e = 0; e < M.get_capacity(); ++e) {
+            if (M.is_valid_element(e)) {
+                const float mn = max(M[e], R[e]);
+                C[e] = (mn > -INFINITY && M[e] > -1e29f) ? fast::exp2(M[e] - mn) : 0.0f;
+                M[e] = mn;
+            }
+        }
+        #pragma clang loop unroll(full)
+        for (uint16_t e = 0; e < S.get_capacity(); ++e) {
+            if (S.is_valid_element(e)) {
+                const float mv = *M.map_iterator(S.get_iterator(e));
+                const float pv = (mv > -INFINITY && S[e] > -INFINITY) ? fast::exp2(S[e] - mv) : 0.0f;
+                S[e] = pv;
+                Sb[e] = bfloat(pv);
+            }
+        }
+        reduce_rows(S, R, reduction_operation::sum, 0.0f);
+        #pragma clang loop unroll(full)
+        for (uint16_t e = 0; e < L.get_capacity(); ++e) {
+            if (L.is_valid_element(e)) L[e] = L[e] * C[e] + R[e];
+        }
+        #pragma clang loop unroll(full)
+        for (uint16_t e = 0; e < O.get_capacity(); ++e) {
+            if (O.is_valid_element(e)) O[e] *= *C.map_iterator(O.get_iterator(e));
+        }
+        auto P = opO.template get_left_input_cooperative_tensor<bfloat, bfloat, float>(Sb);
+        opO.run(P, mV, O);
+    }
+
+    device bfloat *out_base = O_dev + h_off;
+    #pragma clang loop unroll(full)
+    for (uint16_t e = 0; e < O.get_capacity(); ++e) {
+        if (O.is_valid_element(e)) {
+            auto ix = O.get_multidimensional_index(e);
+            const int d = int(ix[0]);
+            const int q = qa + int(ix[1]);
+            if (q >= n) continue;
+            const float g = float(base[(ulong)q * qkvg_stride + 3ul * hd + uint(d)]);
+            const float l = *L.map_iterator(O.get_iterator(e));
+            const float il = (l > 0.0f) ? (1.0f / l) : 0.0f;
+            out_base[(ulong)q * hd + uint(d)] = bfloat(O[e] * il * fast::divide(1.0f, 1.0f + fast::exp(-g)));
+        }
+    }
+}
+
+// ---- Small-M BF16->BF16 GEMMs (Diffusion) ----
+
+kernel void mpp_gemm_bf16_32x64_x16_y16_nt(
+    device bfloat *X [[buffer(0)]],
+    device bfloat *W [[buffer(1)]],
+    device const float *bias [[buffer(2)]],
+    device bfloat *Y [[buffer(3)]],
+    constant GemmParams &p [[buffer(4)]],
+    uint2 tg [[threadgroup_position_in_grid]]
+) {
+    mpp_gemm_nt_impl<bfloat, bfloat, bfloat, 32, 64>(X, W, bias, Y, p, tg);
+}
+
+kernel void mpp_gemm_bf16_32x128_x16_y16_nt(
+    device bfloat *X [[buffer(0)]],
+    device bfloat *W [[buffer(1)]],
+    device const float *bias [[buffer(2)]],
+    device bfloat *Y [[buffer(3)]],
+    constant GemmParams &p [[buffer(4)]],
+    uint2 tg [[threadgroup_position_in_grid]]
+) {
+    mpp_gemm_nt_impl<bfloat, bfloat, bfloat, 32, 128>(X, W, bias, Y, p, tg);
+}
+
+// ---- Fused Multiply-Inplace GEMM: Y[M, N] *= (X[M, K] @ W[N, K]^T) (all bfloat) ----
+
+template <int BM, int BN>
+inline void mpp_gemm_bf16_mul_inplace_impl(
+    device bfloat *X,
+    device bfloat *W,
+    device bfloat *Y,
+    constant GemmParams &p,
+    uint2 tg
+) {
+    constexpr auto desc = matmul2d_descriptor(
+        BM,
+        BN,
+        static_cast<int>(dynamic_extent),
+        false,
+        true,
+        false,
+        matmul2d_descriptor::mode::multiply
+    );
+    matmul2d<desc, execution_simdgroups<4>> op;
+
+    const int m0 = int(tg.y) * BM;
+    const int n0 = int(tg.x) * BN;
+    const int M = int(p.M);
+    const int N = int(p.N);
+    const int K = int(p.K);
+
+    auto tA = tensor<device bfloat, dextents<int32_t, 2>, tensor_inline>(X, dextents<int32_t, 2>(K, M));
+    auto tB = tensor<device bfloat, dextents<int32_t, 2>, tensor_inline>(W, dextents<int32_t, 2>(K, N));
+    auto mA = tA.slice(0, m0);
+    auto mB = tB.slice(0, n0);
+
+    auto cT = op.template get_destination_cooperative_tensor<decltype(mA), decltype(mB), float>();
+    #pragma clang loop unroll(full)
+    for (uint16_t e = 0; e < cT.get_capacity(); ++e) {
+        if (cT.is_valid_element(e)) cT[e] = 0.0f;
+    }
+    op.run(mA, mB, cT);
+
+    #pragma clang loop unroll(full)
+    for (uint16_t e = 0; e < cT.get_capacity(); ++e) {
+        if (cT.is_valid_element(e)) {
+            auto ids = cT.get_multidimensional_index(e);
+            const int gn = n0 + int(ids[0]);
+            const int gm = m0 + int(ids[1]);
+            if (gm < M && gn < N) {
+                const ulong idx = (ulong)gm * (ulong)N + (ulong)gn;
+                Y[idx] = bfloat(float(Y[idx]) * cT[e]);
+            }
+        }
+    }
+}
+
+kernel void mpp_gemm_bf16_mul_inplace_y16_32x128(
+    device bfloat *X [[buffer(0)]],
+    device bfloat *W [[buffer(1)]],
+    device bfloat *Y [[buffer(2)]],
+    constant GemmParams &p [[buffer(3)]],
+    uint2 tg [[threadgroup_position_in_grid]]
+) {
+    mpp_gemm_bf16_mul_inplace_impl<32, 128>(X, W, Y, p, tg);
+}
+
+kernel void mpp_gemm_bf16_mul_inplace_y16_64x128(
+    device bfloat *X [[buffer(0)]],
+    device bfloat *W [[buffer(1)]],
+    device bfloat *Y [[buffer(2)]],
+    constant GemmParams &p [[buffer(3)]],
+    uint2 tg [[threadgroup_position_in_grid]]
+) {
+    mpp_gemm_bf16_mul_inplace_impl<64, 128>(X, W, Y, p, tg);
+}
+
+// ---- Fused Gated-Add GEMM: A[M, N] += (X[M, K] @ W[N, K]^T) * gate_sig[M, N] ----
+
+template <int BM, int BN>
+inline void mpp_gemm_bf16_gated_add_impl(
+    device bfloat *X,
+    device bfloat *W,
+    device const float *gate_sig,
+    device float *A,
+    constant GemmParams &p,
+    uint2 tg
+) {
+    constexpr auto desc = matmul2d_descriptor(
+        BM,
+        BN,
+        static_cast<int>(dynamic_extent),
+        false,
+        true,
+        false,
+        matmul2d_descriptor::mode::multiply
+    );
+    matmul2d<desc, execution_simdgroups<4>> op;
+
+    const int m0 = int(tg.y) * BM;
+    const int n0 = int(tg.x) * BN;
+    const int M = int(p.M);
+    const int N = int(p.N);
+    const int K = int(p.K);
+
+    auto tA = tensor<device bfloat, dextents<int32_t, 2>, tensor_inline>(X, dextents<int32_t, 2>(K, M));
+    auto tB = tensor<device bfloat, dextents<int32_t, 2>, tensor_inline>(W, dextents<int32_t, 2>(K, N));
+    auto mA = tA.slice(0, m0);
+    auto mB = tB.slice(0, n0);
+
+    auto cT = op.template get_destination_cooperative_tensor<decltype(mA), decltype(mB), float>();
+    #pragma clang loop unroll(full)
+    for (uint16_t e = 0; e < cT.get_capacity(); ++e) {
+        if (cT.is_valid_element(e)) cT[e] = 0.0f;
+    }
+    op.run(mA, mB, cT);
+
+    #pragma clang loop unroll(full)
+    for (uint16_t e = 0; e < cT.get_capacity(); ++e) {
+        if (cT.is_valid_element(e)) {
+            auto ids = cT.get_multidimensional_index(e);
+            const int gn = n0 + int(ids[0]);
+            const int gm = m0 + int(ids[1]);
+            if (gm < M && gn < N) {
+                const ulong idx = (ulong)gm * (ulong)N + (ulong)gn;
+                A[idx] += cT[e] * gate_sig[idx];
+            }
+        }
+    }
+}
+
+kernel void mpp_gemm_bf16_gated_add_32x64(
+    device bfloat *X [[buffer(0)]],
+    device bfloat *W [[buffer(1)]],
+    device const float *gate_sig [[buffer(2)]],
+    device float *A [[buffer(3)]],
+    constant GemmParams &p [[buffer(4)]],
+    uint2 tg [[threadgroup_position_in_grid]]
+) {
+    mpp_gemm_bf16_gated_add_impl<32, 64>(X, W, gate_sig, A, p, tg);
+}
+
+kernel void mpp_gemm_bf16_gated_add_64x128(
+    device bfloat *X [[buffer(0)]],
+    device bfloat *W [[buffer(1)]],
+    device const float *gate_sig [[buffer(2)]],
+    device float *A [[buffer(3)]],
+    constant GemmParams &p [[buffer(4)]],
+    uint2 tg [[threadgroup_position_in_grid]]
+) {
+    mpp_gemm_bf16_gated_add_impl<64, 128>(X, W, gate_sig, A, p, tg);
+}

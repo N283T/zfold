@@ -5472,6 +5472,7 @@ kernel void metal_tri_ch_ln_to_bf16(
     }
 }
 
+// ============================================================================
 kernel void sigmoid_mul_add_bf16(
     device float *dst [[buffer(0)]],
     device const bfloat *gate [[buffer(1)]],
@@ -5665,5 +5666,405 @@ kernel void metal_tri_ch_bf16_ln_to_bf16(
                 dst[c] = bfloat(v);
             }
         }
+    }
+}
+
+// ============================================================================
+// Metal 4 v5: FP16 residual conversion, LayerNorm f16->bf16,
+//             Fused Diffusion AdaLN / Gate Split, and GPU Confidence Reduction
+// ============================================================================
+
+kernel void metal_f32_to_f16(
+    device const float *src [[buffer(0)]],
+    device half *dst [[buffer(1)]],
+    constant uint &n [[buffer(2)]],
+    uint i [[thread_position_in_grid]]
+) {
+    const uint base = i * 4u;
+    if (base + 3u < n) {
+        const float4 v = *(device const float4 *)(src + base);
+        *(device half4 *)(dst + base) = half4(clamp(v, float4(-65504.0f), float4(65504.0f)));
+    } else {
+        for (uint k = 0u; k < 4u && base + k < n; ++k) {
+            dst[base + k] = half(clamp(src[base + k], -65504.0f, 65504.0f));
+        }
+    }
+}
+
+kernel void metal_f16_to_f32(
+    device const half *src [[buffer(0)]],
+    device float *dst [[buffer(1)]],
+    constant uint &n [[buffer(2)]],
+    uint i [[thread_position_in_grid]]
+) {
+    const uint base = i * 4u;
+    if (base + 3u < n) {
+        *(device float4 *)(dst + base) = float4(*(device const half4 *)(src + base));
+    } else {
+        for (uint k = 0u; k < 4u && base + k < n; ++k) {
+            dst[base + k] = float(src[base + k]);
+        }
+    }
+}
+
+kernel void layer_norm_f16_to_bf16(
+    device const half *X [[buffer(0)]],
+    device const float *W [[buffer(1)]],
+    device const float *B [[buffer(2)]],
+    device bfloat *Y [[buffer(3)]],
+    constant NormParams &p [[buffer(4)]],
+    uint row [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint tg_size [[threads_per_threadgroup]]
+) {
+    if (row >= p.rows) return;
+    device const half *xr = X + (ulong)row * p.dim;
+    device bfloat *yr = Y + (ulong)row * p.dim;
+    const bool has_w = (p.flags & 1u) != 0u;
+    const bool has_b = (p.flags & 2u) != 0u;
+
+    if (tg_size == 32u && p.dim <= 256u) {
+        float reg[8];
+        const uint chunks = (p.dim + 31u) >> 5;
+        float sum = 0.0f;
+        for (uint c = 0u; c < chunks; ++c) {
+            const uint i = tid + c * 32u;
+            const float v = (i < p.dim) ? float(xr[i]) : 0.0f;
+            reg[c] = v;
+            sum += v;
+        }
+        const float mean = simd_sum(sum) / float(p.dim);
+        float vsum = 0.0f;
+        for (uint c = 0u; c < chunks; ++c) {
+            const uint i = tid + c * 32u;
+            if (i < p.dim) {
+                const float d = reg[c] - mean;
+                vsum += d * d;
+            }
+        }
+        const float inv_std = rsqrt(simd_sum(vsum) / float(p.dim) + p.eps);
+        for (uint c = 0u; c < chunks; ++c) {
+            const uint i = tid + c * 32u;
+            if (i < p.dim) {
+                float v = (reg[c] - mean) * inv_std;
+                if (has_w) v *= W[i];
+                if (has_b) v += B[i];
+                yr[i] = bfloat(v);
+            }
+        }
+        return;
+    }
+
+    threadgroup float sbuf_m[32];
+    threadgroup float sbuf_v[32];
+    float sum = 0.0f;
+    for (uint i = tid; i < p.dim; i += tg_size) sum += float(xr[i]);
+    sum = simd_sum(sum);
+    if ((tid & 31u) == 0u) sbuf_m[tid >> 5] = sum;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid < 32u) {
+        const float v = (tid < (tg_size + 31u) / 32u) ? sbuf_m[tid] : 0.0f;
+        const float tot = simd_sum(v);
+        if (tid == 0u) sbuf_m[0] = tot;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float mean = sbuf_m[0] / float(p.dim);
+
+    float vsum = 0.0f;
+    for (uint i = tid; i < p.dim; i += tg_size) {
+        const float d = float(xr[i]) - mean;
+        vsum += d * d;
+    }
+    vsum = simd_sum(vsum);
+    if ((tid & 31u) == 0u) sbuf_v[tid >> 5] = vsum;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid < 32u) {
+        const float v = (tid < (tg_size + 31u) / 32u) ? sbuf_v[tid] : 0.0f;
+        const float tot = simd_sum(v);
+        if (tid == 0u) sbuf_v[0] = tot;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float inv_std = rsqrt(sbuf_v[0] / float(p.dim) + p.eps);
+
+    for (uint i = tid; i < p.dim; i += tg_size) {
+        float v = (float(xr[i]) - mean) * inv_std;
+        if (has_w) v *= W[i];
+        if (has_b) v += B[i];
+        yr[i] = bfloat(v);
+    }
+}
+
+struct AdalnApplyParams {
+    uint rows;
+    uint dim;
+    float eps;
+};
+
+// out[r, c] = bfloat(LN(A[r, :])[c] * sigmoid(SB[r, c]) + SB[r, dim + c])
+kernel void metal_adaln_apply_bf16(
+    device const float *A [[buffer(0)]],
+    device const float *SB [[buffer(1)]],
+    device bfloat *out [[buffer(2)]],
+    constant AdalnApplyParams &p [[buffer(3)]],
+    uint row [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint tg_size [[threads_per_threadgroup]]
+) {
+    if (row >= p.rows) return;
+    device const float *ar = A + (ulong)row * p.dim;
+    device const float *sr = SB + (ulong)row * (2ul * p.dim);
+    device const float *br = sr + p.dim;
+    device bfloat *yr = out + (ulong)row * p.dim;
+
+    if (tg_size == 32u && p.dim <= 256u) {
+        float reg[8];
+        const uint chunks = (p.dim + 31u) >> 5;
+        float sum = 0.0f;
+        for (uint c = 0u; c < chunks; ++c) {
+            const uint i = tid + c * 32u;
+            const float v = (i < p.dim) ? ar[i] : 0.0f;
+            reg[c] = v;
+            sum += v;
+        }
+        const float mean = simd_sum(sum) / float(p.dim);
+        float vsum = 0.0f;
+        for (uint c = 0u; c < chunks; ++c) {
+            const uint i = tid + c * 32u;
+            if (i < p.dim) {
+                const float d = reg[c] - mean;
+                vsum += d * d;
+            }
+        }
+        const float inv_std = rsqrt(simd_sum(vsum) / float(p.dim) + p.eps);
+        for (uint c = 0u; c < chunks; ++c) {
+            const uint i = tid + c * 32u;
+            if (i < p.dim) {
+                const float xn = (reg[c] - mean) * inv_std;
+                const float sc = 1.0f / (1.0f + exp(-sr[i]));
+                yr[i] = bfloat(xn * sc + br[i]);
+            }
+        }
+        return;
+    }
+
+    threadgroup float sbuf_m[32];
+    threadgroup float sbuf_v[32];
+    float sum = 0.0f;
+    for (uint i = tid; i < p.dim; i += tg_size) sum += ar[i];
+    sum = simd_sum(sum);
+    if ((tid & 31u) == 0u) sbuf_m[tid >> 5] = sum;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid < 32u) {
+        const float v = (tid < (tg_size + 31u) / 32u) ? sbuf_m[tid] : 0.0f;
+        const float tot = simd_sum(v);
+        if (tid == 0u) sbuf_m[0] = tot;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float mean = sbuf_m[0] / float(p.dim);
+
+    float vsum = 0.0f;
+    for (uint i = tid; i < p.dim; i += tg_size) {
+        const float d = ar[i] - mean;
+        vsum += d * d;
+    }
+    vsum = simd_sum(vsum);
+    if ((tid & 31u) == 0u) sbuf_v[tid >> 5] = vsum;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid < 32u) {
+        const float v = (tid < (tg_size + 31u) / 32u) ? sbuf_v[tid] : 0.0f;
+        const float tot = simd_sum(v);
+        if (tid == 0u) sbuf_v[0] = tot;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float inv_std = rsqrt(sbuf_v[0] / float(p.dim) + p.eps);
+
+    for (uint i = tid; i < p.dim; i += tg_size) {
+        const float xn = (ar[i] - mean) * inv_std;
+        const float sc = 1.0f / (1.0f + exp(-sr[i]));
+        yr[i] = bfloat(xn * sc + br[i]);
+    }
+}
+
+// out[r, c] = bfloat(LN(A[r, :])[c] * scale_sig[r, c] + bias[r, c])
+kernel void metal_adaln_presig_bf16(
+    device const float *A [[buffer(0)]],
+    device const float *scale_sig [[buffer(1)]],
+    device const float *bias [[buffer(2)]],
+    device bfloat *out [[buffer(3)]],
+    constant AdalnApplyParams &p [[buffer(4)]],
+    uint row [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint tg_size [[threads_per_threadgroup]]
+) {
+    if (row >= p.rows) return;
+    device const float *ar = A + (ulong)row * p.dim;
+    device const float *sr = scale_sig + (ulong)row * p.dim;
+    device const float *br = bias + (ulong)row * p.dim;
+    device bfloat *yr = out + (ulong)row * p.dim;
+
+    if (tg_size == 32u && p.dim <= 256u) {
+        float reg[8];
+        const uint chunks = (p.dim + 31u) >> 5;
+        float sum = 0.0f;
+        for (uint c = 0u; c < chunks; ++c) {
+            const uint i = tid + c * 32u;
+            const float v = (i < p.dim) ? ar[i] : 0.0f;
+            reg[c] = v;
+            sum += v;
+        }
+        const float mean = simd_sum(sum) / float(p.dim);
+        float vsum = 0.0f;
+        for (uint c = 0u; c < chunks; ++c) {
+            const uint i = tid + c * 32u;
+            if (i < p.dim) {
+                const float d = reg[c] - mean;
+                vsum += d * d;
+            }
+        }
+        const float inv_std = rsqrt(simd_sum(vsum) / float(p.dim) + p.eps);
+        for (uint c = 0u; c < chunks; ++c) {
+            const uint i = tid + c * 32u;
+            if (i < p.dim) {
+                const float xn = (reg[c] - mean) * inv_std;
+                yr[i] = bfloat(xn * sr[i] + br[i]);
+            }
+        }
+        return;
+    }
+
+    threadgroup float sbuf_m[32];
+    threadgroup float sbuf_v[32];
+    float sum = 0.0f;
+    for (uint i = tid; i < p.dim; i += tg_size) sum += ar[i];
+    sum = simd_sum(sum);
+    if ((tid & 31u) == 0u) sbuf_m[tid >> 5] = sum;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid < 32u) {
+        const float v = (tid < (tg_size + 31u) / 32u) ? sbuf_m[tid] : 0.0f;
+        const float tot = simd_sum(v);
+        if (tid == 0u) sbuf_m[0] = tot;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float mean = sbuf_m[0] / float(p.dim);
+
+    float vsum = 0.0f;
+    for (uint i = tid; i < p.dim; i += tg_size) {
+        const float d = ar[i] - mean;
+        vsum += d * d;
+    }
+    vsum = simd_sum(vsum);
+    if ((tid & 31u) == 0u) sbuf_v[tid >> 5] = vsum;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid < 32u) {
+        const float v = (tid < (tg_size + 31u) / 32u) ? sbuf_v[tid] : 0.0f;
+        const float tot = simd_sum(v);
+        if (tid == 0u) sbuf_v[0] = tot;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float inv_std = rsqrt(sbuf_v[0] / float(p.dim) + p.eps);
+
+    for (uint i = tid; i < p.dim; i += tg_size) {
+        const float xn = (ar[i] - mean) * inv_std;
+        yr[i] = bfloat(xn * sr[i] + br[i]);
+    }
+}
+
+struct BiasSigSplitParams {
+    uint T;
+    uint n_blocks;
+    uint dim;
+};
+
+// Reads in[T, n_blocks * dim] bfloat, adds bias[n_blocks * dim] float, applies sigmoid,
+// writes out[n_blocks, T, dim] float.
+kernel void metal_bias_sigmoid_split(
+    device const bfloat *in [[buffer(0)]],
+    device const float *bias [[buffer(1)]],
+    device float *out [[buffer(2)]],
+    constant BiasSigSplitParams &p [[buffer(3)]],
+    uint3 gid [[thread_position_in_grid]]
+) {
+    const uint c = gid.x;
+    const uint t = gid.y;
+    const uint b = gid.z;
+    if (c >= p.dim || t >= p.T || b >= p.n_blocks) return;
+    const ulong col = (ulong)b * p.dim + c;
+    const float v = float(in[(ulong)t * ((ulong)p.n_blocks * p.dim) + col]) + bias[col];
+    out[((ulong)b * p.T + t) * p.dim + c] = 1.0f / (1.0f + exp(-v));
+}
+
+struct ConfPairReduceParams {
+    uint T;
+    float d0;
+};
+
+// 1 simdgroup (32 threads) per pair p in 0..T*T-1.
+// Computes exact softmax expectations for pTM/ipTM (pae), gPDE (pde), and contact prob (pdist[0..20]).
+kernel void boltz2_conf_pair_reduce(
+    device const float *pae_in [[buffer(0)]],
+    device const float *pae_ex [[buffer(1)]],
+    device const float *pde_in [[buffer(2)]],
+    device const float *pde_ex [[buffer(3)]],
+    device const float *pdist [[buffer(4)]],
+    device const uint *asym_id [[buffer(5)]],
+    device float *tm_out [[buffer(6)]],
+    device float *pde_out [[buffer(7)]],
+    device float *probc_out [[buffer(8)]],
+    constant ConfPairReduceParams &p [[buffer(9)]],
+    uint p_idx [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    const uint TT = p.T * p.T;
+    if (p_idx >= TT) return;
+    const uint i = p_idx / p.T;
+    const uint j = p_idx - i * p.T;
+    const bool same = (asym_id[i] == asym_id[j]);
+    const ulong off = (ulong)p_idx * 64ul;
+    const uint b0 = lane;
+    const uint b1 = lane + 32u;
+
+    // 1. PAE -> tm_out[p_idx]
+    {
+        device const float *row = (same ? pae_in : pae_ex) + off;
+        const float x0 = row[b0];
+        const float x1 = row[b1];
+        const float mx = simd_max(max(x0, x1));
+        const float e0 = exp(x0 - mx);
+        const float e1 = exp(x1 - mx);
+        const float sum_e = simd_sum(e0 + e1);
+        const float e_val0 = (0.5f + float(b0)) * 0.5f;
+        const float e_val1 = (0.5f + float(b1)) * 0.5f;
+        const float w0 = 1.0f / (1.0f + (e_val0 / p.d0) * (e_val0 / p.d0));
+        const float w1 = 1.0f / (1.0f + (e_val1 / p.d0) * (e_val1 / p.d0));
+        const float num = simd_sum(e0 * w0 + e1 * w1);
+        if (lane == 0u) tm_out[p_idx] = (sum_e > 0.0f) ? (num / sum_e) : 0.0f;
+    }
+
+    // 2. PDE -> pde_out[p_idx] (expected value in [0, 32])
+    {
+        device const float *row = (same ? pde_in : pde_ex) + off;
+        const float x0 = row[b0];
+        const float x1 = row[b1];
+        const float mx = simd_max(max(x0, x1));
+        const float e0 = exp(x0 - mx);
+        const float e1 = exp(x1 - mx);
+        const float sum_e = simd_sum(e0 + e1);
+        const float w0 = (0.5f + float(b0)) * (32.0f / 64.0f);
+        const float w1 = (0.5f + float(b1)) * (32.0f / 64.0f);
+        const float num = simd_sum(e0 * w0 + e1 * w1);
+        if (lane == 0u) pde_out[p_idx] = (sum_e > 0.0f) ? (num / sum_e) : 0.0f;
+    }
+
+    // 3. Distogram contact prob (first 20 bins) -> probc_out[p_idx]
+    {
+        device const float *row = pdist + off;
+        const float x0 = row[b0];
+        const float x1 = row[b1];
+        const float mx = simd_max(max(x0, x1));
+        const float e0 = exp(x0 - mx);
+        const float e1 = exp(x1 - mx);
+        const float sum_e = simd_sum(e0 + e1);
+        const float num = simd_sum((b0 < 20u) ? e0 : 0.0f);
+        if (lane == 0u) probc_out[p_idx] = (sum_e > 0.0f) ? (num / sum_e) : 0.0f;
     }
 }
