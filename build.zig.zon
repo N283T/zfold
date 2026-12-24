@@ -5,7 +5,7 @@
     .minimum_zig_version = "0.17.1",
     .dependencies = .{
         .zchem = .{
-            .url = "https://github.com/N283T/zchem/archive/af3271276704ee0327f171256e93f4f842e5fd83.tar.gz",
+            .url = "git+https://github.com/N283T/zchem.git#af3271276704ee0327f171256e93f4f842e5fd83",
             .hash = "zchem-0.3.0-QmKyIrjPyACnt-6fJaWoSnxYq7zIU-x2c9N2AHQzXHFW",
         },
     },

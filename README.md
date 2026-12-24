@@ -1,6 +1,7 @@
 # zfold
 
 [![Status: Alpha](https://img.shields.io/badge/status-alpha%20%2F%20active%20development-orange)](#alpha-status)
+[![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.25594942.svg)](https://doi.org/10.5281/zenodo.25594942)
 [![Zig 0.17.1](https://img.shields.io/badge/zig-0.17.1-f7a41d)](https://ziglang.org/)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
