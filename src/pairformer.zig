@@ -51,6 +51,7 @@ pub const Transition = struct {
     fc1: gpu.Linear,
     fc2: gpu.Linear,
     fc3: gpu.Linear,
+    fc12_bf16: ?gpu.WeightBuf = null,
 
     pub fn load(eng: *gpu.Engine, store: *const st.Store, prefix: []const u8, prefer_bf16: bool) !Transition {
         var b: [256]u8 = undefined;
@@ -61,7 +62,12 @@ pub const Transition = struct {
         const fc2 = try eng.loadLinear(store, try std.fmt.bufPrint(&b, "{s}.fc2", .{prefix}), false, prefer_bf16);
         errdefer fc2.deinit();
         const fc3 = try eng.loadLinear(store, try std.fmt.bufPrint(&b, "{s}.fc3", .{prefix}), false, prefer_bf16);
-        return .{ .norm = norm, .fc1 = fc1, .fc2 = fc2, .fc3 = fc3 };
+        errdefer fc3.deinit();
+        const fc12_bf16: ?gpu.WeightBuf = if (fc1.out_dim == fc2.out_dim and fc1.in_dim == fc2.in_dim)
+            try eng.concatBf16Weights(&.{ fc1.w, fc2.w })
+        else
+            null;
+        return .{ .norm = norm, .fc1 = fc1, .fc2 = fc2, .fc3 = fc3, .fc12_bf16 = fc12_bf16 };
     }
 
     pub fn deinit(self: Transition) void {
@@ -69,6 +75,7 @@ pub const Transition = struct {
         self.fc1.deinit();
         self.fc2.deinit();
         self.fc3.deinit();
+        if (self.fc12_bf16) |w| w.deinit();
     }
 
     /// Residual update: `x += fc3(silu(fc1(LN(x))) * fc2(LN(x)))`
@@ -85,6 +92,18 @@ pub const Transition = struct {
     ) void {
         const dim = self.fc1.in_dim;
         const hidden = self.fc1.out_dim;
+        if (eng.isMetalMppBf16() and self.fc12_bf16 != null and self.fc3.w.kind == .bf16 and
+            rows >= 64 and dim >= 64 and hidden >= 64 and
+            x_norm.len >= @as(usize, rows) * dim * 2 and
+            h1.len >= @as(usize, rows) * 2 * hidden * 2 and
+            h2.len >= @as(usize, rows) * hidden * 2)
+        {
+            eng.layerNormToBf16(enc, x, self.norm.w, self.norm.b, x_norm, rows, dim, ln_eps);
+            eng.gemmBf16X16(enc, x_norm, self.fc12_bf16.?, null, h1, rows, 2 * hidden, dim, true, false);
+            eng.swigluSplitBf16(enc, h1, h2, rows, hidden);
+            eng.gemmBf16X16(enc, h2, self.fc3.w, null, x, rows, self.fc3.out_dim, hidden, false, true);
+            return;
+        }
         self.norm.forward(eng, enc, x, x_norm, rows, dim);
         eng.linear(enc, x_norm, self.fc1, h1, rows);
         eng.linear(enc, x_norm, self.fc2, h2, rows);
@@ -101,6 +120,7 @@ pub const TriMul = struct {
     p_out: gpu.Linear,
     g_out: gpu.Linear,
     outgoing: bool,
+    pg_in_bf16: ?gpu.WeightBuf = null,
 
     pub fn load(eng: *gpu.Engine, store: *const st.Store, prefix: []const u8, outgoing: bool, prefer_bf16: bool) !TriMul {
         var b: [256]u8 = undefined;
@@ -115,6 +135,11 @@ pub const TriMul = struct {
         const p_out = try eng.loadLinear(store, try std.fmt.bufPrint(&b, "{s}.p_out", .{prefix}), false, prefer_bf16);
         errdefer p_out.deinit();
         const g_out = try eng.loadLinear(store, try std.fmt.bufPrint(&b, "{s}.g_out", .{prefix}), false, prefer_bf16);
+        errdefer g_out.deinit();
+        const pg_in_bf16: ?gpu.WeightBuf = if (p_in.out_dim == g_in.out_dim and p_in.in_dim == g_in.in_dim and p_in.out_dim == 2 * p_in.in_dim)
+            try eng.concatBf16Weights(&.{ p_in.w, g_in.w })
+        else
+            null;
         return .{
             .norm_in = norm_in,
             .p_in = p_in,
@@ -123,6 +148,7 @@ pub const TriMul = struct {
             .p_out = p_out,
             .g_out = g_out,
             .outgoing = outgoing,
+            .pg_in_bf16 = pg_in_bf16,
         };
     }
 
@@ -133,6 +159,7 @@ pub const TriMul = struct {
         self.norm_out.deinit();
         self.p_out.deinit();
         self.g_out.deinit();
+        if (self.pg_in_bf16) |w| w.deinit();
     }
 
     /// Residual update: `z += p_out(norm_out(contract(p_in(x) * sigmoid(g_in(x))))) * sigmoid(g_out(x))`
@@ -159,6 +186,23 @@ pub const TriMul = struct {
     ) void {
         const C = self.p_in.in_dim;
         const TT = T * T;
+        if (eng.isMetalMppBf16() and self.pg_in_bf16 != null and
+            self.p_out.w.kind == .bf16 and self.g_out.w.kind == .bf16 and
+            eng.canTriMulFusedBf16(T, C) and
+            sc.z_norm.len >= @as(usize, TT) * C * 2 and
+            sc.z_2c_a.len >= @as(usize, TT) * 4 * C * 2 and
+            sc.z_tmp1.len >= @as(usize, TT) * C * 2 and
+            sc.z_tmp2.len >= @as(usize, TT) * C * 2)
+        {
+            eng.layerNormToBf16(enc, z, self.norm_in.w, self.norm_in.b, sc.z_norm, TT, C, ln_eps);
+            eng.gemmBf16X16(enc, sc.z_norm, self.pg_in_bf16.?, null, sc.z_2c_a, TT, 4 * C, C, true, false);
+            if (eng.triMulFusedBf16(enc, sc.z_2c_a, pair_mask, self.norm_out.w, self.norm_out.b, sc.z_tmp1, T, C, self.outgoing, ln_eps)) {
+                eng.gemmBf16X16(enc, sc.z_tmp1, self.p_out.w, null, sc.z_tmp2, TT, C, C, true, false);
+                eng.gemmBf16X16(enc, sc.z_norm, self.g_out.w, null, sc.z_tmp1, TT, C, C, true, false);
+                eng.sigmoidMulAddBf16(enc, z, sc.z_tmp1, sc.z_tmp2, TT * C);
+                return;
+            }
+        }
         self.norm_in.forward(eng, enc, z, sc.z_norm, TT, C);
         eng.linear(enc, sc.z_norm, self.p_in, sc.z_2c_a, TT);
         eng.linear(enc, sc.z_norm, self.g_in, sc.z_2c_b, TT);
@@ -185,6 +229,7 @@ pub const TriAttn = struct {
     num_heads: u32,
     head_dim: u32,
     starting: bool,
+    qkvg_bf16: ?gpu.WeightBuf = null,
 
     pub fn load(eng: *gpu.Engine, store: *const st.Store, prefix: []const u8, starting: bool, prefer_bf16: bool) !TriAttn {
         var b: [256]u8 = undefined;
@@ -201,7 +246,13 @@ pub const TriAttn = struct {
         const g = try eng.loadLinear(store, try std.fmt.bufPrint(&b, "{s}.mha.linear_g", .{prefix}), false, prefer_bf16);
         errdefer g.deinit();
         const o = try eng.loadLinear(store, try std.fmt.bufPrint(&b, "{s}.mha.linear_o", .{prefix}), false, prefer_bf16);
+        errdefer o.deinit();
         const num_heads = linear_b.out_dim;
+        const qkvg_bf16: ?gpu.WeightBuf = if (q.out_dim == k.out_dim and q.out_dim == v.out_dim and q.out_dim == g.out_dim and
+            q.in_dim == k.in_dim and q.in_dim == v.in_dim and q.in_dim == g.in_dim)
+            try eng.concatBf16Weights(&.{ q.w, k.w, v.w, g.w })
+        else
+            null;
         return .{
             .norm = norm,
             .linear_b = linear_b,
@@ -213,6 +264,7 @@ pub const TriAttn = struct {
             .num_heads = num_heads,
             .head_dim = q.out_dim / num_heads,
             .starting = starting,
+            .qkvg_bf16 = qkvg_bf16,
         };
     }
 
@@ -224,6 +276,7 @@ pub const TriAttn = struct {
         self.v.deinit();
         self.g.deinit();
         self.o.deinit();
+        if (self.qkvg_bf16) |w| w.deinit();
     }
 
     pub fn forwardAdd(
@@ -248,6 +301,21 @@ pub const TriAttn = struct {
     ) void {
         const C = self.q.in_dim;
         const TT = T * T;
+        const HD = self.num_heads * self.head_dim;
+        if (eng.isMetalMppBf16() and self.qkvg_bf16 != null and
+            self.linear_b.w.kind == .bf16 and self.o.w.kind == .bf16 and
+            T >= 32 and (self.head_dim == 32 or self.head_dim == 64) and C >= 32 and
+            sc.z_norm.len >= @as(usize, TT) * C * 2 and
+            sc.z_trans_h1.len >= @as(usize, TT) * 4 * HD * 2 and
+            sc.tri_o.len >= @as(usize, TT) * HD * 2)
+        {
+            eng.layerNormToBf16(enc, z, self.norm.w, self.norm.b, sc.z_norm, TT, C, ln_eps);
+            eng.gemmBf16X16(enc, sc.z_norm, self.linear_b.w, null, sc.tri_bias, TT, self.num_heads, C, false, false);
+            eng.gemmBf16X16(enc, sc.z_norm, self.qkvg_bf16.?, null, sc.z_trans_h1, TT, 4 * HD, C, true, false);
+            _ = eng.triAttnQkvgBf16(enc, sc.z_trans_h1, sc.tri_bias, pair_mask, sc.tri_o, T, self.num_heads, self.head_dim, self.starting);
+            eng.gemmBf16X16(enc, sc.tri_o, self.o.w, null, z, TT, self.o.out_dim, self.o.in_dim, false, true);
+            return;
+        }
         self.norm.forward(eng, enc, z, sc.z_norm, TT, C);
         eng.linear(enc, sc.z_norm, self.linear_b, sc.tri_bias, TT);
         eng.linear(enc, sc.z_norm, self.q, sc.tri_q, TT);

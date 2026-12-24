@@ -5230,3 +5230,258 @@ kernel void metal_tri_ch_f32_to_row(
         }
     }
 }
+
+// ============================================================================
+// End-to-End BF16 Pairformer Fused Kernels (Metal)
+// ============================================================================
+
+kernel void layer_norm_f32_to_bf16(
+    device const float *X [[buffer(0)]],
+    device const float *W [[buffer(1)]],
+    device const float *B [[buffer(2)]],
+    device bfloat *Y [[buffer(3)]],
+    constant NormParams &p [[buffer(4)]],
+    uint row [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint tg_size [[threads_per_threadgroup]]
+) {
+    if (row >= p.rows) return;
+    device const float *xr = X + (ulong)row * p.dim;
+    device bfloat *yr = Y + (ulong)row * p.dim;
+    const bool has_w = (p.flags & 1) != 0;
+    const bool has_b = (p.flags & 2) != 0;
+
+    if (tg_size == 32 && p.dim <= 256) {
+        float reg[8];
+        const uint chunks = (p.dim + 31) >> 5;
+        float sum = 0.0f;
+        for (uint c = 0; c < chunks; c++) {
+            const uint i = tid + c * 32;
+            const float v = (i < p.dim) ? xr[i] : 0.0f;
+            reg[c] = v;
+            sum += v;
+        }
+        const float mean = simd_sum(sum) / float(p.dim);
+        float vsum = 0.0f;
+        for (uint c = 0; c < chunks; c++) {
+            const uint i = tid + c * 32;
+            if (i < p.dim) {
+                const float d = reg[c] - mean;
+                vsum += d * d;
+            }
+        }
+        const float inv_std = rsqrt(simd_sum(vsum) / float(p.dim) + p.eps);
+        for (uint c = 0; c < chunks; c++) {
+            const uint i = tid + c * 32;
+            if (i < p.dim) {
+                float v = (reg[c] - mean) * inv_std;
+                if (has_w) v *= W[i];
+                if (has_b) v += B[i];
+                yr[i] = bfloat(v);
+            }
+        }
+        return;
+    }
+
+    threadgroup float sbuf_m[32];
+    threadgroup float sbuf_v[32];
+    float sum = 0.0f;
+    for (uint i = tid; i < p.dim; i += tg_size) sum += xr[i];
+    sum = simd_sum(sum);
+    if (tid % 32 == 0) sbuf_m[tid / 32] = sum;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid < 32) {
+        float v = (tid < (tg_size + 31) / 32) ? sbuf_m[tid] : 0.0f;
+        float tot = simd_sum(v);
+        if (tid == 0) sbuf_m[0] = tot;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float mean = sbuf_m[0] / float(p.dim);
+
+    float vsum = 0.0f;
+    for (uint i = tid; i < p.dim; i += tg_size) {
+        float d = xr[i] - mean;
+        vsum += d * d;
+    }
+    vsum = simd_sum(vsum);
+    if (tid % 32 == 0) sbuf_v[tid / 32] = vsum;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid < 32) {
+        float v = (tid < (tg_size + 31) / 32) ? sbuf_v[tid] : 0.0f;
+        float tot = simd_sum(v);
+        if (tid == 0) sbuf_v[0] = tot;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float inv_std = rsqrt(sbuf_v[0] / float(p.dim) + p.eps);
+
+    for (uint i = tid; i < p.dim; i += tg_size) {
+        float v = (xr[i] - mean) * inv_std;
+        if (has_w) v *= W[i];
+        if (has_b) v += B[i];
+        yr[i] = bfloat(v);
+    }
+}
+
+kernel void swiglu_split_bf16(
+    device const bfloat *X [[buffer(0)]],
+    device bfloat *O [[buffer(1)]],
+    constant SplitParams &p [[buffer(2)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    const uint j = gid.x, r = gid.y;
+    if (r >= p.rows || j >= p.half_dim) return;
+    const ulong base = (ulong)r * (2u * p.half_dim);
+    O[(ulong)r * p.half_dim + j] = bfloat(silu_f(float(X[base + j])) * float(X[base + p.half_dim + j]));
+}
+
+struct TriPgParams {
+    uint T;
+    uint C;
+    uint c_off;
+    uint c_chunk;
+    uint has_mask;
+};
+
+// Reads fused pg_bf16 [T*T, 4*C] (p=[0..2C], g=[2C..4C]) + optional pair_mask [T*T] f32,
+// applies p * sigmoid(g) * mask, and writes transposed a_ch, b_ch [c_chunk, T*T] bfloat.
+kernel void metal_tri_pg_sigmoid_to_ch_bf16(
+    device const bfloat *PG [[buffer(0)]],
+    device const float *pair_mask [[buffer(1)]],
+    device bfloat *a_ch [[buffer(2)]],
+    device bfloat *b_ch [[buffer(3)]],
+    constant TriPgParams &p [[buffer(4)]],
+    uint2 tg [[threadgroup_position_in_grid]],
+    uint2 ltid [[thread_position_in_threadgroup]]
+) {
+    threadgroup bfloat tileA[32 * 33];
+    threadgroup bfloat tileB[32 * 33];
+    const uint tx = ltid.x;
+    const uint ty = ltid.y;
+    const uint r0 = tg.x * 32u;
+    const uint c0 = tg.y * 32u;
+    const uint total_p = p.T * p.T;
+    const ulong plane = (ulong)total_p;
+    const ulong stride = (ulong)p.C * 4ul;
+
+    for (uint ky = 0u; ky < 32u; ky += 8u) {
+        const uint p_idx = r0 + ty + ky;
+        const uint lc = c0 + tx;
+        bfloat va = bfloat(0.0f);
+        bfloat vb = bfloat(0.0f);
+        if (p_idx < total_p && lc < p.c_chunk) {
+            const float m = (p.has_mask != 0u) ? pair_mask[p_idx] : 1.0f;
+            const ulong gc = (ulong)(p.c_off + lc);
+            const ulong base = (ulong)p_idx * stride + gc;
+            const float pa = float(PG[base]);
+            const float pb = float(PG[base + p.C]);
+            const float ga = float(PG[base + 2ul * p.C]);
+            const float gb = float(PG[base + 3ul * p.C]);
+            const float sa = 1.0f / (1.0f + exp(-ga));
+            const float sb = 1.0f / (1.0f + exp(-gb));
+            va = bfloat(pa * sa * m);
+            vb = bfloat(pb * sb * m);
+        }
+        tileA[(ty + ky) * 33u + tx] = va;
+        tileB[(ty + ky) * 33u + tx] = vb;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (uint ky = 0u; ky < 32u; ky += 8u) {
+        const uint lc = c0 + ty + ky;
+        const uint p_idx = r0 + tx;
+        if (p_idx < total_p && lc < p.c_chunk) {
+            const ulong dst = (ulong)lc * plane + p_idx;
+            a_ch[dst] = tileA[tx * 33u + (ty + ky)];
+            b_ch[dst] = tileB[tx * 33u + (ty + ky)];
+        }
+    }
+}
+
+struct TriLnParams {
+    uint T;
+    uint C;
+    float eps;
+    uint flags;
+};
+
+// Transposes o_ch [C, T*T] float -> [T*T, C], applies LayerNorm(W, B, eps), writes bfloat.
+// Requires C <= 128; processes 32 pair rows per 256-thread (8 simdgroup) threadgroup.
+kernel void metal_tri_ch_ln_to_bf16(
+    device const float *o_ch [[buffer(0)]],
+    device const float *W [[buffer(1)]],
+    device const float *B [[buffer(2)]],
+    device bfloat *out [[buffer(3)]],
+    constant TriLnParams &p [[buffer(4)]],
+    uint2 tg [[threadgroup_position_in_grid]],
+    uint2 ltid [[thread_position_in_threadgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    threadgroup float smem[32 * 129];
+    const uint total_p = p.T * p.T;
+    const ulong plane = (ulong)total_p;
+    const uint p0 = tg.x * 32u;
+    const uint tx = ltid.x; // 0..31 -> pair row within block
+    const uint ty = ltid.y; // 0..7  -> channel stride
+    const bool has_w = (p.flags & 1u) != 0u;
+    const bool has_b = (p.flags & 2u) != 0u;
+
+    // Coalesced read across tx (consecutive p_idx in o_ch)
+    for (uint c = ty; c < p.C; c += 8u) {
+        const uint p_idx = p0 + tx;
+        const float v = (p_idx < total_p) ? o_ch[(ulong)c * plane + p_idx] : 0.0f;
+        smem[tx * 129u + c] = v;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    // 8 simdgroups x 4 rows = 32 rows; coalesced write across lane
+    for (uint r = sg; r < 32u; r += 8u) {
+        const uint p_idx = p0 + r;
+        if (p_idx >= total_p) continue;
+        float reg[4];
+        float sum = 0.0f;
+        #pragma clang loop unroll(full)
+        for (uint k = 0u; k < 4u; ++k) {
+            const uint c = lane + k * 32u;
+            const float v = (c < p.C) ? smem[r * 129u + c] : 0.0f;
+            reg[k] = v;
+            sum += v;
+        }
+        const float mean = simd_sum(sum) / float(p.C);
+        float vsum = 0.0f;
+        #pragma clang loop unroll(full)
+        for (uint k = 0u; k < 4u; ++k) {
+            const uint c = lane + k * 32u;
+            if (c < p.C) {
+                const float d = reg[k] - mean;
+                vsum += d * d;
+            }
+        }
+        const float inv_std = rsqrt(simd_sum(vsum) / float(p.C) + p.eps);
+        device bfloat *dst = out + (ulong)p_idx * p.C;
+        #pragma clang loop unroll(full)
+        for (uint k = 0u; k < 4u; ++k) {
+            const uint c = lane + k * 32u;
+            if (c < p.C) {
+                float v = (reg[k] - mean) * inv_std;
+                if (has_w) v *= W[c];
+                if (has_b) v += B[c];
+                dst[c] = bfloat(v);
+            }
+        }
+    }
+}
+
+kernel void sigmoid_mul_add_bf16(
+    device float *dst [[buffer(0)]],
+    device const bfloat *gate [[buffer(1)]],
+    device const bfloat *val [[buffer(2)]],
+    constant uint &n [[buffer(3)]],
+    uint i [[thread_position_in_grid]]
+) {
+    if (i < n) {
+        const float g = float(gate[i]);
+        const float s = 1.0f / (1.0f + exp(-g));
+        dst[i] += s * float(val[i]);
+    }
+}
