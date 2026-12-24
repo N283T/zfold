@@ -264,6 +264,17 @@ Requires Zig `0.17.1` on Apple silicon macOS (`aarch64-macos`) with `../zchem` c
 ```bash
 zig build -Doptimize=ReleaseFast
 zig build test --summary all
+
+# System & model readiness check (GPU, Metal 4 MPP, checkpoints, and weight caches)
+./zig-out/bin/zfold --doctor
+
+# Zero-copy GPU weight cache management (instant, never deletes .safetensors)
+./zig-out/bin/zfold --list-cache
+./zig-out/bin/zfold --warm-cache --model boltz2,af3,openfold --bf16
+./zig-out/bin/zfold --clear-cache --model openfold
+./zig-out/bin/zfold --model boltz2 --bf16 --no-weight-cache --sequence ...
+./zig-out/bin/zfold --model boltz2 --bf16 --rebuild-weight-cache --sequence ...
+./zig-out/bin/zfold --model boltz2 --bf16 --weight-cache-dir /path/to/cache --sequence ...
 ```
 
 ### Model Weights

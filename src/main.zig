@@ -77,6 +77,13 @@ const usage_text =
     \\      --device MODE        Compute device: auto (Metal on macOS, CUDA on Linux, CPU fallback), metal, cuda, or cpu
     \\      --threads N          CPU worker threads when running with --device cpu (default: auto CPU count)
     \\      --no-mpp             Disable Metal 4 TensorOps MPP fast paths (A/B compare against MSL 3.1)
+    \\      --no-weight-cache    Disable zero-copy mmap GPU weight cache (same as ZFOLD_NO_WEIGHT_CACHE=1)
+    \\      --rebuild-weight-cache Force rebuilding weight cache files on load
+    \\      --weight-cache-dir D Store/read weight caches inside DIR (same as ZFOLD_WEIGHT_CACHE_DIR)
+    \\      --list-cache         List GPU weight cache files, sizes, modes, and valid/stale status (no GPU init)
+    \\      --clear-cache        Delete GPU weight cache files (all, or filtered by --model; never deletes .safetensors)
+    \\      --warm-cache         Pre-build GPU weight cache(s) for --model (comma-separated allowed) and exit
+    \\      --doctor             Report GPU/Metal 4/MPP status, installed models, and weight cache summary
     \\      --bench-kernels      Run Metal GEMM/TriMul/SDPA kernel microbenchmarks and exit
     \\      --cache-dir DIR      Weight cache root (default: ~/.cache/simplefold2)
     \\      --boltz2-dir DIR     Override Boltz-2 safetensors directory (default: ~/.cache/zfold/boltz2)
@@ -188,6 +195,13 @@ const Config = struct {
     quant_set: bool = false,
     device_mode: zfold.gpu.DeviceMode = .auto,
     no_mpp: bool = false,
+    no_weight_cache: bool = false,
+    rebuild_weight_cache: bool = false,
+    weight_cache_dir: ?[]const u8 = null,
+    list_cache: bool = false,
+    clear_cache: bool = false,
+    warm_cache: bool = false,
+    doctor: bool = false,
     bench_kernels: bool = false,
     threads: usize = 0,
     cache_dir: ?[]const u8 = null,
@@ -535,6 +549,20 @@ fn parseArgs(arena: std.mem.Allocator, args: []const []const u8) !Config {
             c.dump_vel0 = nextVal(args, &i, a);
         } else if (std.mem.eql(u8, a, "--no-mpp")) {
             c.no_mpp = true;
+        } else if (std.mem.eql(u8, a, "--no-weight-cache")) {
+            c.no_weight_cache = true;
+        } else if (std.mem.eql(u8, a, "--rebuild-weight-cache")) {
+            c.rebuild_weight_cache = true;
+        } else if (std.mem.eql(u8, a, "--weight-cache-dir")) {
+            c.weight_cache_dir = nextVal(args, &i, a);
+        } else if (std.mem.eql(u8, a, "--list-cache")) {
+            c.list_cache = true;
+        } else if (std.mem.eql(u8, a, "--clear-cache")) {
+            c.clear_cache = true;
+        } else if (std.mem.eql(u8, a, "--warm-cache")) {
+            c.warm_cache = true;
+        } else if (std.mem.eql(u8, a, "--doctor")) {
+            c.doctor = true;
         } else if (std.mem.eql(u8, a, "--bench-kernels")) {
             c.bench_kernels = true;
         } else if (std.mem.eql(u8, a, "-q") or std.mem.eql(u8, a, "--quiet")) {
@@ -548,7 +576,7 @@ fn parseArgs(arena: std.mem.Allocator, args: []const []const u8) !Config {
     c.template_paths = try tmpl_arr.toOwnedSlice(arena);
     c.pocket_specs = try pocket_arr.toOwnedSlice(arena);
     c.contact_specs = try contact_arr.toOwnedSlice(arena);
-    const has_any = (c.bench_kernels or c.input_spec_path != null or c.embed_batch != null or c.sequence != null or c.fasta != null or c.dna != null or c.rna != null or c.smiles_list.len > 0 or c.ccd_list.len > 0 or c.input_structure != null);
+    const has_any = (c.list_cache or c.clear_cache or c.warm_cache or c.doctor or c.bench_kernels or c.input_spec_path != null or c.embed_batch != null or c.sequence != null or c.fasta != null or c.dna != null or c.rna != null or c.smiles_list.len > 0 or c.ccd_list.len > 0 or c.input_structure != null);
     if (!has_any) fail("provide --input, --embed-batch, --sequence, --fasta, --dna, --rna, --smiles, --ccd, or --input-structure (see --help)", .{});
     return c;
 }
@@ -1367,13 +1395,35 @@ pub fn main(init: std.process.Init) !void {
 
     const home = init.environ_map.get("HOME") orelse ".";
     const sf2_cache_env = init.environ_map.get("SIMPLEFOLD2_CACHE");
+    const wcache_dir_env = init.environ_map.get("ZFOLD_WEIGHT_CACHE_DIR");
+    const no_wcache_env = init.environ_map.get("ZFOLD_NO_WEIGHT_CACHE") != null;
+
+    if (cfg.list_cache) {
+        try runListCache(arena, io, &cfg, home, sf2_cache_env, wcache_dir_env);
+        return;
+    }
+    if (cfg.clear_cache) {
+        try runClearCache(arena, io, &cfg, home, sf2_cache_env, wcache_dir_env);
+        return;
+    }
 
     var eng = zfold.gpu.Engine.initWithOptions(cfg.device_mode, cfg.threads) catch |err| fail("Compute engine init: {s}", .{@errorName(err)});
     defer eng.deinit();
     eng.quant_mode = cfg.quant_mode;
     eng.bf16_mode = cfg.bf16;
     eng.disable_mpp = cfg.no_mpp;
+    eng.disable_weight_cache = cfg.no_weight_cache;
+    eng.rebuild_weight_cache = cfg.rebuild_weight_cache;
+    eng.weight_cache_dir = cfg.weight_cache_dir;
 
+    if (cfg.doctor) {
+        try runDoctor(arena, io, &eng, &cfg, home, sf2_cache_env, wcache_dir_env, no_wcache_env);
+        return;
+    }
+    if (cfg.warm_cache) {
+        try runWarmCache(arena, gpa, io, &eng, &cfg, home, sf2_cache_env, no_wcache_env);
+        return;
+    }
     if (cfg.bench_kernels) {
         try eng.benchKernels();
         return;
@@ -1578,9 +1628,10 @@ fn runSimpleFold2(
             var m_e1 = zfold.e1.Model.load(gpa, eng, e1_dir) catch |err| fail("E1 load ({s}): {s}", .{ e1_dir, @errorName(err) });
             defer m_e1.deinit();
             const t1 = std.Io.Clock.awake.now(io);
+            const e1_tag = eng.lastWeightCacheTag();
             e1_raw = try m_e1.embedProtein(gpa, eng, &pf, msa_const_views);
             const t2 = std.Io.Clock.awake.now(io);
-            if (!cfg.quiet) std.debug.print("      E1-600M done (load {d:.0} ms, infer {d:.0} ms)\n", .{ elapsedMs(t0, t1), elapsedMs(t1, t2) });
+            if (!cfg.quiet) std.debug.print("      E1-600M done (load {d:.0} ms{s}, infer {d:.0} ms)\n", .{ elapsedMs(t0, t1), e1_tag, elapsedMs(t1, t2) });
         }
         // ESMC-6B
         {
@@ -1589,9 +1640,10 @@ fn runSimpleFold2(
             var m_esmc = zfold.esmc.Model.load(gpa, eng, esmc_dir, cfg.bf16) catch |err| fail("ESMC load ({s}): {s}", .{ esmc_dir, @errorName(err) });
             defer m_esmc.deinit();
             const t1 = std.Io.Clock.awake.now(io);
+            const esmc_tag = eng.lastWeightCacheTag();
             esmc_raw = try m_esmc.embedProtein(gpa, eng, &pf);
             const t2 = std.Io.Clock.awake.now(io);
-            if (!cfg.quiet) std.debug.print("      ESMC-6B done (load {d:.0} ms, infer {d:.0} ms)\n", .{ elapsedMs(t0, t1), elapsedMs(t1, t2) });
+            if (!cfg.quiet) std.debug.print("      ESMC-6B done (load {d:.0} ms{s}, infer {d:.0} ms)\n", .{ elapsedMs(t0, t1), esmc_tag, elapsedMs(t1, t2) });
         }
     }
     defer gpa.free(e1_raw);
@@ -1674,6 +1726,7 @@ fn runSimpleFold2(
         var m_sf2 = zfold.sf2.Model.load(gpa, eng, sf2_dir, cfg.bf16) catch |err| fail("SimpleFold2 load ({s}): {s}", .{ sf2_dir, @errorName(err) });
         defer m_sf2.deinit();
         const t1 = std.Io.Clock.awake.now(io);
+        const sf2_tag = eng.lastWeightCacheTag();
         const list = try m_sf2.sampleMany(gpa, eng, &pf, e1_raw, esmc_raw, K, .{
             .num_steps = cfg.steps,
             .seed = cfg.seed,
@@ -1683,7 +1736,7 @@ fn runSimpleFold2(
             .quiet = cfg.quiet,
         });
         const t2 = std.Io.Clock.awake.now(io);
-        if (!cfg.quiet) std.debug.print("      SimpleFold2 done (load {d:.0} ms, sample {d:.0} ms)\n", .{ elapsedMs(t0, t1), elapsedMs(t1, t2) });
+        if (!cfg.quiet) std.debug.print("      SimpleFold2 done (load {d:.0} ms{s}, sample {d:.0} ms)\n", .{ elapsedMs(t0, t1), sf2_tag, elapsedMs(t1, t2) });
         break :blk list;
     };
     defer {
@@ -2614,7 +2667,7 @@ fn runBoltz2(
     var model = zfold.boltz2.Boltz2.load(gpa, eng, &store, cfg.bf16) catch |err| fail("Boltz-2 load: {s}", .{@errorName(err)});
     defer model.deinit();
     const t1 = std.Io.Clock.awake.now(io);
-    if (!cfg.quiet) std.debug.print("      Boltz-2 loaded in {d:.0} ms\n", .{elapsedMs(t0, t1)});
+    if (!cfg.quiet) std.debug.print("      Boltz-2 loaded in {d:.0} ms{s}\n", .{ elapsedMs(t0, t1), eng.lastWeightCacheTag() });
 
     var trunk = blk: {
         if (cfg.load_emb) |epath| {
@@ -3064,7 +3117,7 @@ fn runBioEmu2(
         var model = zfold.bioemu2.BioEmu2.load(gpa, eng, &store, cfg.bf16) catch |err| fail("BioEmu2 load: {s}", .{@errorName(err)});
         defer model.deinit();
         const t1 = std.Io.Clock.awake.now(io);
-        if (!cfg.quiet) std.debug.print("      BioEmu2 loaded in {d:.0} ms\n", .{elapsedMs(t0, t1)});
+        if (!cfg.quiet) std.debug.print("      BioEmu2 loaded in {d:.0} ms{s}\n", .{ elapsedMs(t0, t1), eng.lastWeightCacheTag() });
 
         if (!cfg.quiet) std.debug.print("[2/3] Running BioEmu2 PairMixer trunk ({d} passes, S={d} MSA rows, L={d} tokens)...\n", .{ cfg.recycles + 1, inp.n_msa, inp.n_tokens });
         var trunk = try model.runTrunk(eng, &inp, cfg.bioemu2_mode, cfg.recycles);
@@ -3252,12 +3305,13 @@ fn runAf2(
     var model = try zfold.af2.AlphaFold2.load(gpa, eng, &store, cfg.bf16);
     defer model.deinit();
     const t2 = std.Io.Clock.awake.now(io);
-    if (!cfg.quiet) std.debug.print("      {s} ({s}, {d} extra + {d} evoformer blocks) loaded in {d:.0} ms\n", .{
+    if (!cfg.quiet) std.debug.print("      {s} ({s}, {d} extra + {d} evoformer blocks) loaded in {d:.0} ms{s}\n", .{
         short_label,
         if (model.is_multimer) "multimer" else "monomer",
         model.extra_blocks.len,
         model.evo_blocks.len,
         elapsedMs(t1, t2),
+        eng.lastWeightCacheTag(),
     });
 
     // Optional A3M MSA (CLI --msa or inline AF3 JSON / YAML)
@@ -3442,10 +3496,11 @@ fn runEsmfold2(
         }
         var esmc_model = try zfold.esmc.Model.load(gpa, eng, esmc_dir, cfg.bf16);
         defer esmc_model.deinit();
+        const esmc_tag = eng.lastWeightCacheTag();
         var model = try zfold.esmfold2.Model.load(gpa, eng, ef2_path, cfg.bf16);
         defer model.deinit();
         const t1 = std.Io.Clock.awake.now(io);
-        if (!cfg.quiet) std.debug.print("      Loaded in {d:.0} ms\n", .{elapsedMs(t0, t1)});
+        if (!cfg.quiet) std.debug.print("      Loaded in {d:.0} ms{s}\n", .{ elapsedMs(t0, t1), if (esmc_tag.len > 0) esmc_tag else eng.lastWeightCacheTag() });
 
         if (cfg.esmfold2_oracle) |odir| {
             std.debug.print("[oracle] Verifying ESMFold2 FP32 parity against {s}...\n", .{odir});
@@ -3698,7 +3753,7 @@ fn runAf3(
         var model = try zfold.af3.Model.load(gpa, eng, af3_path, cfg.bf16);
         defer model.deinit();
         const t1 = std.Io.Clock.awake.now(io);
-        if (!cfg.quiet) std.debug.print("      Loaded in {d:.0} ms\n", .{elapsedMs(t0, t1)});
+        if (!cfg.quiet) std.debug.print("      Loaded in {d:.0} ms{s}\n", .{ elapsedMs(t0, t1), eng.lastWeightCacheTag() });
 
         var trunk = blk: {
             if (cfg.load_emb) |epath| {
@@ -3952,7 +4007,7 @@ fn runProtenix2(
         var model = try zfold.protenix2.Model.load(gpa, eng, px2_path, cfg.bf16);
         defer model.deinit();
         const t1 = std.Io.Clock.awake.now(io);
-        if (!cfg.quiet) std.debug.print("      Loaded in {d:.0} ms\n", .{elapsedMs(t0, t1)});
+        if (!cfg.quiet) std.debug.print("      Loaded in {d:.0} ms{s}\n", .{ elapsedMs(t0, t1), eng.lastWeightCacheTag() });
 
         if (cfg.protenix2_oracle) |odir| {
             std.debug.print("[oracle] Verifying Protenix-2 FP32 parity against {s} (cycles={d})...\n", .{ odir, cfg.recycles + 1 });
@@ -4228,8 +4283,8 @@ fn runChai1(
 
         const t1 = std.Io.Clock.awake.now(io);
         if (!cfg.quiet) {
-            std.debug.print("      Loaded & encoded ({d} chain(s), {d} tokens, {d} heavy atoms, {d} MSA row(s)) in {d:.0} ms\n", .{
-                chain_inputs.items.len, inp.n_tokens, inp.n_atoms_real, inp.n_msa, elapsedMs(t0, t1),
+            std.debug.print("      Loaded & encoded ({d} chain(s), {d} tokens, {d} heavy atoms, {d} MSA row(s)) in {d:.0} ms{s}\n", .{
+                chain_inputs.items.len, inp.n_tokens, inp.n_atoms_real, inp.n_msa, elapsedMs(t0, t1), eng.lastWeightCacheTag(),
             });
         }
 
@@ -6587,5 +6642,585 @@ fn runEmbedBatch(
         std.debug.print("[embed-batch] Wrote {d} tensor(s) for {d} sequence(s) -> {s} in {d:.2} s total.\n", .{
             entries.len, recs.len, out_path, elapsedMs(t_start, std.Io.Clock.awake.now(io)) / 1000.0,
         });
+    }
+}
+
+const CacheTarget = struct {
+    label: []const u8,
+    dir: []const u8,
+    prefix: ?[]const u8 = null, // optional filename prefix filter (for shared dirs like chai1/ or boltz2/)
+};
+
+fn isWeightCacheFile(name: []const u8) bool {
+    return (std.mem.indexOf(u8, name, ".zfold_wcache_") != null) and
+        (std.mem.endsWith(u8, name, ".bin") or std.mem.endsWith(u8, name, ".bin.tmp"));
+}
+
+fn formatBytes(buf: *[32]u8, bytes: u64) []const u8 {
+    if (bytes >= 1024 * 1024 * 1024) {
+        return std.fmt.bufPrint(buf, "{d:.2} GiB", .{@as(f64, @floatFromInt(bytes)) / (1024.0 * 1024.0 * 1024.0)}) catch "?";
+    } else if (bytes >= 1024 * 1024) {
+        return std.fmt.bufPrint(buf, "{d:.1} MiB", .{@as(f64, @floatFromInt(bytes)) / (1024.0 * 1024.0)}) catch "?";
+    } else if (bytes >= 1024) {
+        return std.fmt.bufPrint(buf, "{d:.1} KiB", .{@as(f64, @floatFromInt(bytes)) / 1024.0}) catch "?";
+    }
+    return std.fmt.bufPrint(buf, "{d} B", .{bytes}) catch "?";
+}
+
+fn parseWcacheMode(name: []const u8) []const u8 {
+    const marker = ".zfold_wcache_v1_";
+    const idx = std.mem.indexOf(u8, name, marker) orelse return "unknown";
+    const rest = name[idx + marker.len ..];
+    if (std.mem.endsWith(u8, rest, ".bin.tmp")) return rest[0 .. rest.len - 8];
+    if (std.mem.endsWith(u8, rest, ".bin")) return rest[0 .. rest.len - 4];
+    return rest;
+}
+
+fn wcacheBaseName(name: []const u8) ?[]const u8 {
+    const marker = ".zfold_wcache_";
+    const idx = std.mem.indexOf(u8, name, marker) orelse return null;
+    const before = name[0..idx];
+    // Custom dir files have `<16hex>_<basename>` prefix; skip those for sibling-source lookup
+    if (before.len > 17 and before[16] == '_') {
+        var all_hex = true;
+        for (before[0..16]) |ch| {
+            if (!std.ascii.isHex(ch)) {
+                all_hex = false;
+                break;
+            }
+        }
+        if (all_hex) return null;
+    }
+    return before;
+}
+
+fn effectiveCustomCacheDir(cfg: *const Config, env_dir: ?[]const u8) ?[]const u8 {
+    if (cfg.weight_cache_dir) |d| {
+        if (d.len > 0) return d;
+    }
+    if (env_dir) |d| {
+        if (d.len > 0) return d;
+    }
+    return null;
+}
+
+fn appendUniqueTarget(arena: std.mem.Allocator, list: *std.ArrayList(CacheTarget), t: CacheTarget) !void {
+    for (list.items) |existing| {
+        if (std.mem.eql(u8, existing.dir, t.dir)) {
+            if (existing.prefix == null and t.prefix == null) return;
+            if (existing.prefix != null and t.prefix != null and std.mem.eql(u8, existing.prefix.?, t.prefix.?)) return;
+        }
+    }
+    try list.append(arena, t);
+}
+
+fn collectCacheTargets(
+    arena: std.mem.Allocator,
+    cfg: *const Config,
+    home: []const u8,
+    sf2_cache_env: ?[]const u8,
+    wcache_dir_env: ?[]const u8,
+    filter_by_model: bool,
+) ![]const CacheTarget {
+    var list: std.ArrayList(CacheTarget) = .empty;
+    const sf2_root = cfg.cache_dir orelse (sf2_cache_env orelse try std.fs.path.join(arena, &.{ home, ".cache", "simplefold2" }));
+    const custom_dir = effectiveCustomCacheDir(cfg, wcache_dir_env);
+
+    const b2_dir = cfg.boltz2_dir orelse try std.fs.path.join(arena, &.{ home, ".cache", "zfold", "boltz2" });
+    const af3_dir = cfg.af3_dir orelse try std.fs.path.join(arena, &.{ home, ".cache", "zfold", "af3" });
+    const af2_dir = if (cfg.af2_weights) |p| (std.fs.path.dirname(p) orelse ".") else try std.fs.path.join(arena, &.{ home, ".cache", "zfold", "af2" });
+    const of_dir = if (cfg.openfold_weights) |p| (std.fs.path.dirname(p) orelse ".") else try std.fs.path.join(arena, &.{ home, ".cache", "zfold", "openfold" });
+    const px2_dir = cfg.protenix2_dir orelse try std.fs.path.join(arena, &.{ home, ".cache", "zfold", "protenix2" });
+    const chai_dir = cfg.chai1_dir orelse try std.fs.path.join(arena, &.{ home, ".cache", "zfold", "chai1" });
+    const ef2_dir = cfg.esmfold2_dir orelse try std.fs.path.join(arena, &.{ home, ".cache", "zfold", "esmfold2" });
+    const be2_dir = cfg.bioemu2_dir orelse try std.fs.path.join(arena, &.{ home, ".cache", "zfold", "bioemu2" });
+    const e1_dir = cfg.e1_dir orelse try std.fs.path.join(arena, &.{ sf2_root, "e1-600m" });
+    const esmc_dir = cfg.esmc_dir orelse try std.fs.path.join(arena, &.{ sf2_root, "esmc-6b" });
+    const conf_dir = cfg.confidence_dir orelse try std.fs.path.join(arena, &.{ sf2_root, "simplefold2_confidence" });
+
+    if (filter_by_model and cfg.model_set) {
+        var it = std.mem.splitScalar(u8, cfg.model, ',');
+        while (it.next()) |raw| {
+            const m = std.mem.trim(u8, raw, " \t\r\n");
+            if (m.len == 0) continue;
+            if (std.mem.eql(u8, m, "boltz2")) {
+                try appendUniqueTarget(arena, &list, .{ .label = "boltz2", .dir = b2_dir, .prefix = "model.safetensors" });
+            } else if (std.mem.eql(u8, m, "affinity") or std.mem.eql(u8, m, "boltz2_aff")) {
+                const aff_path = cfg.boltz2_aff orelse try std.fs.path.join(arena, &.{ b2_dir, "affinity.safetensors" });
+                try appendUniqueTarget(arena, &list, .{ .label = "affinity", .dir = std.fs.path.dirname(aff_path) orelse ".", .prefix = std.fs.path.basename(aff_path) });
+            } else if (std.mem.eql(u8, m, "af3")) {
+                try appendUniqueTarget(arena, &list, .{ .label = "af3", .dir = af3_dir });
+            } else if (std.mem.eql(u8, m, "af2")) {
+                const fname = if (cfg.af2_weights) |p| std.fs.path.basename(p) else "model_1_ptm.safetensors";
+                try appendUniqueTarget(arena, &list, .{ .label = "af2", .dir = af2_dir, .prefix = fname });
+            } else if (std.mem.eql(u8, m, "af2-multimer")) {
+                const fname = if (cfg.af2_weights) |p| std.fs.path.basename(p) else "model_1_multimer_v3.safetensors";
+                try appendUniqueTarget(arena, &list, .{ .label = "af2-multimer", .dir = af2_dir, .prefix = fname });
+            } else if (std.mem.eql(u8, m, "openfold") or std.mem.eql(u8, m, "of")) {
+                const fname = if (cfg.openfold_weights) |p| std.fs.path.basename(p) else "model.safetensors";
+                try appendUniqueTarget(arena, &list, .{ .label = "openfold", .dir = of_dir, .prefix = fname });
+            } else if (std.mem.eql(u8, m, "protenix2") or std.mem.eql(u8, m, "px2")) {
+                try appendUniqueTarget(arena, &list, .{ .label = "protenix2", .dir = px2_dir });
+            } else if (std.mem.eql(u8, m, "chai1")) {
+                try appendUniqueTarget(arena, &list, .{ .label = "chai1", .dir = chai_dir });
+            } else if (std.mem.eql(u8, m, "esm2")) {
+                try appendUniqueTarget(arena, &list, .{ .label = "esm2", .dir = chai_dir, .prefix = "esm2_3b.safetensors" });
+            } else if (std.mem.eql(u8, m, "esmfold2") or std.mem.eql(u8, m, "ef2")) {
+                try appendUniqueTarget(arena, &list, .{ .label = "esmfold2", .dir = ef2_dir });
+            } else if (std.mem.eql(u8, m, "esmc")) {
+                try appendUniqueTarget(arena, &list, .{ .label = "esmc", .dir = esmc_dir });
+            } else if (std.mem.eql(u8, m, "bioemu2")) {
+                try appendUniqueTarget(arena, &list, .{ .label = "bioemu2", .dir = be2_dir });
+            } else if (std.mem.eql(u8, m, "e1")) {
+                try appendUniqueTarget(arena, &list, .{ .label = "e1", .dir = e1_dir });
+            } else if (std.mem.eql(u8, m, "confidence")) {
+                try appendUniqueTarget(arena, &list, .{ .label = "confidence", .dir = conf_dir });
+            } else if (std.mem.eql(u8, m, "155m") or std.mem.eql(u8, m, "410m") or std.mem.eql(u8, m, "850m") or std.mem.eql(u8, m, "3b")) {
+                const sf2_dir = cfg.sf2_dir orelse try std.fs.path.join(arena, &.{ sf2_root, try std.fmt.allocPrint(arena, "simplefold2_{s}", .{m}) });
+                try appendUniqueTarget(arena, &list, .{ .label = m, .dir = sf2_dir });
+            } else {
+                fail("unknown model '{s}' for cache command", .{m});
+            }
+        }
+        return list.items;
+    }
+
+    if (custom_dir) |d| {
+        try appendUniqueTarget(arena, &list, .{ .label = "custom", .dir = d });
+    }
+    try appendUniqueTarget(arena, &list, .{ .label = "boltz2", .dir = b2_dir });
+    try appendUniqueTarget(arena, &list, .{ .label = "af3", .dir = af3_dir });
+    try appendUniqueTarget(arena, &list, .{ .label = "af2", .dir = af2_dir });
+    try appendUniqueTarget(arena, &list, .{ .label = "openfold", .dir = of_dir });
+    try appendUniqueTarget(arena, &list, .{ .label = "protenix2", .dir = px2_dir });
+    try appendUniqueTarget(arena, &list, .{ .label = "chai1", .dir = chai_dir });
+    try appendUniqueTarget(arena, &list, .{ .label = "esmfold2", .dir = ef2_dir });
+    try appendUniqueTarget(arena, &list, .{ .label = "bioemu2", .dir = be2_dir });
+    try appendUniqueTarget(arena, &list, .{ .label = "e1-600m", .dir = e1_dir });
+    try appendUniqueTarget(arena, &list, .{ .label = "esmc-6b", .dir = esmc_dir });
+    for ([_][]const u8{ "155m", "410m", "850m", "3b" }) |sz| {
+        const d = try std.fs.path.join(arena, &.{ sf2_root, try std.fmt.allocPrint(arena, "simplefold2_{s}", .{sz}) });
+        try appendUniqueTarget(arena, &list, .{ .label = sz, .dir = d });
+    }
+    if (cfg.sf2_dir) |d| try appendUniqueTarget(arena, &list, .{ .label = "sf2", .dir = d });
+    try appendUniqueTarget(arena, &list, .{ .label = "confidence", .dir = conf_dir });
+    return list.items;
+}
+
+fn targetMatchesFile(t: CacheTarget, name: []const u8) bool {
+    if (!isWeightCacheFile(name)) return false;
+    if (t.prefix) |pfx| {
+        if (!std.mem.startsWith(u8, name, pfx)) return false;
+        if (name.len > pfx.len and name[pfx.len] != '.') return false;
+    }
+    return true;
+}
+
+fn runListCache(
+    arena: std.mem.Allocator,
+    io: std.Io,
+    cfg: *const Config,
+    home: []const u8,
+    sf2_cache_env: ?[]const u8,
+    wcache_dir_env: ?[]const u8,
+) !void {
+    const targets = try collectCacheTargets(arena, cfg, home, sf2_cache_env, wcache_dir_env, cfg.model_set);
+    const custom_only = (cfg.weight_cache_dir != null and !cfg.model_set);
+
+    var total_count: usize = 0;
+    var total_bytes: u64 = 0;
+    var stale_count: usize = 0;
+    std.debug.print("{s:<12} {s:<10} {s:>10} {s:>8} {s:<8} {s}\n", .{ "MODEL", "MODE", "SIZE", "ENTRIES", "STATUS", "PATH" });
+
+    for (targets) |t| {
+        if (custom_only and !std.mem.eql(u8, t.label, "custom")) continue;
+        var dir = std.Io.Dir.cwd().openDir(io, t.dir, .{ .iterate = true }) catch continue;
+        defer dir.close(io);
+
+        var names: std.ArrayList([]u8) = .empty;
+        var it = dir.iterate();
+        while (it.next(io) catch null) |entry| {
+            if (entry.kind != .file) continue;
+            if (!targetMatchesFile(t, entry.name)) continue;
+            try names.append(arena, try arena.dupe(u8, entry.name));
+        }
+        std.mem.sort([]u8, names.items, {}, struct {
+            fn lt(_: void, a: []u8, b: []u8) bool {
+                return std.mem.lessThan(u8, a, b);
+            }
+        }.lt);
+
+        for (names.items) |name| {
+            const full = try std.fs.path.join(arena, &.{ t.dir, name });
+            const mode_s = parseWcacheMode(name);
+            var sz_buf: [32]u8 = undefined;
+            if (std.mem.endsWith(u8, name, ".tmp")) {
+                const f = std.Io.Dir.cwd().openFile(io, full, .{}) catch continue;
+                const st_info = f.stat(io) catch {
+                    f.close(io);
+                    continue;
+                };
+                f.close(io);
+                const sz: u64 = @intCast(st_info.size);
+                total_count += 1;
+                total_bytes += sz;
+                stale_count += 1;
+                std.debug.print("{s:<12} {s:<10} {s:>10} {s:>8} {s:<8} {s}\n", .{ t.label, mode_s, formatBytes(&sz_buf, sz), "-", "tmp", full });
+                continue;
+            }
+            const info = zfold.gpu.inspectWeightCacheFile(io, full) catch continue;
+            var status: []const u8 = if (info.valid_header) "ok" else "corrupt";
+            if (info.valid_header) {
+                if (wcacheBaseName(name)) |src_name| {
+                    const src_path = try std.fs.path.join(arena, &.{ t.dir, src_name });
+                    if (zfold.safetensors.statFingerprint(arena, io, src_path)) |fp| {
+                        if (fp.size == info.src_size and fp.lo == info.src_mtime_lo and fp.hi == info.src_mtime_hi) {
+                            status = "valid";
+                        } else {
+                            status = "stale";
+                            stale_count += 1;
+                        }
+                    } else {
+                        status = "orphan";
+                        stale_count += 1;
+                    }
+                }
+            } else {
+                stale_count += 1;
+            }
+            total_count += 1;
+            total_bytes += info.file_size;
+            var ent_buf: [32]u8 = undefined;
+            const ent_s = if (info.valid_header) (std.fmt.bufPrint(&ent_buf, "{d}", .{info.entry_count}) catch "?") else "-";
+            std.debug.print("{s:<12} {s:<10} {s:>10} {s:>8} {s:<8} {s}\n", .{ t.label, mode_s, formatBytes(&sz_buf, info.file_size), ent_s, status, full });
+        }
+    }
+
+    var tot_buf: [32]u8 = undefined;
+    if (total_count == 0) {
+        std.debug.print("(no weight cache files found)\n", .{});
+    } else {
+        std.debug.print("Total: {d} file(s), {s} ({d} stale/orphan/tmp)\n", .{ total_count, formatBytes(&tot_buf, total_bytes), stale_count });
+    }
+}
+
+fn runClearCache(
+    arena: std.mem.Allocator,
+    io: std.Io,
+    cfg: *const Config,
+    home: []const u8,
+    sf2_cache_env: ?[]const u8,
+    wcache_dir_env: ?[]const u8,
+) !void {
+    const targets = try collectCacheTargets(arena, cfg, home, sf2_cache_env, wcache_dir_env, cfg.model_set);
+    const custom_only = (cfg.weight_cache_dir != null and !cfg.model_set);
+
+    var deleted_count: usize = 0;
+    var freed_bytes: u64 = 0;
+    var cleared_ef2 = false;
+
+    for (targets) |t| {
+        if (custom_only and !std.mem.eql(u8, t.label, "custom")) continue;
+        if (std.mem.eql(u8, t.label, "esmfold2")) cleared_ef2 = true;
+        var dir = std.Io.Dir.cwd().openDir(io, t.dir, .{ .iterate = true }) catch continue;
+        defer dir.close(io);
+
+        var names: std.ArrayList([]u8) = .empty;
+        var it = dir.iterate();
+        while (it.next(io) catch null) |entry| {
+            if (entry.kind != .file) continue;
+            if (!targetMatchesFile(t, entry.name)) continue;
+            try names.append(arena, try arena.dupe(u8, entry.name));
+        }
+        std.mem.sort([]u8, names.items, {}, struct {
+            fn lt(_: void, a: []u8, b: []u8) bool {
+                return std.mem.lessThan(u8, a, b);
+            }
+        }.lt);
+
+        for (names.items) |name| {
+            // Double guard: NEVER touch .safetensors or anything without .zfold_wcache_
+            if (!isWeightCacheFile(name) or std.mem.endsWith(u8, name, ".safetensors")) continue;
+            const full = try std.fs.path.join(arena, &.{ t.dir, name });
+            var sz: u64 = 0;
+            if (std.Io.Dir.cwd().openFile(io, full, .{})) |f| {
+                if (f.stat(io)) |st_info| sz = @intCast(st_info.size) else |_| {}
+                f.close(io);
+            } else |_| {}
+            dir.deleteFile(io, name) catch |err| {
+                std.debug.print("Warning: failed to delete {s}: {s}\n", .{ full, @errorName(err) });
+                continue;
+            };
+            var sz_buf: [32]u8 = undefined;
+            std.debug.print("Deleted {s} ({s})\n", .{ full, formatBytes(&sz_buf, sz) });
+            deleted_count += 1;
+            freed_bytes += sz;
+        }
+    }
+
+    var tot_buf: [32]u8 = undefined;
+    std.debug.print("Cleared {d} cache file(s), freed {s}.\n", .{ deleted_count, formatBytes(&tot_buf, freed_bytes) });
+    if (cleared_ef2 and cfg.model_set) {
+        const sf2_root = cfg.cache_dir orelse (sf2_cache_env orelse try std.fs.path.join(arena, &.{ home, ".cache", "simplefold2" }));
+        const esmc_dir = cfg.esmc_dir orelse try std.fs.path.join(arena, &.{ sf2_root, "esmc-6b" });
+        if (std.Io.Dir.cwd().openDir(io, esmc_dir, .{ .iterate = true })) |d_const| {
+            var d = d_const;
+            defer d.close(io);
+            var it = d.iterate();
+            while (it.next(io) catch null) |entry| {
+                if (isWeightCacheFile(entry.name)) {
+                    std.debug.print("Note: shared ESMC-6B cache remains in {s} (use --clear-cache --model esmc to remove it).\n", .{esmc_dir});
+                    break;
+                }
+            }
+        } else |_| {}
+    }
+}
+
+fn dirCacheStats(arena: std.mem.Allocator, io: std.Io, dir_path: []const u8, prefix: ?[]const u8) struct { files: usize, bytes: u64 } {
+    var files: usize = 0;
+    var bytes: u64 = 0;
+    var dir = std.Io.Dir.cwd().openDir(io, dir_path, .{ .iterate = true }) catch return .{ .files = 0, .bytes = 0 };
+    defer dir.close(io);
+    var it = dir.iterate();
+    while (it.next(io) catch null) |entry| {
+        if (entry.kind != .file) continue;
+        if (!isWeightCacheFile(entry.name)) continue;
+        if (prefix) |pfx| {
+            if (!std.mem.startsWith(u8, entry.name, pfx)) continue;
+            if (entry.name.len > pfx.len and entry.name[pfx.len] != '.') continue;
+        }
+        const full = std.fs.path.join(arena, &.{ dir_path, entry.name }) catch continue;
+        const f = std.Io.Dir.cwd().openFile(io, full, .{}) catch continue;
+        const st_info = f.stat(io) catch {
+            f.close(io);
+            continue;
+        };
+        f.close(io);
+        files += 1;
+        bytes += @intCast(st_info.size);
+    }
+    return .{ .files = files, .bytes = bytes };
+}
+
+fn runDoctor(
+    arena: std.mem.Allocator,
+    io: std.Io,
+    eng: *zfold.gpu.Engine,
+    cfg: *const Config,
+    home: []const u8,
+    sf2_cache_env: ?[]const u8,
+    wcache_dir_env: ?[]const u8,
+    no_wcache_env: bool,
+) !void {
+    const sf2_root = cfg.cache_dir orelse (sf2_cache_env orelse try std.fs.path.join(arena, &.{ home, ".cache", "simplefold2" }));
+    const custom_dir = effectiveCustomCacheDir(cfg, wcache_dir_env);
+    var ws_buf: [32]u8 = undefined;
+    var mb_buf: [32]u8 = undefined;
+
+    std.debug.print("zfold {s} — doctor\n", .{build_options.version});
+    std.debug.print("  Device:           {s} ({s})\n", .{ eng.dev.name(), if (eng.use_cpu) "CPU" else if (eng.dev.isCuda()) "CUDA" else "Metal" });
+    if (!eng.use_cpu) {
+        std.debug.print("  Working set:      {s}\n", .{formatBytes(&ws_buf, eng.dev.working_set)});
+        std.debug.print("  maxBufferLength:  {s}\n", .{formatBytes(&mb_buf, eng.dev.max_buffer)});
+        std.debug.print("  Metal 4 MPP:      {s}\n", .{if (eng.has_mpp and !eng.disable_mpp) "enabled" else if (eng.disable_mpp) "disabled (--no-mpp)" else "unavailable (MSL 3.1 fallback)"});
+    }
+    if (cfg.no_weight_cache or no_wcache_env) {
+        std.debug.print("  Weight cache:     disabled ({s})\n", .{if (cfg.no_weight_cache) "--no-weight-cache" else "ZFOLD_NO_WEIGHT_CACHE"});
+    } else if (custom_dir) |d| {
+        std.debug.print("  Weight cache:     enabled (dir={s})\n", .{d});
+    } else {
+        std.debug.print("  Weight cache:     enabled (alongside checkpoints)\n", .{});
+    }
+
+    const Probe = struct { label: []const u8, path: []const u8, dir: []const u8, prefix: ?[]const u8 = null };
+    const b2_dir = cfg.boltz2_dir orelse try std.fs.path.join(arena, &.{ home, ".cache", "zfold", "boltz2" });
+    const af3_dir = cfg.af3_dir orelse try std.fs.path.join(arena, &.{ home, ".cache", "zfold", "af3" });
+    const af2_path = cfg.af2_weights orelse try std.fs.path.join(arena, &.{ home, ".cache", "zfold", "af2", "model_1_ptm.safetensors" });
+    const af2m_path = try std.fs.path.join(arena, &.{ home, ".cache", "zfold", "af2", "model_1_multimer_v3.safetensors" });
+    const of_path = cfg.openfold_weights orelse try std.fs.path.join(arena, &.{ home, ".cache", "zfold", "openfold", "model.safetensors" });
+    const px2_dir = cfg.protenix2_dir orelse try std.fs.path.join(arena, &.{ home, ".cache", "zfold", "protenix2" });
+    const chai_dir = cfg.chai1_dir orelse try std.fs.path.join(arena, &.{ home, ".cache", "zfold", "chai1" });
+    const ef2_dir = cfg.esmfold2_dir orelse try std.fs.path.join(arena, &.{ home, ".cache", "zfold", "esmfold2" });
+    const be2_dir = cfg.bioemu2_dir orelse try std.fs.path.join(arena, &.{ home, ".cache", "zfold", "bioemu2" });
+    const e1_dir = cfg.e1_dir orelse try std.fs.path.join(arena, &.{ sf2_root, "e1-600m" });
+    const esmc_dir = cfg.esmc_dir orelse try std.fs.path.join(arena, &.{ sf2_root, "esmc-6b" });
+    const conf_dir = cfg.confidence_dir orelse try std.fs.path.join(arena, &.{ sf2_root, "simplefold2_confidence" });
+
+    const probes = [_]Probe{
+        .{ .label = "boltz2", .path = try std.fs.path.join(arena, &.{ b2_dir, "model.safetensors" }), .dir = b2_dir, .prefix = "model.safetensors" },
+        .{ .label = "affinity", .path = cfg.boltz2_aff orelse try std.fs.path.join(arena, &.{ b2_dir, "affinity.safetensors" }), .dir = b2_dir, .prefix = "affinity.safetensors" },
+        .{ .label = "af3", .path = try std.fs.path.join(arena, &.{ af3_dir, "model.safetensors" }), .dir = af3_dir },
+        .{ .label = "af2", .path = af2_path, .dir = std.fs.path.dirname(af2_path) orelse ".", .prefix = std.fs.path.basename(af2_path) },
+        .{ .label = "af2-multimer", .path = af2m_path, .dir = std.fs.path.dirname(af2m_path) orelse ".", .prefix = std.fs.path.basename(af2m_path) },
+        .{ .label = "openfold", .path = of_path, .dir = std.fs.path.dirname(of_path) orelse ".", .prefix = std.fs.path.basename(of_path) },
+        .{ .label = "protenix2", .path = try std.fs.path.join(arena, &.{ px2_dir, "model.safetensors" }), .dir = px2_dir },
+        .{ .label = "chai1", .path = try std.fs.path.join(arena, &.{ chai_dir, "model.safetensors" }), .dir = chai_dir, .prefix = "model.safetensors" },
+        .{ .label = "esm2-3b", .path = try std.fs.path.join(arena, &.{ chai_dir, "esm2_3b.safetensors" }), .dir = chai_dir, .prefix = "esm2_3b.safetensors" },
+        .{ .label = "esmfold2", .path = try std.fs.path.join(arena, &.{ ef2_dir, "model.safetensors" }), .dir = ef2_dir },
+        .{ .label = "bioemu2", .path = try std.fs.path.join(arena, &.{ be2_dir, "model.safetensors" }), .dir = be2_dir },
+        .{ .label = "e1-600m", .path = try std.fs.path.join(arena, &.{ e1_dir, "model.safetensors" }), .dir = e1_dir },
+        .{ .label = "esmc-6b", .path = try std.fs.path.join(arena, &.{ esmc_dir, "model.safetensors" }), .dir = esmc_dir },
+        .{ .label = "sf2-155m", .path = try std.fs.path.join(arena, &.{ sf2_root, "simplefold2_155m", "model.safetensors" }), .dir = try std.fs.path.join(arena, &.{ sf2_root, "simplefold2_155m" }) },
+        .{ .label = "sf2-3b", .path = try std.fs.path.join(arena, &.{ sf2_root, "simplefold2_3b", "model.safetensors" }), .dir = try std.fs.path.join(arena, &.{ sf2_root, "simplefold2_3b" }) },
+        .{ .label = "sf2-conf", .path = try std.fs.path.join(arena, &.{ conf_dir, "confidence.safetensors" }), .dir = conf_dir },
+    };
+
+    std.debug.print("\n  {s:<14} {s:<8} {s:>10} {s:>16}\n", .{ "MODEL", "STATE", "CKPT", "GPU CACHE" });
+    var total_cache_files: usize = 0;
+    var total_cache_bytes: u64 = 0;
+    for (probes) |p| {
+        const fp = zfold.safetensors.statFingerprint(arena, io, p.path);
+        const cs = dirCacheStats(arena, io, p.dir, p.prefix);
+        total_cache_files += cs.files;
+        total_cache_bytes += cs.bytes;
+        var ck_buf: [32]u8 = undefined;
+        var gc_buf: [32]u8 = undefined;
+        const ck_s = if (fp) |f| formatBytes(&ck_buf, f.size) else "-";
+        const gc_s = if (cs.files > 0) (std.fmt.bufPrint(&gc_buf, "{d} ({s})", .{ cs.files, formatBytes(&mb_buf, cs.bytes) }) catch "?") else "-";
+        std.debug.print("  {s:<14} {s:<8} {s:>10} {s:>16}\n", .{ p.label, if (fp != null) "READY" else "missing", ck_s, gc_s });
+    }
+    var tot_buf: [32]u8 = undefined;
+    std.debug.print("\n  Total sibling weight caches: {d} file(s), {s}\n", .{ total_cache_files, formatBytes(&tot_buf, total_cache_bytes) });
+    if (custom_dir) |d| {
+        const ccs = dirCacheStats(arena, io, d, null);
+        std.debug.print("  Custom cache dir ({s}): {d} file(s), {s}\n", .{ d, ccs.files, formatBytes(&tot_buf, ccs.bytes) });
+    }
+}
+
+fn runWarmCache(
+    arena: std.mem.Allocator,
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    eng: *zfold.gpu.Engine,
+    cfg: *const Config,
+    home: []const u8,
+    sf2_cache_env: ?[]const u8,
+    no_wcache_env: bool,
+) !void {
+    if (cfg.no_weight_cache or no_wcache_env) {
+        fail("--warm-cache cannot be used when weight cache is disabled (--no-weight-cache / ZFOLD_NO_WEIGHT_CACHE)", .{});
+    }
+    const sf2_root = cfg.cache_dir orelse (sf2_cache_env orelse try std.fs.path.join(arena, &.{ home, ".cache", "simplefold2" }));
+    const b2_dir = cfg.boltz2_dir orelse try std.fs.path.join(arena, &.{ home, ".cache", "zfold", "boltz2" });
+    const af3_dir = cfg.af3_dir orelse try std.fs.path.join(arena, &.{ home, ".cache", "zfold", "af3" });
+    const px2_dir = cfg.protenix2_dir orelse try std.fs.path.join(arena, &.{ home, ".cache", "zfold", "protenix2" });
+    const chai_dir = cfg.chai1_dir orelse try std.fs.path.join(arena, &.{ home, ".cache", "zfold", "chai1" });
+    const ef2_dir = cfg.esmfold2_dir orelse try std.fs.path.join(arena, &.{ home, ".cache", "zfold", "esmfold2" });
+    const be2_dir = cfg.bioemu2_dir orelse try std.fs.path.join(arena, &.{ home, ".cache", "zfold", "bioemu2" });
+    const e1_dir = cfg.e1_dir orelse try std.fs.path.join(arena, &.{ sf2_root, "e1-600m" });
+    const esmc_dir = cfg.esmc_dir orelse try std.fs.path.join(arena, &.{ sf2_root, "esmc-6b" });
+    const conf_dir = cfg.confidence_dir orelse try std.fs.path.join(arena, &.{ sf2_root, "simplefold2_confidence" });
+
+    var it = std.mem.splitScalar(u8, cfg.model, ',');
+    while (it.next()) |raw| {
+        const mname = std.mem.trim(u8, raw, " \t\r\n");
+        if (mname.len == 0) continue;
+        const t0 = std.Io.Clock.awake.now(io);
+        if (std.mem.eql(u8, mname, "boltz2")) {
+            const p = try std.fs.path.join(arena, &.{ b2_dir, "model.safetensors" });
+            var store = try zfold.safetensors.Store.open(gpa, p);
+            defer store.deinit();
+            var m = try zfold.boltz2.Boltz2.load(gpa, eng, &store, cfg.bf16);
+            m.deinit();
+            std.debug.print("[warm-cache] boltz2: {d:.0} ms{s}\n", .{ elapsedMs(t0, std.Io.Clock.awake.now(io)), eng.lastWeightCacheTag() });
+            if (cfg.affinity) {
+                const ta = std.Io.Clock.awake.now(io);
+                const ap = cfg.boltz2_aff orelse try std.fs.path.join(arena, &.{ b2_dir, "affinity.safetensors" });
+                var ast = try zfold.safetensors.Store.open(gpa, ap);
+                defer ast.deinit();
+                var am = try zfold.affinity.AffinityModel.load(gpa, eng, &ast, false);
+                am.deinit();
+                std.debug.print("[warm-cache] affinity: {d:.0} ms{s}\n", .{ elapsedMs(ta, std.Io.Clock.awake.now(io)), eng.lastWeightCacheTag() });
+            }
+        } else if (std.mem.eql(u8, mname, "af3")) {
+            const p = try std.fs.path.join(arena, &.{ af3_dir, "model.safetensors" });
+            var m = try zfold.af3.Model.load(gpa, eng, p, cfg.bf16);
+            m.deinit();
+            std.debug.print("[warm-cache] af3: {d:.0} ms{s}\n", .{ elapsedMs(t0, std.Io.Clock.awake.now(io)), eng.lastWeightCacheTag() });
+        } else if (std.mem.eql(u8, mname, "af2") or std.mem.eql(u8, mname, "af2-multimer") or std.mem.eql(u8, mname, "openfold") or std.mem.eql(u8, mname, "of")) {
+            const is_of = std.mem.eql(u8, mname, "openfold") or std.mem.eql(u8, mname, "of");
+            const is_mm = std.mem.eql(u8, mname, "af2-multimer");
+            const p = if (is_of)
+                (cfg.openfold_weights orelse cfg.af2_weights orelse try std.fs.path.join(arena, &.{ home, ".cache", "zfold", "openfold", "model.safetensors" }))
+            else
+                (cfg.af2_weights orelse try std.fs.path.join(arena, &.{ home, ".cache", "zfold", "af2", if (is_mm) "model_1_multimer_v3.safetensors" else "model_1_ptm.safetensors" }));
+            var store = try zfold.safetensors.Store.open(gpa, p);
+            defer store.deinit();
+            var m = try zfold.af2.AlphaFold2.load(gpa, eng, &store, cfg.bf16);
+            m.deinit();
+            std.debug.print("[warm-cache] {s}: {d:.0} ms{s}\n", .{ mname, elapsedMs(t0, std.Io.Clock.awake.now(io)), eng.lastWeightCacheTag() });
+        } else if (std.mem.eql(u8, mname, "protenix2") or std.mem.eql(u8, mname, "px2")) {
+            const p = try std.fs.path.join(arena, &.{ px2_dir, "model.safetensors" });
+            var m = try zfold.protenix2.Model.load(gpa, eng, p, cfg.bf16);
+            m.deinit();
+            std.debug.print("[warm-cache] protenix2: {d:.0} ms{s}\n", .{ elapsedMs(t0, std.Io.Clock.awake.now(io)), eng.lastWeightCacheTag() });
+        } else if (std.mem.eql(u8, mname, "chai1")) {
+            const cp = try std.fs.path.join(arena, &.{ chai_dir, "model.safetensors" });
+            var cm = try zfold.chai1.Model.load(gpa, eng, cp, cfg.bf16);
+            const ctag = eng.lastWeightCacheTag();
+            cm.deinit();
+            std.debug.print("[warm-cache] chai1: {d:.0} ms{s}\n", .{ elapsedMs(t0, std.Io.Clock.awake.now(io)), ctag });
+            const te = std.Io.Clock.awake.now(io);
+            const ep = try std.fs.path.join(arena, &.{ chai_dir, "esm2_3b.safetensors" });
+            var em = try zfold.esm2.Esm2Model.load(gpa, eng, ep, cfg.bf16);
+            em.deinit();
+            std.debug.print("[warm-cache] esm2-3b: {d:.0} ms{s}\n", .{ elapsedMs(te, std.Io.Clock.awake.now(io)), eng.lastWeightCacheTag() });
+        } else if (std.mem.eql(u8, mname, "esm2")) {
+            const ep = try std.fs.path.join(arena, &.{ chai_dir, "esm2_3b.safetensors" });
+            var em = try zfold.esm2.Esm2Model.load(gpa, eng, ep, cfg.bf16);
+            em.deinit();
+            std.debug.print("[warm-cache] esm2-3b: {d:.0} ms{s}\n", .{ elapsedMs(t0, std.Io.Clock.awake.now(io)), eng.lastWeightCacheTag() });
+        } else if (std.mem.eql(u8, mname, "esmfold2") or std.mem.eql(u8, mname, "ef2")) {
+            var em = try zfold.esmc.Model.load(gpa, eng, esmc_dir, cfg.bf16);
+            const etag = eng.lastWeightCacheTag();
+            em.deinit();
+            std.debug.print("[warm-cache] esmc-6b: {d:.0} ms{s}\n", .{ elapsedMs(t0, std.Io.Clock.awake.now(io)), etag });
+            const tf = std.Io.Clock.awake.now(io);
+            const p = try std.fs.path.join(arena, &.{ ef2_dir, "model.safetensors" });
+            var m = try zfold.esmfold2.Model.load(gpa, eng, p, cfg.bf16);
+            m.deinit();
+            std.debug.print("[warm-cache] esmfold2: {d:.0} ms{s}\n", .{ elapsedMs(tf, std.Io.Clock.awake.now(io)), eng.lastWeightCacheTag() });
+        } else if (std.mem.eql(u8, mname, "esmc")) {
+            var em = try zfold.esmc.Model.load(gpa, eng, esmc_dir, cfg.bf16);
+            em.deinit();
+            std.debug.print("[warm-cache] esmc-6b: {d:.0} ms{s}\n", .{ elapsedMs(t0, std.Io.Clock.awake.now(io)), eng.lastWeightCacheTag() });
+        } else if (std.mem.eql(u8, mname, "bioemu2")) {
+            const p = try std.fs.path.join(arena, &.{ be2_dir, "model.safetensors" });
+            var store = try zfold.safetensors.Store.open(gpa, p);
+            defer store.deinit();
+            var m = try zfold.bioemu2.BioEmu2.load(gpa, eng, &store, cfg.bf16);
+            m.deinit();
+            std.debug.print("[warm-cache] bioemu2: {d:.0} ms{s}\n", .{ elapsedMs(t0, std.Io.Clock.awake.now(io)), eng.lastWeightCacheTag() });
+        } else if (std.mem.eql(u8, mname, "e1")) {
+            var m = try zfold.e1.Model.load(gpa, eng, e1_dir);
+            m.deinit();
+            std.debug.print("[warm-cache] e1-600m: {d:.0} ms{s}\n", .{ elapsedMs(t0, std.Io.Clock.awake.now(io)), eng.lastWeightCacheTag() });
+        } else if (std.mem.eql(u8, mname, "155m") or std.mem.eql(u8, mname, "410m") or std.mem.eql(u8, mname, "850m") or std.mem.eql(u8, mname, "3b")) {
+            var m_e1 = try zfold.e1.Model.load(gpa, eng, e1_dir);
+            const e1_tag = eng.lastWeightCacheTag();
+            m_e1.deinit();
+            std.debug.print("[warm-cache] e1-600m: {d:.0} ms{s}\n", .{ elapsedMs(t0, std.Io.Clock.awake.now(io)), e1_tag });
+            const te = std.Io.Clock.awake.now(io);
+            var m_esmc = try zfold.esmc.Model.load(gpa, eng, esmc_dir, cfg.bf16);
+            const esmc_tag = eng.lastWeightCacheTag();
+            m_esmc.deinit();
+            std.debug.print("[warm-cache] esmc-6b: {d:.0} ms{s}\n", .{ elapsedMs(te, std.Io.Clock.awake.now(io)), esmc_tag });
+            const ts = std.Io.Clock.awake.now(io);
+            const sf2_dir = cfg.sf2_dir orelse try std.fs.path.join(arena, &.{ sf2_root, try std.fmt.allocPrint(arena, "simplefold2_{s}", .{mname}) });
+            var m_sf2 = try zfold.sf2.Model.load(gpa, eng, sf2_dir, cfg.bf16);
+            const sf2_tag = eng.lastWeightCacheTag();
+            m_sf2.deinit();
+            std.debug.print("[warm-cache] sf2-{s}: {d:.0} ms{s}\n", .{ mname, elapsedMs(ts, std.Io.Clock.awake.now(io)), sf2_tag });
+            if (cfg.confidence) {
+                const tc = std.Io.Clock.awake.now(io);
+                const hp = try std.fs.path.join(arena, &.{ conf_dir, "confidence.safetensors" });
+                var h = try zfold.confidence.ConfidenceHead.load(gpa, eng, hp);
+                h.deinit();
+                std.debug.print("[warm-cache] confidence: {d:.0} ms{s}\n", .{ elapsedMs(tc, std.Io.Clock.awake.now(io)), eng.lastWeightCacheTag() });
+            }
+        } else {
+            fail("unknown model '{s}' for --warm-cache", .{mname});
+        }
     }
 }

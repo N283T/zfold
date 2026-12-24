@@ -323,6 +323,51 @@ fn wcacheRename(old_path: []const u8, new_path: []const u8) bool {
     return wcache_c.rename(@ptrCast(&obuf), @ptrCast(&nbuf)) == 0;
 }
 
+pub const WeightCacheStatus = enum {
+    none,
+    hit,
+    built,
+    skipped,
+};
+
+pub const WeightCacheFileInfo = struct {
+    valid_header: bool = false,
+    version: u32 = 0,
+    flags: u32 = 0,
+    entry_count: u64 = 0,
+    src_size: u64 = 0,
+    src_mtime_lo: u64 = 0,
+    src_mtime_hi: u64 = 0,
+    file_size: u64 = 0,
+};
+
+pub fn inspectWeightCacheFile(io: std.Io, path: []const u8) !WeightCacheFileInfo {
+    const file = try std.Io.Dir.cwd().openFile(io, path, .{});
+    defer file.close(io);
+    const stat = try file.stat(io);
+    const fsize: u64 = @intCast(stat.size);
+    var info: WeightCacheFileInfo = .{ .file_size = fsize };
+    if (fsize < @sizeOf(CacheHeader)) return info;
+    var hdr_bytes: [@sizeOf(CacheHeader)]u8 = undefined;
+    const n_read = try file.readPositionalAll(io, &hdr_bytes, 0);
+    if (n_read < @sizeOf(CacheHeader)) return info;
+    const hdr: *const CacheHeader = @ptrCast(@alignCast(&hdr_bytes));
+    if (!std.mem.eql(u8, &hdr.magic, "ZFWCH001") or hdr.version != 1) return info;
+    const table_bytes = std.math.mul(u64, hdr.entry_count, @sizeOf(CacheEntry)) catch return info;
+    const table_end = std.math.add(u64, hdr.table_off, table_bytes) catch return info;
+    if (hdr.table_off < @sizeOf(CacheHeader) or (hdr.table_off % 8) != 0 or hdr.payload_end > hdr.table_off or table_end + 65536 > fsize) {
+        return info;
+    }
+    info.valid_header = true;
+    info.version = hdr.version;
+    info.flags = hdr.flags;
+    info.entry_count = hdr.entry_count;
+    info.src_size = hdr.src_size;
+    info.src_mtime_lo = hdr.src_mtime_lo;
+    info.src_mtime_hi = hdr.src_mtime_hi;
+    return info;
+}
+
 pub const Engine = struct {
     dev: metal.Device,
     diag: metal.Diag = .{},
@@ -337,6 +382,10 @@ pub const Engine = struct {
     metal_scratch: ?*MetalScratch = null,
     disable_mpp: bool = false,
     tri_attn_bm64: bool = false,
+    disable_weight_cache: bool = false,
+    rebuild_weight_cache: bool = false,
+    weight_cache_dir: ?[]const u8 = null,
+    last_wcache_status: WeightCacheStatus = .none,
     weight_cache_arenas: std.ArrayListUnmanaged(MappedArena) = .empty,
     wcache: ?*WeightCacheState = null,
 
@@ -1069,10 +1118,22 @@ pub const Engine = struct {
             self.p_layer_norm_f32_to_bf16.obj != null;
     }
 
+    pub fn lastWeightCacheTag(self: *const Engine) []const u8 {
+        return switch (self.last_wcache_status) {
+            .hit => " [cache hit]",
+            .built => " [cache built]",
+            .none, .skipped => "",
+        };
+    }
+
     pub fn beginWeightCache(self: *Engine, src_path: []const u8, prefer_bf16: bool) void {
+        self.last_wcache_status = .none;
         if (comptime !metal.enabled) return;
         if (self.dev.isCuda() or self.use_cpu or self.wcache != null) return;
-        if (std.c.getenv("ZFOLD_NO_WEIGHT_CACHE") != null) return;
+        if (self.disable_weight_cache or std.c.getenv("ZFOLD_NO_WEIGHT_CACHE") != null) {
+            self.last_wcache_status = .skipped;
+            return;
+        }
 
         var threaded: std.Io.Threaded = .init_single_threaded;
         const io = threaded.io();
@@ -1089,9 +1150,13 @@ pub const Engine = struct {
     }
 
     pub fn beginWeightCacheStore(self: *Engine, store: *const st.Store, prefer_bf16: bool) void {
+        self.last_wcache_status = .none;
         if (comptime !metal.enabled) return;
         if (self.dev.isCuda() or self.use_cpu or self.wcache != null) return;
-        if (std.c.getenv("ZFOLD_NO_WEIGHT_CACHE") != null) return;
+        if (self.disable_weight_cache or std.c.getenv("ZFOLD_NO_WEIGHT_CACHE") != null) {
+            self.last_wcache_status = .skipped;
+            return;
+        }
         if (store.cache_base_path.len == 0 or store.fingerprint_size == 0) return;
         self.beginWeightCacheImpl(
             store.cache_base_path,
@@ -1100,6 +1165,17 @@ pub const Engine = struct {
             store.fingerprint_hi,
             prefer_bf16,
         );
+    }
+
+    fn effectiveWeightCacheDir(self: *const Engine) ?[]const u8 {
+        if (self.weight_cache_dir) |d| {
+            if (d.len > 0) return d;
+        }
+        if (std.c.getenv("ZFOLD_WEIGHT_CACHE_DIR")) |p| {
+            const s = std.mem.span(p);
+            if (s.len > 0) return s;
+        }
+        return null;
     }
 
     fn beginWeightCacheImpl(
@@ -1112,7 +1188,10 @@ pub const Engine = struct {
     ) void {
         if (comptime !metal.enabled) return;
         if (self.dev.isCuda() or self.use_cpu or self.wcache != null) return;
-        if (std.c.getenv("ZFOLD_NO_WEIGHT_CACHE") != null) return;
+        if (self.disable_weight_cache or std.c.getenv("ZFOLD_NO_WEIGHT_CACHE") != null) {
+            self.last_wcache_status = .skipped;
+            return;
+        }
 
         comptime {
             std.debug.assert(@sizeOf(CacheHeader) == 256);
@@ -1136,13 +1215,23 @@ pub const Engine = struct {
                 (if (use_mpp) "f32_mpp" else "f32"),
         };
 
-        const cache_path = std.fmt.allocPrint(std.heap.smp_allocator, "{s}.zfold_wcache_v1_{s}.bin", .{ cache_base_path, mode_str }) catch return;
+        const cache_path = if (self.effectiveWeightCacheDir()) |dir| blk: {
+            std.Io.Dir.cwd().createDirPath(io, dir) catch return;
+            const path_hash = wcacheHash("DIR", cache_base_path, 0, 0);
+            const base_name = std.fs.path.basename(cache_base_path);
+            break :blk std.fmt.allocPrint(std.heap.smp_allocator, "{s}/{x:0>16}_{s}.zfold_wcache_v1_{s}.bin", .{ dir, path_hash, base_name, mode_str }) catch return;
+        } else std.fmt.allocPrint(std.heap.smp_allocator, "{s}.zfold_wcache_v1_{s}.bin", .{ cache_base_path, mode_str }) catch return;
         errdefer std.heap.smp_allocator.free(cache_path);
         const tmp_path = std.fmt.allocPrint(std.heap.smp_allocator, "{s}.tmp", .{cache_path}) catch return;
         errdefer std.heap.smp_allocator.free(tmp_path);
 
+        if (self.rebuild_weight_cache) {
+            wcacheUnlink(cache_path);
+        }
+
         // Try replay path first (mmap + zero-copy MTLBuffer)
         replay_blk: {
+            if (self.rebuild_weight_cache) break :replay_blk;
             const cfile = std.Io.Dir.cwd().openFile(io, cache_path, .{}) catch break :replay_blk;
             defer cfile.close(io);
             const cstat = cfile.stat(io) catch break :replay_blk;
@@ -1233,6 +1322,9 @@ pub const Engine = struct {
         if (state.mode == .replay) {
             if (state.replay_failed or state.cursor != state.replay_entries.len) {
                 wcacheUnlink(state.cache_path);
+                self.last_wcache_status = .skipped;
+            } else {
+                self.last_wcache_status = .hit;
             }
             return;
         }
@@ -1245,6 +1337,7 @@ pub const Engine = struct {
             f.close(io);
             state.file = null;
             wcacheUnlink(state.tmp_path);
+            self.last_wcache_status = .skipped;
             return;
         }
 
@@ -1255,6 +1348,7 @@ pub const Engine = struct {
             f.close(io);
             state.file = null;
             wcacheUnlink(state.tmp_path);
+            self.last_wcache_status = .skipped;
             return;
         };
 
@@ -1264,6 +1358,7 @@ pub const Engine = struct {
             f.close(io);
             state.file = null;
             wcacheUnlink(state.tmp_path);
+            self.last_wcache_status = .skipped;
             return;
         }
         var zoff = table_off + table_bytes.len;
@@ -1274,6 +1369,7 @@ pub const Engine = struct {
                 f.close(io);
                 state.file = null;
                 wcacheUnlink(state.tmp_path);
+                self.last_wcache_status = .skipped;
                 return;
             };
             zoff += chunk;
@@ -1292,13 +1388,17 @@ pub const Engine = struct {
             f.close(io);
             state.file = null;
             wcacheUnlink(state.tmp_path);
+            self.last_wcache_status = .skipped;
             return;
         };
         f.close(io);
         state.file = null;
         if (!wcacheRename(state.tmp_path, state.cache_path)) {
             wcacheUnlink(state.tmp_path);
+            self.last_wcache_status = .skipped;
+            return;
         }
+        self.last_wcache_status = .built;
     }
 
     pub fn abortWeightCache(self: *Engine) void {
@@ -8812,4 +8912,101 @@ test "Metal WeightCache createLinearFromF32 and multi-shard Store parity + inval
     eng3.beginWeightCacheStore(&store_mut, true);
     try std.testing.expect(eng3.wcache != null and eng3.wcache.?.mode == .record);
     eng3.abortWeightCache();
+}
+
+test "Metal WeightCache flags: disable, rebuild, weight_cache_dir, and inspectWeightCacheFile" {
+    if (comptime !metal.enabled) return error.SkipZigTest;
+    if (std.c.getenv("ZFOLD_NO_WEIGHT_CACHE") != null) return error.SkipZigTest;
+
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir_len = try tmp.dir.realPath(std.testing.io, &path_buf);
+    const dir_path = path_buf[0..dir_len];
+    const st_path = try std.fs.path.join(alloc, &.{ dir_path, "model.safetensors" });
+    defer alloc.free(st_path);
+    const custom_dir = try std.fs.path.join(alloc, &.{ dir_path, "custom_cache" });
+    defer alloc.free(custom_dir);
+
+    var vec: [64]f32 = undefined;
+    for (&vec, 0..) |*v, i| v.* = @as(f32, @floatFromInt(i)) * 0.01;
+    try st.writeFile(alloc, std.testing.io, st_path, &.{
+        .{ .name = "v", .dtype = .f32, .shape = &.{64}, .f32_data = &vec },
+    }, &.{});
+
+    var store = try st.Store.open(alloc, st_path);
+    defer store.deinit();
+
+    // 1. disable_weight_cache skips cleanly
+    {
+        var eng = try Engine.initWithOptions(.metal, 0);
+        defer eng.deinit();
+        eng.bf16_mode = true;
+        eng.disable_weight_cache = true;
+        eng.beginWeightCacheStore(&store, true);
+        try std.testing.expect(eng.wcache == null);
+        try std.testing.expectEqual(WeightCacheStatus.skipped, eng.last_wcache_status);
+        try std.testing.expectEqualStrings("", eng.lastWeightCacheTag());
+    }
+
+    // 2. weight_cache_dir creates hashed cache in custom_dir and reports .built
+    {
+        var eng = try Engine.initWithOptions(.metal, 0);
+        defer eng.deinit();
+        eng.bf16_mode = true;
+        eng.weight_cache_dir = custom_dir;
+        eng.beginWeightCacheStore(&store, true);
+        const v = try eng.loadF32(&store, "v");
+        defer v.deinit();
+        eng.endWeightCache();
+        try std.testing.expectEqual(WeightCacheStatus.built, eng.last_wcache_status);
+        try std.testing.expectEqualStrings(" [cache built]", eng.lastWeightCacheTag());
+    }
+
+    // Verify file exists inside custom_dir and passes inspectWeightCacheFile
+    const use_mpp = blk: {
+        var eng = try Engine.initWithOptions(.metal, 0);
+        defer eng.deinit();
+        break :blk eng.has_mpp and !eng.disable_mpp;
+    };
+    const mode_str: []const u8 = if (use_mpp) "bf16_mpp" else "bf16";
+    const h = wcacheHash("DIR", store.cache_base_path, 0, 0);
+    const cache_file = try std.fmt.allocPrint(alloc, "{s}/{x:0>16}_model.safetensors.zfold_wcache_v1_{s}.bin", .{ custom_dir, h, mode_str });
+    defer alloc.free(cache_file);
+    const info = try inspectWeightCacheFile(std.testing.io, cache_file);
+    try std.testing.expect(info.valid_header);
+    try std.testing.expectEqual(@as(u64, 1), info.entry_count);
+    try std.testing.expectEqual(store.fingerprint_size, info.src_size);
+
+    // 3. Replay from custom_dir reports .hit
+    {
+        var eng = try Engine.initWithOptions(.metal, 0);
+        defer eng.deinit();
+        eng.bf16_mode = true;
+        eng.weight_cache_dir = custom_dir;
+        eng.beginWeightCacheStore(&store, true);
+        try std.testing.expect(eng.wcache != null and eng.wcache.?.mode == .replay);
+        const v = try eng.loadF32(&store, "v");
+        defer v.deinit();
+        eng.endWeightCache();
+        try std.testing.expectEqual(WeightCacheStatus.hit, eng.last_wcache_status);
+        try std.testing.expectEqualStrings(" [cache hit]", eng.lastWeightCacheTag());
+    }
+
+    // 4. rebuild_weight_cache forces .record -> .built even with valid cache present
+    {
+        var eng = try Engine.initWithOptions(.metal, 0);
+        defer eng.deinit();
+        eng.bf16_mode = true;
+        eng.weight_cache_dir = custom_dir;
+        eng.rebuild_weight_cache = true;
+        eng.beginWeightCacheStore(&store, true);
+        try std.testing.expect(eng.wcache != null and eng.wcache.?.mode == .record);
+        const v = try eng.loadF32(&store, "v");
+        defer v.deinit();
+        eng.endWeightCache();
+        try std.testing.expectEqual(WeightCacheStatus.built, eng.last_wcache_status);
+    }
 }

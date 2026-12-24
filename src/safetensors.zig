@@ -99,6 +99,103 @@ fn hashMixU64(h: *u64, v: u64) void {
     }
 }
 
+pub const Fingerprint = struct {
+    size: u64,
+    lo: u64,
+    hi: u64,
+};
+
+const ShardStat = struct {
+    file_size: u64,
+    mtime_lo: u64,
+    mtime_hi: u64,
+};
+
+fn computeFingerprint(shards: []const ShardStat) Fingerprint {
+    if (shards.len == 1) {
+        return .{ .size = shards[0].file_size, .lo = shards[0].mtime_lo, .hi = shards[0].mtime_hi };
+    }
+    var total_size: u64 = 0;
+    var h_lo: u64 = 14695981039346656037;
+    var h_hi: u64 = 0x9e3779b97f4a7c15;
+    for (shards, 0..) |s, idx| {
+        total_size +%= s.file_size;
+        const i64_idx: u64 = @intCast(idx);
+        hashMixU64(&h_lo, i64_idx);
+        hashMixU64(&h_lo, s.file_size);
+        hashMixU64(&h_lo, s.mtime_lo);
+        hashMixU64(&h_lo, s.mtime_hi);
+        hashMixU64(&h_hi, s.mtime_hi);
+        hashMixU64(&h_hi, s.file_size);
+        hashMixU64(&h_hi, i64_idx);
+        hashMixU64(&h_hi, s.mtime_lo);
+    }
+    return .{ .size = total_size, .lo = h_lo, .hi = h_hi };
+}
+
+/// Lightweight stat-only fingerprint matching `Store.open` (zero mmap, zero JSON parse).
+/// Handles both single `.safetensors` files and sharded directories referenced via `<dir>/model.safetensors`.
+pub fn statFingerprint(allocator: Allocator, io: std.Io, path: []const u8) ?Fingerprint {
+    const StatRec = ShardStat;
+    if (std.Io.Dir.cwd().openFile(io, path, .{})) |f| {
+        defer f.close(io);
+        const stat = f.stat(io) catch return null;
+        if (stat.kind != .file) return null;
+        const mt_u128: u128 = @bitCast(@as(i128, stat.mtime.nanoseconds));
+        return .{
+            .size = @intCast(stat.size),
+            .lo = @truncate(mt_u128),
+            .hi = @truncate(mt_u128 >> 64),
+        };
+    } else |_| {}
+
+    if (!std.mem.eql(u8, std.fs.path.basename(path), "model.safetensors")) return null;
+    const dir_path = std.fs.path.dirname(path) orelse return null;
+    var dir = std.Io.Dir.cwd().openDir(io, dir_path, .{ .iterate = true }) catch return null;
+    defer dir.close(io);
+
+    var shard_names: std.ArrayList([]u8) = .empty;
+    defer {
+        for (shard_names.items) |n| allocator.free(n);
+        shard_names.deinit(allocator);
+    }
+    var it = dir.iterate();
+    while (it.next(io) catch return null) |entry| {
+        if ((entry.kind == .file or entry.kind == .sym_link) and std.mem.endsWith(u8, entry.name, ".safetensors")) {
+            if (std.mem.eql(u8, entry.name, "confidence.safetensors")) continue;
+            const dup = allocator.dupe(u8, entry.name) catch return null;
+            shard_names.append(allocator, dup) catch {
+                allocator.free(dup);
+                return null;
+            };
+        }
+    }
+    if (shard_names.items.len == 0) return null;
+    std.mem.sort([]u8, shard_names.items, {}, struct {
+        fn lt(_: void, a: []u8, b: []u8) bool {
+            return std.mem.lessThan(u8, a, b);
+        }
+    }.lt);
+
+    var recs: std.ArrayList(StatRec) = .empty;
+    defer recs.deinit(allocator);
+    for (shard_names.items) |name| {
+        const full = std.fs.path.join(allocator, &.{ dir_path, name }) catch return null;
+        defer allocator.free(full);
+        const f = std.Io.Dir.cwd().openFile(io, full, .{}) catch return null;
+        defer f.close(io);
+        const stat = f.stat(io) catch return null;
+        if (stat.kind != .file) return null;
+        const mt_u128: u128 = @bitCast(@as(i128, stat.mtime.nanoseconds));
+        recs.append(allocator, .{
+            .file_size = @intCast(stat.size),
+            .mtime_lo = @truncate(mt_u128),
+            .mtime_hi = @truncate(mt_u128 >> 64),
+        }) catch return null;
+    }
+    return computeFingerprint(recs.items);
+}
+
 pub const Store = struct {
     allocator: Allocator,
     arena: std.heap.ArenaAllocator,
