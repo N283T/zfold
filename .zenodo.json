@@ -1,0 +1,23 @@
+{
+  "title": "zfold",
+  "description": "<p>Standalone multi-model biomolecular structure prediction and equilibrium ensemble engine written in pure Zig with native Apple Metal (MSL 3.1 + Metal 4 TensorOps MPP), NVIDIA CUDA (runtime NVRTC/cuBLAS + Tensor Core FlashAttention-2), and cross-platform SIMD CPU backends. Zero Python, PyTorch, MLX, or RDKit runtime dependencies. Development and kernel optimization currently prioritize macOS / Apple Silicon (Metal). Pretrained model weights are not bundled and remain governed by their respective upstream licenses.</p>",
+  "upload_type": "software",
+  "access_right": "open",
+  "license": "MIT",
+  "creators": [
+    {
+      "name": "Nagae, Tsubasa",
+      "affiliation": "Artificial Intelligence Research Center (AIRC), National Institute of Advanced Industrial Science and Technology (AIST); Graduate School of Medical Life Science, Yokohama City University",
+      "orcid": "0009-0003-2202-8741"
+    }
+  ],
+  "keywords": [
+    "protein-structure-prediction",
+    "structural-biology",
+    "bioinformatics",
+    "biomolecular-complexes",
+    "apple-metal",
+    "cuda",
+    "zig"
+  ]
+}
