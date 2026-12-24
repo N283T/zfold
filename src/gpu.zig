@@ -29,6 +29,11 @@ pub const TriLayoutParams = extern struct { T: u32, C: u32, c_off: u32, c_chunk:
 pub const TriPgParams = extern struct { T: u32, C: u32, c_off: u32, c_chunk: u32, has_mask: u32 };
 pub const TriLnParams = extern struct { T: u32, C: u32, eps: f32, flags: u32 };
 pub const TriMulBatchedParams = extern struct { T: u32, outgoing: u32 };
+pub const TriAttnV3Params = extern struct { T: u32, H: u32, D: u32, bias_stride: u32, scale_log2e: f32, starting: u32, has_mask: u32 };
+pub const TriGateGemmParams = extern struct { M: u32, C: u32, K: u32, has_mask: u32 };
+pub const DualAccumLnParams = extern struct { M: u32, K: u32, eps: f32, flags: u32 };
+pub const AccumLnParams = extern struct { M: u32, K: u32, eps: f32, flags: u32 };
+pub const PairBiasBf16Params = extern struct { T: u32, C: u32, H: u32, stride: u32, swap: u32 };
 pub const NormParams = extern struct { rows: u32, dim: u32, eps: f32, flags: u32 };
 pub const ModParams = extern struct { rows: u32, dim: u32, eps: f32, shift_off: u32, scale_off: u32 };
 pub const SplitParams = extern struct { rows: u32, half_dim: u32 };
@@ -322,6 +327,8 @@ pub const Engine = struct {
     p_metal_tri_pg_sigmoid_to_ch_bf16: metal.Pipeline = .{},
     p_metal_tri_ch_ln_to_bf16: metal.Pipeline = .{},
     p_sigmoid_mul_add_bf16: metal.Pipeline = .{},
+    p_metal_pair_bias_bf16: metal.Pipeline = .{},
+    p_metal_tri_ch_bf16_ln_to_bf16: metal.Pipeline = .{},
     // Metal 4 TensorOps MPP pipelines (optional; null on older GPUs / CUDA / CPU)
     p_mpp_gemm_f32_nt: metal.Pipeline = .{},
     p_mpp_gemm_f32_64x64_nt: metal.Pipeline = .{},
@@ -332,9 +339,12 @@ pub const Engine = struct {
     p_mpp_gemm_bf16_x16_y16_nt: metal.Pipeline = .{},
     p_mpp_gemm_bf16_64x64_x16_y16_nt: metal.Pipeline = .{},
     p_mpp_gemm_bf16_64x128_x16_y16_nt: metal.Pipeline = .{},
+    p_mpp_gemm_bf16_32x256_x16_y16_nt: metal.Pipeline = .{},
     p_mpp_tri_mul_batched_bf16_64x64: metal.Pipeline = .{},
     p_mpp_tri_mul_batched_bf16_64x32: metal.Pipeline = .{},
     p_mpp_tri_mul_batched_f32_64x32: metal.Pipeline = .{},
+    p_mpp_tri_mul_batched_bf16_y16_64x128: metal.Pipeline = .{},
+    p_mpp_tri_mul_batched_bf16_y16_64x64: metal.Pipeline = .{},
     p_mpp_sdpa_flash_bf16_d64: metal.Pipeline = .{},
     p_mpp_sdpa_flash_bf16_d128: metal.Pipeline = .{},
     p_mpp_gemm_bf16_64x128_x16_nt: metal.Pipeline = .{},
@@ -344,6 +354,17 @@ pub const Engine = struct {
     p_mpp_tri_attn_qkvg_bf16_d32: metal.Pipeline = .{},
     p_mpp_tri_attn_qkvg_bf16_d32_bm64: metal.Pipeline = .{},
     p_mpp_tri_attn_qkvg_bf16_d64: metal.Pipeline = .{},
+    p_mpp_tri_attn_v3_bf16_d32_16x64_nt: metal.Pipeline = .{},
+    p_mpp_tri_attn_v3_bf16_d32_16x64_m: metal.Pipeline = .{},
+    p_mpp_tri_attn_v3_bf16_d32_32x32_nt: metal.Pipeline = .{},
+    p_mpp_tri_attn_v3_bf16_d32_32x32_m: metal.Pipeline = .{},
+    p_mpp_tri_attn_v3_bf16_d64_16x64_nt: metal.Pipeline = .{},
+    p_mpp_tri_attn_v3_bf16_d64_16x64_m: metal.Pipeline = .{},
+    p_mpp_gemm_swiglu_bf16_32x256: metal.Pipeline = .{},
+    p_mpp_gemm_swiglu_bf16_64x128: metal.Pipeline = .{},
+    p_mpp_gemm_tri_gate_bf16_64x128: metal.Pipeline = .{},
+    p_mpp_gemm_tri_dual_add_bf16_64x128: metal.Pipeline = .{},
+    p_mpp_gemm_bf16_64x128_x16_accum_ln_nt: metal.Pipeline = .{},
     p_mpp_sdpa_pair_bias_gated_bf16_d32: metal.Pipeline = .{},
     p_mpp_sdpa_pair_bias_gated_bf16_d64: metal.Pipeline = .{},
 
@@ -385,6 +406,20 @@ pub const Engine = struct {
         var p_mpp_tri_attn_qkvg_bf16_d32: metal.Pipeline = .{};
         var p_mpp_tri_attn_qkvg_bf16_d32_bm64: metal.Pipeline = .{};
         var p_mpp_tri_attn_qkvg_bf16_d64: metal.Pipeline = .{};
+        var p_mpp_gemm_bf16_32x256_x16_y16_nt: metal.Pipeline = .{};
+        var p_mpp_tri_mul_batched_bf16_y16_64x128: metal.Pipeline = .{};
+        var p_mpp_tri_mul_batched_bf16_y16_64x64: metal.Pipeline = .{};
+        var p_mpp_tri_attn_v3_bf16_d32_16x64_nt: metal.Pipeline = .{};
+        var p_mpp_tri_attn_v3_bf16_d32_16x64_m: metal.Pipeline = .{};
+        var p_mpp_tri_attn_v3_bf16_d32_32x32_nt: metal.Pipeline = .{};
+        var p_mpp_tri_attn_v3_bf16_d32_32x32_m: metal.Pipeline = .{};
+        var p_mpp_tri_attn_v3_bf16_d64_16x64_nt: metal.Pipeline = .{};
+        var p_mpp_tri_attn_v3_bf16_d64_16x64_m: metal.Pipeline = .{};
+        var p_mpp_gemm_swiglu_bf16_32x256: metal.Pipeline = .{};
+        var p_mpp_gemm_swiglu_bf16_64x128: metal.Pipeline = .{};
+        var p_mpp_gemm_tri_gate_bf16_64x128: metal.Pipeline = .{};
+        var p_mpp_gemm_tri_dual_add_bf16_64x128: metal.Pipeline = .{};
+        var p_mpp_gemm_bf16_64x128_x16_accum_ln_nt: metal.Pipeline = .{};
         var p_mpp_sdpa_pair_bias_gated_bf16_d32: metal.Pipeline = .{};
         var p_mpp_sdpa_pair_bias_gated_bf16_d64: metal.Pipeline = .{};
         var has_mpp = false;
@@ -425,6 +460,20 @@ pub const Engine = struct {
                     if (dev.pipelineFromLib(lib, "mpp_tri_attn_qkvg_bf16_d32", &mpp_diag)) |p| p_mpp_tri_attn_qkvg_bf16_d32 = p;
                     if (dev.pipelineFromLib(lib, "mpp_tri_attn_qkvg_bf16_d32_bm64", &mpp_diag)) |p| p_mpp_tri_attn_qkvg_bf16_d32_bm64 = p;
                     if (dev.pipelineFromLib(lib, "mpp_tri_attn_qkvg_bf16_d64", &mpp_diag)) |p| p_mpp_tri_attn_qkvg_bf16_d64 = p;
+                    if (dev.pipelineFromLib(lib, "mpp_gemm_bf16_32x256_x16_y16_nt", &mpp_diag)) |p| p_mpp_gemm_bf16_32x256_x16_y16_nt = p;
+                    if (dev.pipelineFromLib(lib, "mpp_tri_mul_batched_bf16_y16_64x128", &mpp_diag)) |p| p_mpp_tri_mul_batched_bf16_y16_64x128 = p;
+                    if (dev.pipelineFromLib(lib, "mpp_tri_mul_batched_bf16_y16_64x64", &mpp_diag)) |p| p_mpp_tri_mul_batched_bf16_y16_64x64 = p;
+                    if (dev.pipelineFromLib(lib, "mpp_tri_attn_v3_bf16_d32_16x64_nt", &mpp_diag)) |p| p_mpp_tri_attn_v3_bf16_d32_16x64_nt = p;
+                    if (dev.pipelineFromLib(lib, "mpp_tri_attn_v3_bf16_d32_16x64_m", &mpp_diag)) |p| p_mpp_tri_attn_v3_bf16_d32_16x64_m = p;
+                    if (dev.pipelineFromLib(lib, "mpp_tri_attn_v3_bf16_d32_32x32_nt", &mpp_diag)) |p| p_mpp_tri_attn_v3_bf16_d32_32x32_nt = p;
+                    if (dev.pipelineFromLib(lib, "mpp_tri_attn_v3_bf16_d32_32x32_m", &mpp_diag)) |p| p_mpp_tri_attn_v3_bf16_d32_32x32_m = p;
+                    if (dev.pipelineFromLib(lib, "mpp_tri_attn_v3_bf16_d64_16x64_nt", &mpp_diag)) |p| p_mpp_tri_attn_v3_bf16_d64_16x64_nt = p;
+                    if (dev.pipelineFromLib(lib, "mpp_tri_attn_v3_bf16_d64_16x64_m", &mpp_diag)) |p| p_mpp_tri_attn_v3_bf16_d64_16x64_m = p;
+                    if (dev.pipelineFromLib(lib, "mpp_gemm_swiglu_bf16_32x256", &mpp_diag)) |p| p_mpp_gemm_swiglu_bf16_32x256 = p;
+                    if (dev.pipelineFromLib(lib, "mpp_gemm_swiglu_bf16_64x128", &mpp_diag)) |p| p_mpp_gemm_swiglu_bf16_64x128 = p;
+                    if (dev.pipelineFromLib(lib, "mpp_gemm_tri_gate_bf16_64x128", &mpp_diag)) |p| p_mpp_gemm_tri_gate_bf16_64x128 = p;
+                    if (dev.pipelineFromLib(lib, "mpp_gemm_tri_dual_add_bf16_64x128", &mpp_diag)) |p| p_mpp_gemm_tri_dual_add_bf16_64x128 = p;
+                    if (dev.pipelineFromLib(lib, "mpp_gemm_bf16_64x128_x16_accum_ln_nt", &mpp_diag)) |p| p_mpp_gemm_bf16_64x128_x16_accum_ln_nt = p;
                     if (dev.pipelineFromLib(lib, "mpp_sdpa_pair_bias_gated_bf16_d32", &mpp_diag)) |p| p_mpp_sdpa_pair_bias_gated_bf16_d32 = p;
                     if (dev.pipelineFromLib(lib, "mpp_sdpa_pair_bias_gated_bf16_d64", &mpp_diag)) |p| p_mpp_sdpa_pair_bias_gated_bf16_d64 = p;
                     has_mpp = true;
@@ -562,6 +611,8 @@ pub const Engine = struct {
             .p_metal_tri_pg_sigmoid_to_ch_bf16 = if (is_metal) try dev.pipeline("metal_tri_pg_sigmoid_to_ch_bf16", &d) else .{},
             .p_metal_tri_ch_ln_to_bf16 = if (is_metal) try dev.pipeline("metal_tri_ch_ln_to_bf16", &d) else .{},
             .p_sigmoid_mul_add_bf16 = if (is_metal) try dev.pipeline("sigmoid_mul_add_bf16", &d) else .{},
+            .p_metal_pair_bias_bf16 = if (is_metal) try dev.pipeline("metal_pair_bias_bf16", &d) else .{},
+            .p_metal_tri_ch_bf16_ln_to_bf16 = if (is_metal) try dev.pipeline("metal_tri_ch_bf16_ln_to_bf16", &d) else .{},
             .p_mpp_gemm_f32_nt = p_mpp_gemm_f32_nt,
             .p_mpp_gemm_f32_64x64_nt = p_mpp_gemm_f32_64x64_nt,
             .p_mpp_gemm_bf16_nt = p_mpp_gemm_bf16_nt,
@@ -571,9 +622,12 @@ pub const Engine = struct {
             .p_mpp_gemm_bf16_x16_y16_nt = p_mpp_gemm_bf16_x16_y16_nt,
             .p_mpp_gemm_bf16_64x64_x16_y16_nt = p_mpp_gemm_bf16_64x64_x16_y16_nt,
             .p_mpp_gemm_bf16_64x128_x16_y16_nt = p_mpp_gemm_bf16_64x128_x16_y16_nt,
+            .p_mpp_gemm_bf16_32x256_x16_y16_nt = p_mpp_gemm_bf16_32x256_x16_y16_nt,
             .p_mpp_tri_mul_batched_bf16_64x64 = p_mpp_tri_mul_batched_bf16_64x64,
             .p_mpp_tri_mul_batched_bf16_64x32 = p_mpp_tri_mul_batched_bf16_64x32,
             .p_mpp_tri_mul_batched_f32_64x32 = p_mpp_tri_mul_batched_f32_64x32,
+            .p_mpp_tri_mul_batched_bf16_y16_64x128 = p_mpp_tri_mul_batched_bf16_y16_64x128,
+            .p_mpp_tri_mul_batched_bf16_y16_64x64 = p_mpp_tri_mul_batched_bf16_y16_64x64,
             .p_mpp_sdpa_flash_bf16_d64 = p_mpp_sdpa_flash_bf16_d64,
             .p_mpp_sdpa_flash_bf16_d128 = p_mpp_sdpa_flash_bf16_d128,
             .p_mpp_gemm_bf16_64x128_x16_nt = p_mpp_gemm_bf16_64x128_x16_nt,
@@ -583,6 +637,17 @@ pub const Engine = struct {
             .p_mpp_tri_attn_qkvg_bf16_d32 = p_mpp_tri_attn_qkvg_bf16_d32,
             .p_mpp_tri_attn_qkvg_bf16_d32_bm64 = p_mpp_tri_attn_qkvg_bf16_d32_bm64,
             .p_mpp_tri_attn_qkvg_bf16_d64 = p_mpp_tri_attn_qkvg_bf16_d64,
+            .p_mpp_tri_attn_v3_bf16_d32_16x64_nt = p_mpp_tri_attn_v3_bf16_d32_16x64_nt,
+            .p_mpp_tri_attn_v3_bf16_d32_16x64_m = p_mpp_tri_attn_v3_bf16_d32_16x64_m,
+            .p_mpp_tri_attn_v3_bf16_d32_32x32_nt = p_mpp_tri_attn_v3_bf16_d32_32x32_nt,
+            .p_mpp_tri_attn_v3_bf16_d32_32x32_m = p_mpp_tri_attn_v3_bf16_d32_32x32_m,
+            .p_mpp_tri_attn_v3_bf16_d64_16x64_nt = p_mpp_tri_attn_v3_bf16_d64_16x64_nt,
+            .p_mpp_tri_attn_v3_bf16_d64_16x64_m = p_mpp_tri_attn_v3_bf16_d64_16x64_m,
+            .p_mpp_gemm_swiglu_bf16_32x256 = p_mpp_gemm_swiglu_bf16_32x256,
+            .p_mpp_gemm_swiglu_bf16_64x128 = p_mpp_gemm_swiglu_bf16_64x128,
+            .p_mpp_gemm_tri_gate_bf16_64x128 = p_mpp_gemm_tri_gate_bf16_64x128,
+            .p_mpp_gemm_tri_dual_add_bf16_64x128 = p_mpp_gemm_tri_dual_add_bf16_64x128,
+            .p_mpp_gemm_bf16_64x128_x16_accum_ln_nt = p_mpp_gemm_bf16_64x128_x16_accum_ln_nt,
             .p_mpp_sdpa_pair_bias_gated_bf16_d32 = p_mpp_sdpa_pair_bias_gated_bf16_d32,
             .p_mpp_sdpa_pair_bias_gated_bf16_d64 = p_mpp_sdpa_pair_bias_gated_bf16_d64,
         };
@@ -747,6 +812,8 @@ pub const Engine = struct {
         self.p_metal_tri_pg_sigmoid_to_ch_bf16.deinit();
         self.p_metal_tri_ch_ln_to_bf16.deinit();
         self.p_sigmoid_mul_add_bf16.deinit();
+        self.p_metal_pair_bias_bf16.deinit();
+        self.p_metal_tri_ch_bf16_ln_to_bf16.deinit();
         self.p_mpp_gemm_f32_nt.deinit();
         self.p_mpp_gemm_f32_64x64_nt.deinit();
         self.p_mpp_gemm_bf16_nt.deinit();
@@ -756,9 +823,12 @@ pub const Engine = struct {
         self.p_mpp_gemm_bf16_x16_y16_nt.deinit();
         self.p_mpp_gemm_bf16_64x64_x16_y16_nt.deinit();
         self.p_mpp_gemm_bf16_64x128_x16_y16_nt.deinit();
+        self.p_mpp_gemm_bf16_32x256_x16_y16_nt.deinit();
         self.p_mpp_tri_mul_batched_bf16_64x64.deinit();
         self.p_mpp_tri_mul_batched_bf16_64x32.deinit();
         self.p_mpp_tri_mul_batched_f32_64x32.deinit();
+        self.p_mpp_tri_mul_batched_bf16_y16_64x128.deinit();
+        self.p_mpp_tri_mul_batched_bf16_y16_64x64.deinit();
         self.p_mpp_sdpa_flash_bf16_d64.deinit();
         self.p_mpp_sdpa_flash_bf16_d128.deinit();
         self.p_mpp_gemm_bf16_64x128_x16_nt.deinit();
@@ -768,6 +838,17 @@ pub const Engine = struct {
         self.p_mpp_tri_attn_qkvg_bf16_d32.deinit();
         self.p_mpp_tri_attn_qkvg_bf16_d32_bm64.deinit();
         self.p_mpp_tri_attn_qkvg_bf16_d64.deinit();
+        self.p_mpp_tri_attn_v3_bf16_d32_16x64_nt.deinit();
+        self.p_mpp_tri_attn_v3_bf16_d32_16x64_m.deinit();
+        self.p_mpp_tri_attn_v3_bf16_d32_32x32_nt.deinit();
+        self.p_mpp_tri_attn_v3_bf16_d32_32x32_m.deinit();
+        self.p_mpp_tri_attn_v3_bf16_d64_16x64_nt.deinit();
+        self.p_mpp_tri_attn_v3_bf16_d64_16x64_m.deinit();
+        self.p_mpp_gemm_swiglu_bf16_32x256.deinit();
+        self.p_mpp_gemm_swiglu_bf16_64x128.deinit();
+        self.p_mpp_gemm_tri_gate_bf16_64x128.deinit();
+        self.p_mpp_gemm_tri_dual_add_bf16_64x128.deinit();
+        self.p_mpp_gemm_bf16_64x128_x16_accum_ln_nt.deinit();
         self.p_mpp_sdpa_pair_bias_gated_bf16_d32.deinit();
         self.p_mpp_sdpa_pair_bias_gated_bf16_d64.deinit();
         if (comptime metal.enabled) {
@@ -850,6 +931,16 @@ pub const Engine = struct {
         accumulate: bool,
     ) void {
         const mode: u32 = (@as(u32, @intFromBool(bias != null))) | (@as(u32, @intFromBool(accumulate)) << 1);
+        if (out_bf16 and !accumulate and bias == null and m >= 1024 and n >= 512 and self.p_mpp_gemm_bf16_32x256_x16_y16_nt.obj != null) {
+            enc.setPipeline(self.p_mpp_gemm_bf16_32x256_x16_y16_nt);
+            enc.setBuffer(x_bf16, 0, 0);
+            enc.setBuffer(w_bf16.buf, 0, 1);
+            enc.setBuffer(self.dummy, 0, 2);
+            enc.setBuffer(y, 0, 3);
+            enc.setValue(GemmParams{ .M = m, .N = n, .K = k, .has_bias = mode }, 4);
+            enc.dispatchGroups(.{ .width = (n + 255) / 256, .height = (m + 31) / 32 }, .{ .width = 128 });
+            return;
+        }
         const use_64x128 = (m >= 2048 and n >= 512) and
             (if (out_bf16) self.p_mpp_gemm_bf16_64x128_x16_y16_nt.obj != null else self.p_mpp_gemm_bf16_64x128_x16_nt.obj != null);
         const use_64x64 = !use_64x128 and (m >= 128 and (n >= 1024 or (m >= 2048 and n >= 128))) and
@@ -982,6 +1073,284 @@ pub const Engine = struct {
         enc.setBuffer(pair_mask orelse self.dummy, 0, 4);
         enc.dispatchGroups(.{ .width = (T + bm - 1) / bm, .height = T, .depth = H }, .{ .width = 128 });
         return true;
+    }
+
+    // ---- Metal 4 v4 Weight Packers & Fused Pairformer Dispatchers ----
+
+    /// Packs `fc1 [hidden, dim]` and `fc2 [hidden, dim]` BF16 weights into blocks of 8 rows:
+    /// `[fc1[8g..+8], fc2[8g..+8]]` for `mpp_gemm_swiglu_bf16_*`. Does not double-count `weight_bytes`.
+    pub fn packSwigluBf16Weights(self: *Engine, fc1_w: WeightBuf, fc2_w: WeightBuf, hidden: u32, dim: u32) !?WeightBuf {
+        if (!self.has_mpp or self.dev.isCuda() or self.use_cpu) return null;
+        if (fc1_w.kind != .bf16 or fc2_w.kind != .bf16 or (hidden & 7) != 0) return null;
+        if (self.p_mpp_gemm_swiglu_bf16_32x256.obj == null and self.p_mpp_gemm_swiglu_bf16_64x128.obj == null) return null;
+        const row_bytes = @as(usize, dim) * 2;
+        const total_bytes = @as(usize, hidden) * 2 * row_bytes;
+        const buf = try self.dev.bufferUninit(total_bytes, &self.diag);
+        errdefer buf.deinit();
+        const s1 = fc1_w.buf.slice(u8);
+        const s2 = fc2_w.buf.slice(u8);
+        const dst = buf.slice(u8);
+        const groups = hidden / 8;
+        for (0..groups) |g| {
+            const src_off = g * 8 * row_bytes;
+            const dst_off = g * 16 * row_bytes;
+            @memcpy(dst[dst_off .. dst_off + 8 * row_bytes], s1[src_off .. src_off + 8 * row_bytes]);
+            @memcpy(dst[dst_off + 8 * row_bytes .. dst_off + 16 * row_bytes], s2[src_off .. src_off + 8 * row_bytes]);
+        }
+        buf.freezeWeight();
+        return .{ .buf = buf, .kind = .bf16 };
+    }
+
+    /// Packs `p_in [2*C, C]` and `g_in [2*C, C]` BF16 weights into quartered 32-channel blocks:
+    /// `[pa[32q..+32], ga[32q..+32], pb[32q..+32], gb[32q..+32]]` for `mpp_gemm_tri_gate_bf16_64x128`.
+    /// Does not double-count `weight_bytes`.
+    pub fn packTriGateBf16Weights(self: *Engine, p_in_w: WeightBuf, g_in_w: WeightBuf, C: u32) !?WeightBuf {
+        if (!self.has_mpp or self.dev.isCuda() or self.use_cpu) return null;
+        if (p_in_w.kind != .bf16 or g_in_w.kind != .bf16 or C == 0 or (C & 31) != 0) return null;
+        if (self.p_mpp_gemm_tri_gate_bf16_64x128.obj == null) return null;
+        const row_bytes = @as(usize, C) * 2;
+        const blk_bytes = 32 * row_bytes;
+        const total_bytes = @as(usize, C) * 4 * row_bytes;
+        const buf = try self.dev.bufferUninit(total_bytes, &self.diag);
+        errdefer buf.deinit();
+        const sp = p_in_w.buf.slice(u8);
+        const sg = g_in_w.buf.slice(u8);
+        const dst = buf.slice(u8);
+        const nq = C / 32;
+        for (0..nq) |q| {
+            const a_off = q * blk_bytes;
+            const b_off = @as(usize, C) * row_bytes + q * blk_bytes;
+            const d_off = q * 4 * blk_bytes;
+            @memcpy(dst[d_off + 0 * blk_bytes .. d_off + 1 * blk_bytes], sp[a_off .. a_off + blk_bytes]);
+            @memcpy(dst[d_off + 1 * blk_bytes .. d_off + 2 * blk_bytes], sg[a_off .. a_off + blk_bytes]);
+            @memcpy(dst[d_off + 2 * blk_bytes .. d_off + 3 * blk_bytes], sp[b_off .. b_off + blk_bytes]);
+            @memcpy(dst[d_off + 3 * blk_bytes .. d_off + 4 * blk_bytes], sg[b_off .. b_off + blk_bytes]);
+        }
+        buf.freezeWeight();
+        return .{ .buf = buf, .kind = .bf16 };
+    }
+
+    pub fn pairBiasBf16(
+        self: *const Engine,
+        enc: *const metal.Encoder,
+        x_bf16: metal.Buffer,
+        w_bf16: WeightBuf,
+        out_bf16: metal.Buffer,
+        T: u32,
+        C: u32,
+        H: u32,
+        stride: u32,
+        swap: bool,
+    ) void {
+        enc.setPipeline(self.p_metal_pair_bias_bf16);
+        enc.setBuffer(x_bf16, 0, 0);
+        enc.setBuffer(w_bf16.buf, 0, 1);
+        enc.setBuffer(out_bf16, 0, 2);
+        enc.setValue(PairBiasBf16Params{ .T = T, .C = C, .H = H, .stride = stride, .swap = @intFromBool(swap) }, 3);
+        enc.dispatchGroups(.{ .width = (stride + 7) / 8, .height = (T + 7) / 8 }, .{ .width = 256 });
+    }
+
+    pub fn triAttnV3Bf16(
+        self: *const Engine,
+        enc: *const metal.Encoder,
+        qkvg_bf16: metal.Buffer,
+        bias_bf16: metal.Buffer,
+        pair_mask: ?metal.Buffer,
+        out_bf16: metal.Buffer,
+        T: u32,
+        H: u32,
+        D: u32,
+        bias_stride: u32,
+        starting: bool,
+    ) bool {
+        const use_32x32 = (D == 32 and T >= 320 and ((T + 127) / 128) * T * H >= 1000 and
+            self.p_mpp_tri_attn_v3_bf16_d32_32x32_nt.obj != null);
+        const nt = (pair_mask == null);
+        const mp = if (D == 32)
+            (if (use_32x32)
+                (if (nt) self.p_mpp_tri_attn_v3_bf16_d32_32x32_nt else self.p_mpp_tri_attn_v3_bf16_d32_32x32_m)
+            else
+                (if (nt) self.p_mpp_tri_attn_v3_bf16_d32_16x64_nt else self.p_mpp_tri_attn_v3_bf16_d32_16x64_m))
+        else if (D == 64)
+            (if (nt) self.p_mpp_tri_attn_v3_bf16_d64_16x64_nt else self.p_mpp_tri_attn_v3_bf16_d64_16x64_m)
+        else
+            return false;
+        if (mp.obj == null) return false;
+        const q_per_tg: u32 = if (use_32x32) 128 else 64;
+        const scale_log2e: f32 = (1.0 / @sqrt(@as(f32, @floatFromInt(D)))) * std.math.log2e;
+        const params = TriAttnV3Params{
+            .T = T,
+            .H = H,
+            .D = D,
+            .bias_stride = bias_stride,
+            .scale_log2e = scale_log2e,
+            .starting = @intFromBool(starting),
+            .has_mask = @intFromBool(pair_mask != null),
+        };
+        enc.setPipeline(mp);
+        enc.setBuffer(qkvg_bf16, 0, 0);
+        enc.setBuffer(bias_bf16, 0, 1);
+        enc.setBuffer(out_bf16, 0, 2);
+        enc.setValue(params, 3);
+        enc.setBuffer(pair_mask orelse self.dummy, 0, 4);
+        enc.dispatchGroups(.{ .width = (T + q_per_tg - 1) / q_per_tg, .height = T, .depth = H }, .{ .width = 128 });
+        return true;
+    }
+
+    pub fn gemmSwigluBf16(
+        self: *const Engine,
+        enc: *const metal.Encoder,
+        x_bf16: metal.Buffer,
+        w_interleaved: WeightBuf,
+        out_bf16: metal.Buffer,
+        rows: u32,
+        hidden: u32,
+        dim: u32,
+    ) void {
+        const n2 = 2 * hidden;
+        const use_32x256 = (n2 >= 256 and rows >= 32 and self.p_mpp_gemm_swiglu_bf16_32x256.obj != null);
+        const bm: u32 = if (use_32x256) 32 else 64;
+        const bn: u32 = if (use_32x256) 256 else 128;
+        enc.setPipeline(if (use_32x256) self.p_mpp_gemm_swiglu_bf16_32x256 else self.p_mpp_gemm_swiglu_bf16_64x128);
+        enc.setBuffer(x_bf16, 0, 0);
+        enc.setBuffer(w_interleaved.buf, 0, 1);
+        enc.setBuffer(out_bf16, 0, 2);
+        enc.setValue(GemmParams{ .M = rows, .N = n2, .K = dim, .has_bias = 0 }, 3);
+        enc.dispatchGroups(.{ .width = (n2 + bn - 1) / bn, .height = (rows + bm - 1) / bm }, .{ .width = 128 });
+    }
+
+    pub fn canTriMulFusedV4Bf16(self: *const Engine, T: u32, C: u32) bool {
+        if (T < 32 or C == 0 or C > 128 or (C & 31) != 0) return false;
+        if (self.p_mpp_gemm_tri_gate_bf16_64x128.obj == null or
+            self.p_mpp_tri_mul_batched_bf16_y16_64x128.obj == null or
+            self.p_metal_tri_ch_bf16_ln_to_bf16.obj == null) return false;
+        const plane_elems: usize = @as(usize, T) * T;
+        return @as(usize, C) * plane_elems * 6 <= 256 * 1024 * 1024;
+    }
+
+    pub fn triMulFusedV4Bf16(
+        self: *const Engine,
+        enc: *const metal.Encoder,
+        z_norm_bf16: metal.Buffer,
+        w_tri_gate_q: WeightBuf,
+        pair_mask: ?metal.Buffer,
+        norm_out_w: ?metal.Buffer,
+        norm_out_b: ?metal.Buffer,
+        z_mid_bf16: metal.Buffer,
+        T: u32,
+        C: u32,
+        outgoing: bool,
+        eps: f32,
+    ) bool {
+        if (!self.canTriMulFusedV4Bf16(T, C)) return false;
+        const ms = self.metal_scratch orelse return false;
+        const dev_mut: *metal.Device = @constCast(&self.dev);
+        const total_p: u32 = T * T;
+        const plane_bytes: usize = @as(usize, total_p) * @as(usize, C) * 2;
+        const need_bytes = plane_bytes * 3; // a_ch, b_ch, o_ch all bfloat
+        const base_buf = ms.ensureBuf(dev_mut, &ms.tri_buf, &ms.tri_buf_cap, need_bytes) orelse return false;
+        const a_view = base_buf.sub(0, plane_bytes);
+        const b_view = base_buf.sub(plane_bytes, plane_bytes);
+        const o_view = base_buf.sub(plane_bytes * 2, plane_bytes);
+
+        enc.setPipeline(self.p_mpp_gemm_tri_gate_bf16_64x128);
+        enc.setBuffer(z_norm_bf16, 0, 0);
+        enc.setBuffer(w_tri_gate_q.buf, 0, 1);
+        enc.setBuffer(pair_mask orelse self.dummy, 0, 2);
+        enc.setBuffer(a_view, 0, 3);
+        enc.setBuffer(b_view, 0, 4);
+        enc.setValue(TriGateGemmParams{ .M = total_p, .C = C, .K = C, .has_mask = @intFromBool(pair_mask != null) }, 5);
+        enc.dispatchGroups(.{ .width = (C * 4 + 127) / 128, .height = (total_p + 63) / 64 }, .{ .width = 128 });
+
+        const use_64x128 = (T >= 128 and self.p_mpp_tri_mul_batched_bf16_y16_64x128.obj != null);
+        const bn: u32 = if (use_64x128) 128 else 64;
+        enc.setPipeline(if (use_64x128) self.p_mpp_tri_mul_batched_bf16_y16_64x128 else self.p_mpp_tri_mul_batched_bf16_y16_64x64);
+        enc.setBuffer(a_view, 0, 0);
+        enc.setBuffer(b_view, 0, 1);
+        enc.setBuffer(o_view, 0, 2);
+        enc.setValue(TriMulBatchedParams{ .T = T, .outgoing = @intFromBool(outgoing) }, 3);
+        enc.dispatchGroups(.{ .width = (T + bn - 1) / bn, .height = (T + 63) / 64, .depth = C }, .{ .width = 128 });
+
+        const flags: u32 = (@as(u32, @intFromBool(norm_out_w != null))) | (@as(u32, @intFromBool(norm_out_b != null)) << 1);
+        enc.setPipeline(self.p_metal_tri_ch_bf16_ln_to_bf16);
+        enc.setBuffer(o_view, 0, 0);
+        enc.setBuffer(norm_out_w orelse self.dummy, 0, 1);
+        enc.setBuffer(norm_out_b orelse self.dummy, 0, 2);
+        enc.setBuffer(z_mid_bf16, 0, 3);
+        enc.setValue(TriLnParams{ .T = T, .C = C, .eps = eps, .flags = flags }, 4);
+        enc.dispatchGroups(.{ .width = (total_p + 31) / 32 }, .{ .width = 32, .height = 8 });
+        return true;
+    }
+
+    pub fn gemmTriDualAddBf16(
+        self: *const Engine,
+        enc: *const metal.Encoder,
+        z_norm_bf16: metal.Buffer,
+        g_out_w: WeightBuf,
+        z_mid_bf16: metal.Buffer,
+        p_out_w: WeightBuf,
+        z_f32: metal.Buffer,
+        rows: u32,
+        C: u32,
+        ln_out: ?metal.Buffer,
+        ln_w: ?metal.Buffer,
+        ln_b: ?metal.Buffer,
+        eps: f32,
+    ) void {
+        const flags: u32 = @as(u32, @intFromBool(ln_out != null)) |
+            (@as(u32, @intFromBool(ln_w != null)) << 1) |
+            (@as(u32, @intFromBool(ln_b != null)) << 2);
+        enc.setPipeline(self.p_mpp_gemm_tri_dual_add_bf16_64x128);
+        enc.setBuffer(z_norm_bf16, 0, 0);
+        enc.setBuffer(g_out_w.buf, 0, 1);
+        enc.setBuffer(z_mid_bf16, 0, 2);
+        enc.setBuffer(p_out_w.buf, 0, 3);
+        enc.setBuffer(z_f32, 0, 4);
+        enc.setBuffer(ln_out orelse self.dummy, 0, 5);
+        enc.setBuffer(ln_w orelse self.dummy, 0, 6);
+        enc.setBuffer(ln_b orelse self.dummy, 0, 7);
+        enc.setValue(DualAccumLnParams{ .M = rows, .K = C, .eps = eps, .flags = flags }, 8);
+        enc.dispatchGroups(.{ .width = 1, .height = (rows + 63) / 64 }, .{ .width = 128 });
+    }
+
+    pub fn gemmAccumLnBf16(
+        self: *const Engine,
+        enc: *const metal.Encoder,
+        x_bf16: metal.Buffer,
+        w_bf16: WeightBuf,
+        z_f32: metal.Buffer,
+        rows: u32,
+        C: u32,
+        K: u32,
+        ln_out1: ?metal.Buffer,
+        ln_w1: ?metal.Buffer,
+        ln_b1: ?metal.Buffer,
+        ln_out2: ?metal.Buffer,
+        ln_w2: ?metal.Buffer,
+        ln_b2: ?metal.Buffer,
+        eps: f32,
+    ) void {
+        _ = C;
+        const emit1 = (ln_out1 != null);
+        const emit2 = (emit1 and ln_out2 != null);
+        const flags: u32 = @as(u32, @intFromBool(emit1)) |
+            (@as(u32, @intFromBool(emit2)) << 1) |
+            (@as(u32, @intFromBool(ln_w1 != null)) << 2) |
+            (@as(u32, @intFromBool(ln_b1 != null)) << 3) |
+            (@as(u32, @intFromBool(ln_w2 != null)) << 4) |
+            (@as(u32, @intFromBool(ln_b2 != null)) << 5);
+        enc.setPipeline(self.p_mpp_gemm_bf16_64x128_x16_accum_ln_nt);
+        enc.setBuffer(x_bf16, 0, 0);
+        enc.setBuffer(w_bf16.buf, 0, 1);
+        enc.setBuffer(z_f32, 0, 2);
+        enc.setBuffer(ln_out1 orelse self.dummy, 0, 3);
+        enc.setBuffer(ln_w1 orelse self.dummy, 0, 4);
+        enc.setBuffer(ln_b1 orelse self.dummy, 0, 5);
+        enc.setBuffer(ln_out2 orelse self.dummy, 0, 6);
+        enc.setBuffer(ln_w2 orelse self.dummy, 0, 7);
+        enc.setBuffer(ln_b2 orelse self.dummy, 0, 8);
+        enc.setValue(AccumLnParams{ .M = rows, .K = K, .eps = eps, .flags = flags }, 9);
+        enc.dispatchGroups(.{ .width = 1, .height = (rows + 63) / 64 }, .{ .width = 128 });
     }
 
     pub fn loadF32(self: *Engine, store: *const st.Store, name: []const u8) !metal.Buffer {
@@ -2391,6 +2760,123 @@ pub const Engine = struct {
             self.disable_mpp = prev_d;
             self.bf16_mode = prev_b;
             std.debug.print("  T={d:3} | msl={d:7.1} us | mpp_bf16={d:7.1} us ({d:.2}x)\n", .{ T, us_msl, us_mpp, us_msl / us_mpp });
+        }
+
+        if (self.has_mpp and self.p_mpp_tri_attn_v3_bf16_d32_16x64_nt.obj != null and self.p_metal_pair_bias_bf16.obj != null) {
+            std.debug.print("\n--- v4 TriAttn (qkvg_bm32 vs v3_16x64 vs v3_32x32, H=4, D=32, median GPU us) ---\n", .{});
+            for ([_]u32{ 128, 238, 384 }) |T| {
+                const H: u32 = 4;
+                const D: u32 = 32;
+                const stride = std.mem.alignForward(u32, T, 64);
+                const n = @as(usize, T) * T * H * D;
+                const qkvg = try self.dev.bufferUninit(n * 4 * 2, &self.diag);
+                defer qkvg.deinit();
+                const bf = try self.allocF32(@as(usize, T) * T * H);
+                defer bf.deinit();
+                const bb = try self.dev.bufferUninit(@as(usize, H) * T * stride * 2, &self.diag);
+                defer bb.deinit();
+                const ob = try self.dev.bufferUninit(n * 2, &self.diag);
+                defer ob.deinit();
+                for (qkvg.slice(u16)) |*v| v.* = 0x3C00;
+                for (bf.slice(f32)) |*v| v.* = r.float(f32) - 0.5;
+                for (bb.slice(u16)) |*v| v.* = 0x3C00;
+                const CtxV3 = struct { qkvg: metal.Buffer, bf: metal.Buffer, bb: metal.Buffer, ob: metal.Buffer, T: u32, H: u32, D: u32, stride: u32, pipe: metal.Pipeline, qptg: u32 };
+                const prev_bm = self.tri_attn_bm64;
+                self.tri_attn_bm64 = false;
+                const us_bm32 = try Bench.run(self, 3, CtxV3{ .qkvg = qkvg, .bf = bf, .bb = bb, .ob = ob, .T = T, .H = H, .D = D, .stride = stride, .pipe = self.p_mpp_tri_attn_qkvg_bf16_d32, .qptg = 32 }, struct {
+                    fn f(e: *Engine, enc: *const metal.Encoder, c: CtxV3) void {
+                        _ = e.triAttnQkvgBf16(enc, c.qkvg, c.bf, null, c.ob, c.T, c.H, c.D, true);
+                    }
+                }.f);
+                self.tri_attn_bm64 = prev_bm;
+                const runV3 = struct {
+                    fn f(e: *Engine, enc: *const metal.Encoder, c: CtxV3) void {
+                        enc.setPipeline(c.pipe);
+                        enc.setBuffer(c.qkvg, 0, 0);
+                        enc.setBuffer(c.bb, 0, 1);
+                        enc.setBuffer(c.ob, 0, 2);
+                        enc.setValue(TriAttnV3Params{ .T = c.T, .H = c.H, .D = c.D, .bias_stride = c.stride, .scale_log2e = (1.0 / @sqrt(32.0)) * std.math.log2e, .starting = 1, .has_mask = 0 }, 3);
+                        enc.setBuffer(e.dummy, 0, 4);
+                        enc.dispatchGroups(.{ .width = (c.T + c.qptg - 1) / c.qptg, .height = c.T, .depth = c.H }, .{ .width = 128 });
+                    }
+                }.f;
+                const us_16x64 = try Bench.run(self, 3, CtxV3{ .qkvg = qkvg, .bf = bf, .bb = bb, .ob = ob, .T = T, .H = H, .D = D, .stride = stride, .pipe = self.p_mpp_tri_attn_v3_bf16_d32_16x64_nt, .qptg = 64 }, runV3);
+                const us_32x32 = try Bench.run(self, 3, CtxV3{ .qkvg = qkvg, .bf = bf, .bb = bb, .ob = ob, .T = T, .H = H, .D = D, .stride = stride, .pipe = self.p_mpp_tri_attn_v3_bf16_d32_32x32_nt, .qptg = 128 }, runV3);
+                std.debug.print("  T={d:3} | qkvg_bm32={d:7.1} us | v3_16x64={d:7.1} us ({d:.2}x) | v3_32x32={d:7.1} us ({d:.2}x)\n", .{ T, us_bm32, us_16x64, us_bm32 / us_16x64, us_32x32, us_bm32 / us_32x32 });
+            }
+
+            std.debug.print("\n--- v4 TriMul Full (v3 vs v4 gate+bm_y16+bf16_ln+dual_add_ln, C=128) ---\n", .{});
+            for ([_]u32{ 128, 238, 384 }) |T| {
+                const C: u32 = 128;
+                const TT = T * T;
+                const zn = try self.dev.bufferUninit(@as(usize, TT) * C * 2, &self.diag);
+                defer zn.deinit();
+                const zm = try self.dev.bufferUninit(@as(usize, TT) * C * 2, &self.diag);
+                defer zm.deinit();
+                const pg = try self.dev.bufferUninit(@as(usize, TT) * 4 * C * 2, &self.diag);
+                defer pg.deinit();
+                const zf = try self.allocF32(@as(usize, TT) * C);
+                defer zf.deinit();
+                const nw = try self.allocF32(C);
+                defer nw.deinit();
+                const nb = try self.allocF32(C);
+                defer nb.deinit();
+                const wq = try self.dev.bufferUninit(@as(usize, C) * 4 * C * 2, &self.diag);
+                defer wq.deinit();
+                const wo = try self.dev.bufferUninit(@as(usize, C) * C * 2, &self.diag);
+                defer wo.deinit();
+                for (nw.slice(f32)) |*v| v.* = 1.0;
+                for (nb.slice(f32)) |*v| v.* = 0.0;
+                for (zn.slice(u16)) |*v| v.* = 0x3C00;
+                for (pg.slice(u16)) |*v| v.* = 0x3C00;
+                for (wq.slice(u16)) |*v| v.* = 0x3C00;
+                for (wo.slice(u16)) |*v| v.* = 0x3C00;
+                const wqb = WeightBuf{ .buf = wq, .kind = .bf16 };
+                const wob = WeightBuf{ .buf = wo, .kind = .bf16 };
+                const CtxTM = struct { zn: metal.Buffer, zm: metal.Buffer, pg: metal.Buffer, zf: metal.Buffer, nw: metal.Buffer, nb: metal.Buffer, wq: WeightBuf, wo: WeightBuf, T: u32, C: u32 };
+                const us_v3 = try Bench.run(self, 3, CtxTM{ .zn = zn, .zm = zm, .pg = pg, .zf = zf, .nw = nw, .nb = nb, .wq = wqb, .wo = wob, .T = T, .C = C }, struct {
+                    fn f(e: *Engine, enc: *const metal.Encoder, c: CtxTM) void {
+                        _ = e.triMulFusedBf16(enc, c.pg, null, c.nw, c.nb, c.zm, c.T, c.C, true, 1e-5);
+                    }
+                }.f);
+                const us_v4 = try Bench.run(self, 3, CtxTM{ .zn = zn, .zm = zm, .pg = pg, .zf = zf, .nw = nw, .nb = nb, .wq = wqb, .wo = wob, .T = T, .C = C }, struct {
+                    fn f(e: *Engine, enc: *const metal.Encoder, c: CtxTM) void {
+                        _ = e.triMulFusedV4Bf16(enc, c.zn, c.wq, null, c.nw, c.nb, c.zm, c.T, c.C, true, 1e-5);
+                        e.gemmTriDualAddBf16(enc, c.zn, c.wo, c.zm, c.wo, c.zf, c.T * c.T, c.C, c.zn, c.nw, c.nb, 1e-5);
+                    }
+                }.f);
+                std.debug.print("  T={d:3} C={d:3} | v3_mid_only={d:7.1} us | v4_full_incl_out_ln={d:7.1} us\n", .{ T, C, us_v3, us_v4 });
+            }
+
+            std.debug.print("\n--- v4 Transition SwiGLU (fc12+split vs fused mpp_gemm_swiglu) ---\n", .{});
+            for ([_]u32{ 56644, 147456 }) |M| {
+                const K: u32 = 128;
+                const H: u32 = 512;
+                const xb = try self.dev.bufferUninit(@as(usize, M) * K * 2, &self.diag);
+                defer xb.deinit();
+                const wb = try self.dev.bufferUninit(@as(usize, 2 * H) * K * 2, &self.diag);
+                defer wb.deinit();
+                const h1 = try self.dev.bufferUninit(@as(usize, M) * 2 * H * 2, &self.diag);
+                defer h1.deinit();
+                const h2 = try self.dev.bufferUninit(@as(usize, M) * H * 2, &self.diag);
+                defer h2.deinit();
+                for (xb.slice(u16)) |*v| v.* = 0x3C00;
+                for (wb.slice(u16)) |*v| v.* = 0x3C00;
+                const wbf = WeightBuf{ .buf = wb, .kind = .bf16 };
+                const CtxSW = struct { xb: metal.Buffer, w: WeightBuf, h1: metal.Buffer, h2: metal.Buffer, M: u32, H: u32, K: u32 };
+                const us_v3 = try Bench.run(self, 3, CtxSW{ .xb = xb, .w = wbf, .h1 = h1, .h2 = h2, .M = M, .H = H, .K = K }, struct {
+                    fn f(e: *Engine, enc: *const metal.Encoder, c: CtxSW) void {
+                        e.gemmBf16X16(enc, c.xb, c.w, null, c.h1, c.M, 2 * c.H, c.K, true, false);
+                        e.swigluSplitBf16(enc, c.h1, c.h2, c.M, c.H);
+                    }
+                }.f);
+                const us_v4 = try Bench.run(self, 3, CtxSW{ .xb = xb, .w = wbf, .h1 = h1, .h2 = h2, .M = M, .H = H, .K = K }, struct {
+                    fn f(e: *Engine, enc: *const metal.Encoder, c: CtxSW) void {
+                        e.gemmSwigluBf16(enc, c.xb, c.w, c.h2, c.M, c.H, c.K);
+                    }
+                }.f);
+                std.debug.print("  M={d:6} K={d:3} H={d:3} | v3_fc12+split={d:6.1} us | v4_swiglu={d:6.1} us ({d:.2}x)\n", .{ M, K, H, us_v3, us_v4, us_v3 / us_v4 });
+            }
         }
     }
 
@@ -6068,6 +6554,504 @@ test "Metal 4 MPP GEMM, FlashAttention-2 (D=32/64/128, all masks), and Batched T
                     try checkFiniteTol("triAttnQkvgBf16", of, oc.slice(f32), 4e-2);
                 }
             }
+        }
+    }
+
+    // 7. Metal 4 v4 kernels: pair_bias_bf16, tri_attn_v3 (16x64 & 32x32), gemm_swiglu_bf16,
+    //    gemm_tri_gate_bf16, triMulFusedV4Bf16, gemmTriDualAddBf16 (+emit_ln), gemmAccumLnBf16 (dual emit_ln)
+    if (eng.has_mpp and eng.p_metal_pair_bias_bf16.obj != null and eng.p_mpp_tri_attn_v3_bf16_d32_16x64_nt.obj != null and
+        eng.p_mpp_gemm_swiglu_bf16_32x256.obj != null and eng.p_mpp_gemm_tri_gate_bf16_64x128.obj != null and
+        eng.p_mpp_gemm_tri_dual_add_bf16_64x128.obj != null and eng.p_mpp_gemm_bf16_64x128_x16_accum_ln_nt.obj != null)
+    {
+        const BfConv = struct {
+            fn toBf16(x: f32) u16 {
+                const bits: u32 = @bitCast(x);
+                const r_bit: u32 = 0x7fff + ((bits >> 16) & 1);
+                return @truncate((bits +% r_bit) >> 16);
+            }
+            fn toF32(b: u16) f32 {
+                return @bitCast(@as(u32, b) << 16);
+            }
+            fn unpackSlice(alloc: std.mem.Allocator, src: []const u16) ![]f32 {
+                const out = try alloc.alloc(f32, src.len);
+                for (src, 0..) |b, i| out[i] = toF32(b);
+                return out;
+            }
+        };
+        const alloc = std.testing.allocator;
+        eng.bf16_mode = true;
+        defer eng.bf16_mode = false;
+
+        // 7a. metal_pair_bias_bf16 (H=4 and H=16, swap=false/true, odd T=73, check -inf padding)
+        for ([_]u32{ 4, 16 }) |H| {
+            const T: u32 = 73;
+            const C: u32 = 128;
+            const stride = std.mem.alignForward(u32, T, 64);
+            const xb = try eng.dev.bufferUninit(T * T * C * 2, &eng.diag);
+            defer xb.deinit();
+            const wf = try alloc.alloc(f32, H * C);
+            defer alloc.free(wf);
+            const xc = try cpu_eng.allocF32(T * T * C);
+            defer xc.deinit();
+            for (0..T * T * C) |i| {
+                const b16 = BfConv.toBf16((rng.float(f32) - 0.5) * 0.6);
+                xb.slice(u16)[i] = b16;
+                xc.slice(f32)[i] = BfConv.toF32(b16);
+            }
+            for (wf) |*v| v.* = (rng.float(f32) - 0.5) * 0.6;
+            const wlb = try eng.createLinearFromF32(wf, H, C, null, true);
+            defer wlb.deinit();
+            const wlc = try cpu_eng.createLinearFromF32(wf, H, C, null, true);
+            defer wlc.deinit();
+            const ob = try eng.dev.bufferUninit(H * T * stride * 2, &eng.diag);
+            defer ob.deinit();
+            const ref_raw = try cpu_eng.allocF32(T * T * H);
+            defer ref_raw.deinit();
+            cpu_eng.linear(&cenc, xc, wlc, ref_raw, T * T);
+
+            for ([_]bool{ false, true }) |swap| {
+                {
+                    const cb = try eng.dev.commandBuffer(&eng.diag);
+                    const enc = try cb.encoder(&eng.diag);
+                    eng.pairBiasBf16(&enc, xb, wlb.w, ob, T, C, H, stride, swap);
+                    enc.end();
+                    cb.commit();
+                    try cb.wait(&eng.diag);
+                }
+                const ref = try alloc.alloc(f32, H * T * stride);
+                defer alloc.free(ref);
+                const got = try alloc.alloc(f32, H * T * stride);
+                defer alloc.free(got);
+                for (0..H) |h| {
+                    for (0..T) |i| {
+                        for (0..T) |j| {
+                            const sr = if (swap) j else i;
+                            const sc_j = if (swap) i else j;
+                            const idx = (h * T + i) * stride + j;
+                            ref[idx] = ref_raw.slice(f32)[(sr * T + sc_j) * H + h] * std.math.log2e;
+                            got[idx] = BfConv.toF32(ob.slice(u16)[idx]);
+                        }
+                        for (T..stride) |j| {
+                            const idx = (h * T + i) * stride + j;
+                            const v = BfConv.toF32(ob.slice(u16)[idx]);
+                            try std.testing.expect(v == -std.math.inf(f32));
+                            ref[idx] = 0.0;
+                            got[idx] = 0.0;
+                        }
+                    }
+                }
+                try checkFiniteTol("metal_pair_bias_bf16", got, ref, 3e-2);
+            }
+        }
+
+        // 7b. mpp_tri_attn_v3_bf16 (16x64 and 32x32, D=32/64, starting/ending, unmasked _nt & masked _m)
+        for ([_]struct { T: u32, D: u32, force32x32: bool }{
+            .{ .T = 73, .D = 32, .force32x32 = false },
+            .{ .T = 135, .D = 32, .force32x32 = true },
+            .{ .T = 73, .D = 64, .force32x32 = false },
+        }) |cfg| {
+            const T = cfg.T;
+            const H: u32 = 2;
+            const HD = H * cfg.D;
+            const stride = std.mem.alignForward(u32, T, 64);
+            const n = T * T * HD;
+            const qkvg = try eng.dev.bufferUninit(n * 4 * 2, &eng.diag);
+            defer qkvg.deinit();
+            const bias_b = try eng.dev.bufferUninit(H * T * stride * 2, &eng.diag);
+            defer bias_b.deinit();
+            const pm = try eng.allocF32(T * T);
+            defer pm.deinit();
+            const ob = try eng.dev.bufferUninit(n * 2, &eng.diag);
+            defer ob.deinit();
+
+            const qc = try cpu_eng.allocF32(n);
+            defer qc.deinit();
+            const kc = try cpu_eng.allocF32(n);
+            defer kc.deinit();
+            const vc = try cpu_eng.allocF32(n);
+            defer vc.deinit();
+            const gc = try cpu_eng.allocF32(n);
+            defer gc.deinit();
+            const bc = try cpu_eng.allocF32(T * T * H);
+            defer bc.deinit();
+            const pmc = try cpu_eng.allocF32(T * T);
+            defer pmc.deinit();
+            const oc = try cpu_eng.allocF32(n);
+            defer oc.deinit();
+
+            for (0..T * T) |p| {
+                for (0..HD) |j| {
+                    const qv = BfConv.toBf16((rng.float(f32) - 0.5) * 0.8);
+                    const kv = BfConv.toBf16((rng.float(f32) - 0.5) * 0.8);
+                    const vv = BfConv.toBf16((rng.float(f32) - 0.5) * 0.8);
+                    const gv = BfConv.toBf16((rng.float(f32) - 0.5) * 1.2);
+                    qkvg.slice(u16)[p * 4 * HD + j] = qv;
+                    qkvg.slice(u16)[p * 4 * HD + HD + j] = kv;
+                    qkvg.slice(u16)[p * 4 * HD + 2 * HD + j] = vv;
+                    qkvg.slice(u16)[p * 4 * HD + 3 * HD + j] = gv;
+                    qc.slice(f32)[p * HD + j] = BfConv.toF32(qv);
+                    kc.slice(f32)[p * HD + j] = BfConv.toF32(kv);
+                    vc.slice(f32)[p * HD + j] = BfConv.toF32(vv);
+                    gc.slice(f32)[p * HD + j] = BfConv.toF32(gv);
+                }
+                const mval: f32 = if (p % 7 == 0) 0.0 else 1.0;
+                pm.slice(f32)[p] = mval;
+                pmc.slice(f32)[p] = mval;
+            }
+            for (bc.slice(f32)) |*v| v.* = (rng.float(f32) - 0.5) * 0.8;
+
+            for ([_]bool{ true, false }) |starting| {
+                // Fill bias_b in [H, T, stride] layout (transposed when !starting), -inf padded
+                for (0..H) |h| {
+                    for (0..T) |i| {
+                        for (0..T) |j| {
+                            const sr = if (starting) i else j;
+                            const sc_j = if (starting) j else i;
+                            bias_b.slice(u16)[(h * T + i) * stride + j] = BfConv.toBf16(bc.slice(f32)[(sr * T + sc_j) * H + h] * std.math.log2e);
+                        }
+                        for (T..stride) |j| {
+                            bias_b.slice(u16)[(h * T + i) * stride + j] = BfConv.toBf16(-std.math.inf(f32));
+                        }
+                    }
+                }
+                for ([_]bool{ false, true }) |masked| {
+                    {
+                        const cb = try eng.dev.commandBuffer(&eng.diag);
+                        const enc = try cb.encoder(&eng.diag);
+                        if (cfg.force32x32) {
+                            const mp = if (masked) eng.p_mpp_tri_attn_v3_bf16_d32_32x32_m else eng.p_mpp_tri_attn_v3_bf16_d32_32x32_nt;
+                            enc.setPipeline(mp);
+                            enc.setBuffer(qkvg, 0, 0);
+                            enc.setBuffer(bias_b, 0, 1);
+                            enc.setBuffer(ob, 0, 2);
+                            enc.setValue(TriAttnV3Params{ .T = T, .H = H, .D = cfg.D, .bias_stride = stride, .scale_log2e = (1.0 / @sqrt(@as(f32, @floatFromInt(cfg.D)))) * std.math.log2e, .starting = @intFromBool(starting), .has_mask = @intFromBool(masked) }, 3);
+                            enc.setBuffer(if (masked) pm else eng.dummy, 0, 4);
+                            enc.dispatchGroups(.{ .width = (T + 127) / 128, .height = T, .depth = H }, .{ .width = 128 });
+                        } else {
+                            const ok = eng.triAttnV3Bf16(&enc, qkvg, bias_b, if (masked) pm else null, ob, T, H, cfg.D, stride, starting);
+                            try std.testing.expect(ok);
+                        }
+                        enc.end();
+                        cb.commit();
+                        try cb.wait(&eng.diag);
+                    }
+                    cpu_eng.triAttnMasked(&cenc, qc, kc, vc, gc, bc, if (masked) pmc else null, oc, T, H, cfg.D, starting);
+                    const of = try BfConv.unpackSlice(alloc, ob.slice(u16)[0..n]);
+                    defer alloc.free(of);
+                    try checkFiniteTol("mpp_tri_attn_v3_bf16", of, oc.slice(f32), 4e-2);
+                }
+            }
+        }
+
+        // 7c. mpp_gemm_swiglu_bf16 (32x256 and 64x128, odd M=73 and M=2048)
+        for ([_]struct { M: u32, H: u32, K: u32 }{
+            .{ .M = 73, .H = 512, .K = 128 },
+            .{ .M = 2048, .H = 120, .K = 128 },
+        }) |sh| {
+            const xb = try eng.dev.bufferUninit(sh.M * sh.K * 2, &eng.diag);
+            defer xb.deinit();
+            const xc = try cpu_eng.allocF32(sh.M * sh.K);
+            defer xc.deinit();
+            const w1f = try alloc.alloc(f32, sh.H * sh.K);
+            defer alloc.free(w1f);
+            const w2f = try alloc.alloc(f32, sh.H * sh.K);
+            defer alloc.free(w2f);
+            for (0..sh.M * sh.K) |i| {
+                const b16 = BfConv.toBf16((rng.float(f32) - 0.5) * 0.5);
+                xb.slice(u16)[i] = b16;
+                xc.slice(f32)[i] = BfConv.toF32(b16);
+            }
+            for (w1f) |*v| v.* = (rng.float(f32) - 0.5) * 0.5;
+            for (w2f) |*v| v.* = (rng.float(f32) - 0.5) * 0.5;
+            const l1 = try eng.createLinearFromF32(w1f, sh.H, sh.K, null, true);
+            defer l1.deinit();
+            const l2 = try eng.createLinearFromF32(w2f, sh.H, sh.K, null, true);
+            defer l2.deinit();
+            const l1c = try cpu_eng.createLinearFromF32(w1f, sh.H, sh.K, null, true);
+            defer l1c.deinit();
+            const l2c = try cpu_eng.createLinearFromF32(w2f, sh.H, sh.K, null, true);
+            defer l2c.deinit();
+            const wp = (try eng.packSwigluBf16Weights(l1.w, l2.w, sh.H, sh.K)).?;
+            defer wp.deinit();
+            const ob = try eng.dev.bufferUninit(sh.M * sh.H * 2, &eng.diag);
+            defer ob.deinit();
+            const h1c = try cpu_eng.allocF32(sh.M * sh.H);
+            defer h1c.deinit();
+            const h2c = try cpu_eng.allocF32(sh.M * sh.H);
+            defer h2c.deinit();
+            {
+                const cb = try eng.dev.commandBuffer(&eng.diag);
+                const enc = try cb.encoder(&eng.diag);
+                eng.gemmSwigluBf16(&enc, xb, wp, ob, sh.M, sh.H, sh.K);
+                enc.end();
+                cb.commit();
+                try cb.wait(&eng.diag);
+            }
+            cpu_eng.linear(&cenc, xc, l1c, h1c, sh.M);
+            cpu_eng.linear(&cenc, xc, l2c, h2c, sh.M);
+            cpu_eng.siluMul(&cenc, h1c, h2c, h1c, sh.M * sh.H);
+            const of = try BfConv.unpackSlice(alloc, ob.slice(u16)[0 .. sh.M * sh.H]);
+            defer alloc.free(of);
+            try checkFiniteTol("mpp_gemm_swiglu_bf16", of, h1c.slice(f32), 4e-2);
+        }
+
+        // 7d. mpp_gemm_tri_gate_bf16 + mpp_tri_mul_batched_bf16_y16 + metal_tri_ch_bf16_ln_to_bf16
+        for ([_]struct { T: u32, C: u32 }{ .{ .T = 41, .C = 64 }, .{ .T = 64, .C = 128 } }) |tc| {
+            const TT = tc.T * tc.T;
+            const C = tc.C;
+            const znb = try eng.dev.bufferUninit(TT * C * 2, &eng.diag);
+            defer znb.deinit();
+            const znc = try cpu_eng.allocF32(TT * C);
+            defer znc.deinit();
+            const wpf = try alloc.alloc(f32, 2 * C * C);
+            defer alloc.free(wpf);
+            const wgf = try alloc.alloc(f32, 2 * C * C);
+            defer alloc.free(wgf);
+            for (0..TT * C) |i| {
+                const b16 = BfConv.toBf16((rng.float(f32) - 0.5) * 0.5);
+                znb.slice(u16)[i] = b16;
+                znc.slice(f32)[i] = BfConv.toF32(b16);
+            }
+            for (wpf) |*v| v.* = (rng.float(f32) - 0.5) * 0.4;
+            for (wgf) |*v| v.* = (rng.float(f32) - 0.5) * 0.6;
+            const lp = try eng.createLinearFromF32(wpf, 2 * C, C, null, true);
+            defer lp.deinit();
+            const lg = try eng.createLinearFromF32(wgf, 2 * C, C, null, true);
+            defer lg.deinit();
+            const lpc = try cpu_eng.createLinearFromF32(wpf, 2 * C, C, null, true);
+            defer lpc.deinit();
+            const lgc = try cpu_eng.createLinearFromF32(wgf, 2 * C, C, null, true);
+            defer lgc.deinit();
+            const wq = (try eng.packTriGateBf16Weights(lp.w, lg.w, C)).?;
+            defer wq.deinit();
+            const pm = try eng.allocF32(TT);
+            defer pm.deinit();
+            const pmc = try cpu_eng.allocF32(TT);
+            defer pmc.deinit();
+            for (0..TT) |i| {
+                const m: f32 = if (i % 7 == 0) 0.0 else 1.0;
+                pm.slice(f32)[i] = m;
+                pmc.slice(f32)[i] = m;
+            }
+            const nw = try eng.allocF32(C);
+            defer nw.deinit();
+            const nb = try eng.allocF32(C);
+            defer nb.deinit();
+            const nwc = try cpu_eng.allocF32(C);
+            defer nwc.deinit();
+            const nbc = try cpu_eng.allocF32(C);
+            defer nbc.deinit();
+            for (0..C) |c| {
+                const wv = (rng.float(f32) - 0.5) * 1.5;
+                const bv = (rng.float(f32) - 0.5) * 0.4;
+                nw.slice(f32)[c] = wv;
+                nb.slice(f32)[c] = bv;
+                nwc.slice(f32)[c] = wv;
+                nbc.slice(f32)[c] = bv;
+            }
+            const out_b = try eng.dev.bufferUninit(TT * C * 2, &eng.diag);
+            defer out_b.deinit();
+            const pc = try cpu_eng.allocF32(TT * 2 * C);
+            defer pc.deinit();
+            const gc = try cpu_eng.allocF32(TT * 2 * C);
+            defer gc.deinit();
+            const tmpc = try cpu_eng.allocF32(TT * C);
+            defer tmpc.deinit();
+            const outc = try cpu_eng.allocF32(TT * C);
+            defer outc.deinit();
+
+            for ([_]bool{ true, false }) |outgoing| {
+                for ([_]bool{ false, true }) |masked| {
+                    const ok = blk: {
+                        const cb = try eng.dev.commandBuffer(&eng.diag);
+                        const enc = try cb.encoder(&eng.diag);
+                        const res = eng.triMulFusedV4Bf16(&enc, znb, wq, if (masked) pm else null, nw, nb, out_b, tc.T, C, outgoing, 1e-5);
+                        enc.end();
+                        cb.commit();
+                        try cb.wait(&eng.diag);
+                        break :blk res;
+                    };
+                    try std.testing.expect(ok);
+                    cpu_eng.linear(&cenc, znc, lpc, pc, TT);
+                    cpu_eng.linear(&cenc, znc, lgc, gc, TT);
+                    cpu_eng.sigmoidMul(&cenc, gc, pc, pc, TT * 2 * C);
+                    if (masked) cpu_eng.chaiMaskRows(&cenc, pc, pmc, TT, 2 * C);
+                    cpu_eng.triMulPacked(&cenc, pc, tmpc, tc.T, C, outgoing);
+                    cpu_eng.layerNorm(&cenc, tmpc, nwc, nbc, outc, TT, C, 1e-5);
+                    const of = try BfConv.unpackSlice(alloc, out_b.slice(u16)[0 .. TT * C]);
+                    defer alloc.free(of);
+                    try checkFiniteTol("triMulFusedV4Bf16", of, outc.slice(f32), 6e-2);
+                }
+            }
+        }
+
+        // 7e. mpp_gemm_tri_dual_add_bf16_64x128 (with & without emit_ln)
+        {
+            const M: u32 = 135;
+            const C: u32 = 128;
+            const xgb = try eng.dev.bufferUninit(M * C * 2, &eng.diag);
+            defer xgb.deinit();
+            const xvb = try eng.dev.bufferUninit(M * C * 2, &eng.diag);
+            defer xvb.deinit();
+            const xgc = try cpu_eng.allocF32(M * C);
+            defer xgc.deinit();
+            const xvc = try cpu_eng.allocF32(M * C);
+            defer xvc.deinit();
+            const wgf = try alloc.alloc(f32, C * C);
+            defer alloc.free(wgf);
+            const wvf = try alloc.alloc(f32, C * C);
+            defer alloc.free(wvf);
+            for (0..M * C) |i| {
+                const bg = BfConv.toBf16((rng.float(f32) - 0.5) * 0.6);
+                const bv = BfConv.toBf16((rng.float(f32) - 0.5) * 0.6);
+                xgb.slice(u16)[i] = bg;
+                xvb.slice(u16)[i] = bv;
+                xgc.slice(f32)[i] = BfConv.toF32(bg);
+                xvc.slice(f32)[i] = BfConv.toF32(bv);
+            }
+            for (wgf) |*v| v.* = (rng.float(f32) - 0.5) * 0.4;
+            for (wvf) |*v| v.* = (rng.float(f32) - 0.5) * 0.4;
+            const lg = try eng.createLinearFromF32(wgf, C, C, null, true);
+            defer lg.deinit();
+            const lv = try eng.createLinearFromF32(wvf, C, C, null, true);
+            defer lv.deinit();
+            const lgc = try cpu_eng.createLinearFromF32(wgf, C, C, null, true);
+            defer lgc.deinit();
+            const lvc = try cpu_eng.createLinearFromF32(wvf, C, C, null, true);
+            defer lvc.deinit();
+            const z = try eng.allocF32(M * C);
+            defer z.deinit();
+            const zc = try cpu_eng.allocF32(M * C);
+            defer zc.deinit();
+            const nw = try eng.allocF32(C);
+            defer nw.deinit();
+            const nb = try eng.allocF32(C);
+            defer nb.deinit();
+            const nwc = try cpu_eng.allocF32(C);
+            defer nwc.deinit();
+            const nbc = try cpu_eng.allocF32(C);
+            defer nbc.deinit();
+            const ln_b = try eng.dev.bufferUninit(M * C * 2, &eng.diag);
+            defer ln_b.deinit();
+            const gc_out = try cpu_eng.allocF32(M * C);
+            defer gc_out.deinit();
+            const vc_out = try cpu_eng.allocF32(M * C);
+            defer vc_out.deinit();
+            const lnc = try cpu_eng.allocF32(M * C);
+            defer lnc.deinit();
+            for (0..M * C) |i| {
+                const zv = (rng.float(f32) - 0.5) * 1.5;
+                z.slice(f32)[i] = zv;
+                zc.slice(f32)[i] = zv;
+            }
+            for (0..C) |c| {
+                const wv = (rng.float(f32) - 0.5) * 1.2;
+                const bv = (rng.float(f32) - 0.5) * 0.4;
+                nw.slice(f32)[c] = wv;
+                nb.slice(f32)[c] = bv;
+                nwc.slice(f32)[c] = wv;
+                nbc.slice(f32)[c] = bv;
+            }
+            {
+                const cb = try eng.dev.commandBuffer(&eng.diag);
+                const enc = try cb.encoder(&eng.diag);
+                eng.gemmTriDualAddBf16(&enc, xgb, lg.w, xvb, lv.w, z, M, C, ln_b, nw, nb, 1e-5);
+                enc.end();
+                cb.commit();
+                try cb.wait(&eng.diag);
+            }
+            cpu_eng.linear(&cenc, xgc, lgc, gc_out, M);
+            cpu_eng.linear(&cenc, xvc, lvc, vc_out, M);
+            cpu_eng.sigmoidMulAdd(&cenc, zc, gc_out, vc_out, M * C);
+            cpu_eng.layerNorm(&cenc, zc, nwc, nbc, lnc, M, C, 1e-5);
+            try checkFiniteTol("tri_dual_add_z", z.slice(f32), zc.slice(f32), 3e-2);
+            const lnf = try BfConv.unpackSlice(alloc, ln_b.slice(u16)[0 .. M * C]);
+            defer alloc.free(lnf);
+            try checkFiniteTol("tri_dual_add_ln", lnf, lnc.slice(f32), 4e-2);
+        }
+
+        // 7f. mpp_gemm_bf16_64x128_x16_accum_ln_nt (dual emitted LN)
+        {
+            const M: u32 = 135;
+            const C: u32 = 128;
+            const K: u32 = 512;
+            const xb = try eng.dev.bufferUninit(M * K * 2, &eng.diag);
+            defer xb.deinit();
+            const xc = try cpu_eng.allocF32(M * K);
+            defer xc.deinit();
+            const wf = try alloc.alloc(f32, C * K);
+            defer alloc.free(wf);
+            for (0..M * K) |i| {
+                const b16 = BfConv.toBf16((rng.float(f32) - 0.5) * 0.4);
+                xb.slice(u16)[i] = b16;
+                xc.slice(f32)[i] = BfConv.toF32(b16);
+            }
+            for (wf) |*v| v.* = (rng.float(f32) - 0.5) * 0.3;
+            const lw = try eng.createLinearFromF32(wf, C, K, null, true);
+            defer lw.deinit();
+            const lwc = try cpu_eng.createLinearFromF32(wf, C, K, null, true);
+            defer lwc.deinit();
+            const z = try eng.allocF32(M * C);
+            defer z.deinit();
+            const zc = try cpu_eng.allocF32(M * C);
+            defer zc.deinit();
+            const nw1 = try eng.allocF32(C);
+            defer nw1.deinit();
+            const nb1 = try eng.allocF32(C);
+            defer nb1.deinit();
+            const nw2 = try eng.allocF32(C);
+            defer nw2.deinit();
+            const nb2 = try eng.allocF32(C);
+            defer nb2.deinit();
+            const ln1_b = try eng.dev.bufferUninit(M * C * 2, &eng.diag);
+            defer ln1_b.deinit();
+            const ln2_b = try eng.dev.bufferUninit(M * C * 2, &eng.diag);
+            defer ln2_b.deinit();
+            const ln1c = try cpu_eng.allocF32(M * C);
+            defer ln1c.deinit();
+            const ln2c = try cpu_eng.allocF32(M * C);
+            defer ln2c.deinit();
+            for (0..M * C) |i| {
+                const zv = (rng.float(f32) - 0.5) * 1.5;
+                z.slice(f32)[i] = zv;
+                zc.slice(f32)[i] = zv;
+            }
+            for (0..C) |c| {
+                nw1.slice(f32)[c] = (rng.float(f32) - 0.5) * 1.2;
+                nb1.slice(f32)[c] = (rng.float(f32) - 0.5) * 0.4;
+                nw2.slice(f32)[c] = (rng.float(f32) - 0.5) * 1.2;
+                nb2.slice(f32)[c] = (rng.float(f32) - 0.5) * 0.4;
+            }
+            const nw1c = try cpu_eng.allocF32(C);
+            defer nw1c.deinit();
+            const nb1c = try cpu_eng.allocF32(C);
+            defer nb1c.deinit();
+            const nw2c = try cpu_eng.allocF32(C);
+            defer nw2c.deinit();
+            const nb2c = try cpu_eng.allocF32(C);
+            defer nb2c.deinit();
+            @memcpy(nw1c.slice(f32), nw1.slice(f32));
+            @memcpy(nb1c.slice(f32), nb1.slice(f32));
+            @memcpy(nw2c.slice(f32), nw2.slice(f32));
+            @memcpy(nb2c.slice(f32), nb2.slice(f32));
+            {
+                const cb = try eng.dev.commandBuffer(&eng.diag);
+                const enc = try cb.encoder(&eng.diag);
+                eng.gemmAccumLnBf16(&enc, xb, lw.w, z, M, C, K, ln1_b, nw1, nb1, ln2_b, nw2, nb2, 1e-5);
+                enc.end();
+                cb.commit();
+                try cb.wait(&eng.diag);
+            }
+            cpu_eng.gemmNT(&cenc, xc, lwc.w, null, zc, M, C, K, true);
+            cpu_eng.layerNorm(&cenc, zc, nw1c, nb1c, ln1c, M, C, 1e-5);
+            cpu_eng.layerNorm(&cenc, zc, nw2c, nb2c, ln2c, M, C, 1e-5);
+            try checkFiniteTol("accum_ln_z", z.slice(f32), zc.slice(f32), 3e-2);
+            const l1f = try BfConv.unpackSlice(alloc, ln1_b.slice(u16)[0 .. M * C]);
+            defer alloc.free(l1f);
+            const l2f = try BfConv.unpackSlice(alloc, ln2_b.slice(u16)[0 .. M * C]);
+            defer alloc.free(l2f);
+            try checkFiniteTol("accum_ln_out1", l1f, ln1c.slice(f32), 4e-2);
+            try checkFiniteTol("accum_ln_out2", l2f, ln2c.slice(f32), 4e-2);
         }
     }
 }

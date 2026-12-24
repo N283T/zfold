@@ -2898,14 +2898,20 @@ pub const Boltz2 = struct {
                 }
             }
 
-            // 64 Pairformer blocks (chunk command buffers by 8 blocks to stay responsive on large T)
+            // 64 Pairformer blocks (batch CBs larger on T <= 512 to cut CPU-GPU flush overhead)
+            const cb_step: usize = if (T <= 512) 32 else 16;
             var bi: usize = 0;
-            while (bi < self.pairformer_layers.len) : (bi += 8) {
-                const bend = @min(bi + 8, self.pairformer_layers.len);
+            var z_norm_ready = false;
+            while (bi < self.pairformer_layers.len) : (bi += cb_step) {
+                const bend = @min(bi + cb_step, self.pairformer_layers.len);
                 const cb = try eng.dev.commandBuffer(&eng.diag);
                 const enc = try cb.encoder(&eng.diag);
-                for (self.pairformer_layers[bi..bend]) |layer| {
-                    layer.forward(eng, &enc, s_trunk, z_trunk, T, &pf_sc);
+                for (bi..bend) |li| {
+                    const next_ln: ?pf.LayerNorm = if (li + 1 < self.pairformer_layers.len)
+                        self.pairformer_layers[li + 1].pair.tri_mul_out.norm_in
+                    else
+                        null;
+                    z_norm_ready = self.pairformer_layers[li].forwardChained(eng, &enc, s_trunk, z_trunk, T, &pf_sc, z_norm_ready, next_ln);
                 }
                 enc.end();
                 cb.commit();
@@ -3509,8 +3515,13 @@ pub const Boltz2 = struct {
 
             eng.pairAddEmbed(&enc, z_c, self.conf_dist_embed, dist_bins_buf, T, token_z);
 
-            for (self.conf_pf_layers) |layer| {
-                layer.forward(eng, &enc, s_c, z_c, T, &pf_sc);
+            var z_norm_ready = false;
+            for (0..self.conf_pf_layers.len) |li| {
+                const next_ln: ?pf.LayerNorm = if (li + 1 < self.conf_pf_layers.len)
+                    self.conf_pf_layers[li + 1].pair.tri_mul_out.norm_in
+                else
+                    null;
+                z_norm_ready = self.conf_pf_layers[li].forwardChained(eng, &enc, s_c, z_c, T, &pf_sc, z_norm_ready, next_ln);
             }
 
             eng.linear(&enc, s_c, self.conf_plddt, plddt_logits_buf, T);

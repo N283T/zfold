@@ -5485,3 +5485,185 @@ kernel void sigmoid_mul_add_bf16(
         dst[i] += s * float(val[i]);
     }
 }
+
+// ============================================================================
+// Metal 4 v4 Fused Pair Bias & BF16-in TriMul Center LayerNorm
+// ============================================================================
+
+struct PairBiasBf16Params {
+    uint T;
+    uint C;
+    uint H;
+    uint stride;
+    uint swap;
+};
+
+// Projects X_bf16[T, T, C] @ W_bf16[H, C]^T -> out_bf16[H, T, stride],
+// pre-scaled by M_LOG2E_F, optionally transposed (swap=1), padded with -INFINITY in [T..stride).
+// Supports H <= 16, C <= 256, C % 32 == 0.
+// Grid: ((stride + 7) / 8, (T + 7) / 8, 1), TG: 256 threads.
+kernel void metal_pair_bias_bf16(
+    device const bfloat *X [[buffer(0)]],
+    device const bfloat *W [[buffer(1)]],
+    device bfloat *out [[buffer(2)]],
+    constant PairBiasBf16Params &p [[buffer(3)]],
+    uint2 tg [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]
+) {
+    const uint j0 = tg.x * 8u;
+    const uint i0 = tg.y * 8u;
+    if (i0 >= p.T || j0 >= p.stride) return;
+
+    // Fast path for pure padding tiles (all j >= T)
+    if (j0 >= p.T) {
+        for (uint h = 0u; h < p.H; ++h) {
+            const uint row = tid >> 3;
+            const uint col = tid & 7u;
+            if (row < 8u && i0 + row < p.T && j0 + col < p.stride) {
+                out[((ulong)h * p.T + (i0 + row)) * p.stride + (j0 + col)] = bfloat(-INFINITY);
+            }
+        }
+        return;
+    }
+
+    threadgroup bfloat Ws[16 * 256];
+    const uint w_tot = p.H * p.C;
+    for (uint idx = tid; idx < w_tot; idx += 256u) Ws[idx] = W[idx];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    threadgroup bfloat tile[4 * 8 * 16]; // [4][8][16] bfloat
+    const uint tx = tid & 7u;
+    const uint g = tid >> 3; // 0..31
+    const uint r0 = g >> 3;  // 0..3
+    const uint r1 = r0 + 4u; // 4..7
+    const uint m = g & 7u;   // 0..7
+    const uint sr_base = (p.swap != 0u) ? j0 : i0;
+    const uint sc_base = (p.swap != 0u) ? i0 : j0;
+    const uint sr0 = sr_base + r0;
+    const uint sr1 = sr_base + r1;
+    const uint sc0 = sc_base + m;
+    const uint sc1 = sc_base + m;
+    const bool v0 = (sr0 < p.T && sc0 < p.T);
+    const bool v1 = (sr1 < p.T && sc1 < p.T);
+    const uint c4_per_lane = p.C >> 5; // C / 32 (4 when C=128)
+    const uint c4_base = tx * c4_per_lane;
+    device const bfloat4 *p0 = (device const bfloat4 *)(X + ((ulong)sr0 * p.T + sc0) * p.C) + c4_base;
+    device const bfloat4 *p1 = (device const bfloat4 *)(X + ((ulong)sr1 * p.T + sc1) * p.C) + c4_base;
+
+    for (uint hb = 0u; hb < p.H; hb += 4u) {
+        const uint h_cnt = min(4u, p.H - hb);
+        float4 acc0(0.0f);
+        float4 acc1(0.0f);
+        for (uint u = 0u; u < c4_per_lane; ++u) {
+            const float4 x0 = v0 ? float4(p0[u]) : float4(0.0f);
+            const float4 x1 = v1 ? float4(p1[u]) : float4(0.0f);
+            const uint c0 = (c4_base + u) * 4u;
+            #pragma clang loop unroll(full)
+            for (uint lh = 0u; lh < 4u; ++lh) {
+                if (lh < h_cnt) {
+                    const uint woff = (hb + lh) * p.C + c0;
+                    const float4 wv = float4(float(Ws[woff]), float(Ws[woff + 1u]), float(Ws[woff + 2u]), float(Ws[woff + 3u]));
+                    acc0[lh] += dot(x0, wv);
+                    acc1[lh] += dot(x1, wv);
+                }
+            }
+        }
+        acc0 += simd_shuffle_xor(acc0, (ushort)4);
+        acc0 += simd_shuffle_xor(acc0, (ushort)2);
+        acc0 += simd_shuffle_xor(acc0, (ushort)1);
+        acc1 += simd_shuffle_xor(acc1, (ushort)4);
+        acc1 += simd_shuffle_xor(acc1, (ushort)2);
+        acc1 += simd_shuffle_xor(acc1, (ushort)1);
+        if (tx == 0u || tx == 4u) {
+            const uint r = (tx == 0u) ? r0 : r1;
+            const float4 v = (tx == 0u) ? acc0 : acc1;
+            const uint row_i = (p.swap != 0u) ? m : r;
+            const uint col_j = (p.swap != 0u) ? r : m;
+            const bool vj = (j0 + col_j) < p.T;
+            #pragma clang loop unroll(full)
+            for (uint lh = 0u; lh < 4u; ++lh) {
+                if (lh < h_cnt) {
+                    tile[(lh * 8u + row_i) * 16u + col_j] = vj ? bfloat(v[lh] * M_LOG2E_F) : bfloat(-INFINITY);
+                }
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid < h_cnt * 8u) {
+            const uint lh = tid >> 3;
+            const uint row_i = tid & 7u;
+            const uint gi = i0 + row_i;
+            if (gi < p.T) {
+                device bfloat *dst = out + ((ulong)(hb + lh) * p.T + gi) * p.stride + j0;
+                threadgroup const bfloat *src = tile + (lh * 8u + row_i) * 16u;
+                *(device bfloat4 *)(dst + 0u) = *(threadgroup const bfloat4 *)(src + 0u);
+                *(device bfloat4 *)(dst + 4u) = *(threadgroup const bfloat4 *)(src + 4u);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+}
+
+// Same as metal_tri_ch_ln_to_bf16, but reads bfloat o_ch [C, T*T] (halves DRAM read bandwidth).
+kernel void metal_tri_ch_bf16_ln_to_bf16(
+    device const bfloat *o_ch [[buffer(0)]],
+    device const float *W [[buffer(1)]],
+    device const float *B [[buffer(2)]],
+    device bfloat *out [[buffer(3)]],
+    constant TriLnParams &p [[buffer(4)]],
+    uint2 tg [[threadgroup_position_in_grid]],
+    uint2 ltid [[thread_position_in_threadgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    threadgroup float smem[32 * 129];
+    const uint total_p = p.T * p.T;
+    const ulong plane = (ulong)total_p;
+    const uint p0 = tg.x * 32u;
+    const uint tx = ltid.x;
+    const uint ty = ltid.y;
+    const bool has_w = (p.flags & 1u) != 0u;
+    const bool has_b = (p.flags & 2u) != 0u;
+
+    for (uint c = ty; c < p.C; c += 8u) {
+        const uint p_idx = p0 + tx;
+        const float v = (p_idx < total_p) ? float(o_ch[(ulong)c * plane + p_idx]) : 0.0f;
+        smem[tx * 129u + c] = v;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (uint r = sg; r < 32u; r += 8u) {
+        const uint p_idx = p0 + r;
+        if (p_idx >= total_p) continue;
+        float reg[4];
+        float sum = 0.0f;
+        #pragma clang loop unroll(full)
+        for (uint k = 0u; k < 4u; ++k) {
+            const uint c = lane + k * 32u;
+            const float v = (c < p.C) ? smem[r * 129u + c] : 0.0f;
+            reg[k] = v;
+            sum += v;
+        }
+        const float mean = simd_sum(sum) / float(p.C);
+        float vsum = 0.0f;
+        #pragma clang loop unroll(full)
+        for (uint k = 0u; k < 4u; ++k) {
+            const uint c = lane + k * 32u;
+            if (c < p.C) {
+                const float d = reg[k] - mean;
+                vsum += d * d;
+            }
+        }
+        const float inv_std = rsqrt(simd_sum(vsum) / float(p.C) + p.eps);
+        device bfloat *dst = out + (ulong)p_idx * p.C;
+        #pragma clang loop unroll(full)
+        for (uint k = 0u; k < 4u; ++k) {
+            const uint c = lane + k * 32u;
+            if (c < p.C) {
+                float v = (reg[k] - mean) * inv_std;
+                if (has_w) v *= W[c];
+                if (has_b) v += B[c];
+                dst[c] = bfloat(v);
+            }
+        }
+    }
+}
