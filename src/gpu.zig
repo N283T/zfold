@@ -8858,7 +8858,10 @@ test "Metal WeightCache createLinearFromF32 and multi-shard Store parity + inval
         .{ .q = .q4, .bf16 = true },
     };
     for (modes) |m| {
-        var eng1 = try Engine.initWithOptions(.metal, 0);
+        var eng1 = Engine.initWithOptions(.metal, 0) catch |err| switch (err) {
+            error.MetalUnavailable => return error.SkipZigTest,
+            else => return err,
+        };
         defer eng1.deinit();
         eng1.bf16_mode = m.bf16;
         eng1.quant_mode = m.q;
@@ -8947,7 +8950,10 @@ test "Metal WeightCache flags: disable, rebuild, weight_cache_dir, and inspectWe
 
     // 1. disable_weight_cache skips cleanly
     {
-        var eng = try Engine.initWithOptions(.metal, 0);
+        var eng = Engine.initWithOptions(.metal, 0) catch |err| switch (err) {
+            error.MetalUnavailable => return error.SkipZigTest,
+            else => return err,
+        };
         defer eng.deinit();
         eng.bf16_mode = true;
         eng.disable_weight_cache = true;
