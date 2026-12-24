@@ -12,6 +12,7 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+import os
 import time
 import types
 from pathlib import Path
@@ -20,7 +21,7 @@ import numpy as np
 import torch
 from safetensors.torch import load_file
 
-BOLTZ_SRC = Path("/Users/n283t/ghq/github.com/jwohlwend/boltz/src")
+BOLTZ_SRC = Path(os.path.expanduser(os.environ.get("BOLTZ_SRC", "~/ghq/github.com/jwohlwend/boltz/src")))
 if str(BOLTZ_SRC) not in sys.path:
     sys.path.insert(0, str(BOLTZ_SRC))
 
@@ -57,8 +58,8 @@ ELEM_MAP = {"C": 6, "N": 7, "O": 8, "S": 16}
 
 
 def _load_ref_conformers() -> dict[str, list[tuple[str, int, float, list[float]]]]:
-    """Load canonical AA reference conformers from colabfold-metal/af3/reference-conformers.json."""
-    ref_path = Path("/Users/n283t/ghq/github.com/sokrypton/colabfold-metal/af3/reference-conformers.json")
+    """Load canonical AA reference conformers from REF_CONFORMERS (JSON)."""
+    ref_path = Path(os.environ.get("REF_CONFORMERS", "reference-conformers.json")).expanduser()
     data = json.loads(ref_path.read_text())
     out = {}
     for aa1, entry in data.items():

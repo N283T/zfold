@@ -5,7 +5,8 @@
     .minimum_zig_version = "0.17.1",
     .dependencies = .{
         .zchem = .{
-            .path = "../zchem",
+            .url = "https://github.com/N283T/zchem/archive/af3271276704ee0327f171256e93f4f842e5fd83.tar.gz",
+            .hash = "zchem-0.3.0-QmKyIrjPyACnt-6fJaWoSnxYq7zIU-x2c9N2AHQzXHFW",
         },
     },
     .paths = .{
@@ -13,6 +14,9 @@
         "build.zig.zon",
         "src",
         "tests",
+        "docs",
         "README.md",
+        "LICENSE",
+        "THIRD_PARTY_NOTICES.md",
     },
 }

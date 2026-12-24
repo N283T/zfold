@@ -33,7 +33,7 @@ def main() -> None:
         arr.tofile(odir / f"{stem}.bin")
 
     cmd = [
-        "/Users/n283t/ghq/github.com/N283T/zfold/zig-out/bin/zfold",
+        str(Path(__file__).resolve().parent.parent / "zig-out/bin/zfold"),
         "--model", "boltz2",
         "--sequence", summary["seq"],
         "--recycles", str(summary["recycles"]),

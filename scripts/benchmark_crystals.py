@@ -124,8 +124,8 @@ def main():
     args = ap.parse_args()
 
     zfold = Path("./zig-out/bin/zfold")
-    pdb_root = Path(os.path.expanduser("~/pdb/data/structures/divided/mmCIF"))
-    fix_root = Path("/Users/n283t/ghq/github.com/sokrypton/colabfold-cuda/fixtures")
+    pdb_root = Path(os.path.expanduser(os.environ.get("ZFOLD_PDB_DIR", "~/pdb/data/structures/divided/mmCIF")))
+    fix_root = Path(os.path.expanduser(os.environ.get("ZFOLD_FIXTURES_DIR", "./fixtures")))
 
     targets = [
         ("1L2Y (Trp-cage)", pdb_root / "l2/1l2y.cif.gz", ["A"], "cif"),

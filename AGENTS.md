@@ -21,16 +21,16 @@ zig build test --summary all
 zig fmt --check build.zig build.zig.zon src/*.zig
 
 # Boltz-2 stage-by-stage parity against official PyTorch CPU FP32 oracle
-/Users/n283t/ghq/github.com/apple-aiml-research/ml-simplefold/.venv/bin/python scripts/boltz2_oracle.py --recycles 3 --steps 20 --seed 42
-/Users/n283t/ghq/github.com/apple-aiml-research/ml-simplefold/.venv/bin/python scripts/verify_boltz2_oracle.py
+python3 scripts/boltz2_oracle.py --recycles 3 --steps 20 --seed 42
+python3 scripts/verify_boltz2_oracle.py
 
 # SimpleFold2 oracle parity against official Apple MLX
-/Users/n283t/ghq/github.com/apple-aiml-research/ml-simplefold/.venv/bin/python scripts/oracle_verify.py --steps 200 --seed 42 --bf16
-/Users/n283t/ghq/github.com/apple-aiml-research/ml-simplefold/.venv/bin/python scripts/oracle_verify_3b_conf.py --steps 200 --seed 42 --bf16
+python3 scripts/oracle_verify.py --steps 200 --seed 42 --bf16
+python3 scripts/oracle_verify_3b_conf.py --steps 200 --seed 42 --bf16
 
 # Real experimental crystal benchmark (read-only PDB/mmCIF references)
-/Users/n283t/ghq/github.com/apple-aiml-research/ml-simplefold/.venv/bin/python scripts/benchmark_crystals.py --model boltz2
-/Users/n283t/ghq/github.com/apple-aiml-research/ml-simplefold/.venv/bin/python scripts/benchmark_crystals.py --model 3b
+python3 scripts/benchmark_crystals.py --model boltz2
+python3 scripts/benchmark_crystals.py --model 3b
 ```
 
 ## Architecture & Module Map
@@ -57,7 +57,7 @@ zig fmt --check build.zig build.zig.zon src/*.zig
 
 ## Rules & Conventions
 
-- **Zero external Zig dependencies** (`build.zig.zon` has no third-party deps).
+- **Single pure-Zig dependency**: `zchem` pinned by public GitHub URL and hash in `build.zig.zon` (no third-party runtime dependencies).
 - **Never commit model weights** or generated `.cif`/`.pdb`/`.bin` outputs. Weights stay in `~/.cache/simplefold2/` and `~/.cache/zfold/`.
 - **Never modify `$HOME/pdb`**; treat all local PDB mirrors as strictly read-only.
 - **Correctness first**: Any kernel or architecture change must pass `zig build test`, maintain bitwise determinism across repeated runs, and keep `< 1e-4` parity vs IEEE FP32 CPU oracles.

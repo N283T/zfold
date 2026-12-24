@@ -7397,7 +7397,7 @@ fn runSetupWeights(
         .{
             .id = "protenix2",
             .path = try std.fs.path.join(arena, &.{ px2_dir, "model.safetensors" }),
-            .license = "Apache 2.0 (ByteDance Protenix-2)",
+            .license = "Apache 2.0 code; v2 weights proprietary/restricted (check upstream Protenix terms)",
             .direct_url = null,
             .setup_hint = "uv run scripts/export_protenix2_safetensors.py <protenix_base_default_v2.0.0.pt> ~/.cache/zfold/protenix2/model.safetensors",
         },
@@ -7432,14 +7432,14 @@ fn runSetupWeights(
         .{
             .id = "esmc",
             .path = try std.fs.path.join(arena, &.{ sf2_root, "esmc-6b", "model.safetensors" }),
-            .license = "EvolutionaryScale / Biohub ESMC-6B terms",
+            .license = "MIT (biohub/ESMC-6B; legacy EvolutionaryScale releases use Cambrian Open License)",
             .direct_url = null,
             .setup_hint = "hf download biohub/ESMC-6B --local-dir ~/.cache/simplefold2/esmc-6b",
         },
         .{
             .id = "155m",
             .path = try std.fs.path.join(arena, &.{ sf2_root, "simplefold2_155m", "model.safetensors" }),
-            .license = "Apple SimpleFold2 license",
+            .license = "MIT code; weights Apple ML Research Model License (non-commercial research)",
             .direct_url = null,
             .setup_hint = "hf download apple/SimpleFold2 --local-dir ~/.cache/simplefold2/simplefold2_155m",
         },

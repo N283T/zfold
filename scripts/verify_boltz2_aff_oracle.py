@@ -15,7 +15,7 @@ import numpy as np
 import torch
 from safetensors.torch import load_file
 
-BOLTZ_SRC = Path("/Users/n283t/ghq/github.com/jwohlwend/boltz/src")
+BOLTZ_SRC = Path(os.path.expanduser(os.environ.get("BOLTZ_SRC", "~/ghq/github.com/jwohlwend/boltz/src")))
 sys.path.insert(0, str(BOLTZ_SRC))
 
 from boltz.model.modules.affinity import AffinityModule  # noqa: E402

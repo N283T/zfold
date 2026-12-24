@@ -196,7 +196,7 @@ def main() -> None:
     args = parser.parse_args()
 
     torch.set_grad_enabled(False)
-    ref_aa = json.loads(Path("/Users/n283t/ghq/github.com/sokrypton/colabfold-metal/af3/reference-conformers.json").read_text())
+    ref_aa = json.loads(Path(os.environ.get("REF_CONFORMERS", "reference-conformers.json")).expanduser().read_text())
 
     seq = args.seq
     T = len(seq)
@@ -388,7 +388,7 @@ def main() -> None:
     r_noisy0.numpy().astype(np.float32).tofile(args.out_dir / "step0_r_noisy.bin")
 
     cmd = [
-        "/Users/n283t/ghq/github.com/N283T/zfold/zig-out/bin/zfold",
+        str(Path(__file__).resolve().parent.parent / "zig-out/bin/zfold"),
         "--model", "bioemu2",
         "--bioemu2-mode", args.mode,
         "--sequence", seq,
