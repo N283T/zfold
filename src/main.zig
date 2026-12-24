@@ -135,6 +135,9 @@ const usage_text =
     \\      --e1-dir DIR         Override E1-600M safetensors directory
     \\      --esmc-dir DIR       Override ESMC-6B safetensors directory
     \\      --sf2-dir DIR        Override SimpleFold2 safetensors directory
+    \\      --lora FILE          Merge a LoRA adapter (.safetensors) into SimpleFold2 weights at load time
+    \\  Fine-tuning:
+    \\      zfold finetune --model simplefold2 --data <pdb|cif|cif.gz> [options]  (see `zfold finetune --help`)
     \\      --dump-plm DIR       Save E1/ESMC raw states (e1.bin, esmc.bin) for oracle checks
     \\      --load-plm DIR       Load precomputed E1/ESMC raw states (skip running PLMs)
     \\      --noise-bin PATH     Load external float32 Gaussian noise stream (oracle parity check)
@@ -258,6 +261,7 @@ const Config = struct {
     e1_dir: ?[]const u8 = null,
     esmc_dir: ?[]const u8 = null,
     sf2_dir: ?[]const u8 = null,
+    lora_path: ?[]const u8 = null,
     dump_plm: ?[]const u8 = null,
     load_plm: ?[]const u8 = null,
     noise_bin: ?[]const u8 = null,
@@ -545,6 +549,8 @@ fn parseArgs(arena: std.mem.Allocator, args: []const []const u8) !Config {
             c.esmc_dir = nextVal(args, &i, a);
         } else if (std.mem.eql(u8, a, "--sf2-dir")) {
             c.sf2_dir = nextVal(args, &i, a);
+        } else if (std.mem.eql(u8, a, "--lora")) {
+            c.lora_path = nextVal(args, &i, a);
         } else if (std.mem.eql(u8, a, "--dump-plm")) {
             c.dump_plm = nextVal(args, &i, a);
         } else if (std.mem.eql(u8, a, "--load-plm")) {
@@ -1402,11 +1408,15 @@ pub fn main(init: std.process.Init) !void {
         std.debug.print(usage_text, .{build_options.version});
         return;
     }
+    const home = init.environ_map.get("HOME") orelse ".";
+    const sf2_cache_env = init.environ_map.get("SIMPLEFOLD2_CACHE");
+    if (std.mem.eql(u8, args[1], "finetune")) {
+        try zfold.finetune.runCli(arena, gpa, io, args[2..], home, sf2_cache_env);
+        return;
+    }
     var cfg = try parseArgs(arena, args);
     try applyJobSpec(arena, io, &cfg);
 
-    const home = init.environ_map.get("HOME") orelse ".";
-    const sf2_cache_env = init.environ_map.get("SIMPLEFOLD2_CACHE");
     const wcache_dir_env = init.environ_map.get("ZFOLD_WEIGHT_CACHE_DIR");
     const no_wcache_env = init.environ_map.get("ZFOLD_NO_WEIGHT_CACHE") != null;
 
@@ -1743,7 +1753,7 @@ fn runSimpleFold2(
         if (!cfg.quiet) std.debug.print("[3/{d}] Loading & sampling SimpleFold2-{s} ({s}, {d} sample(s) x {d} steps, seed={d})...\n", .{
             total_phases, cfg.model, sf2_dir, K, cfg.steps, cfg.seed,
         });
-        var m_sf2 = zfold.sf2.Model.load(gpa, eng, sf2_dir, cfg.bf16) catch |err| fail("SimpleFold2 load ({s}): {s}", .{ sf2_dir, @errorName(err) });
+        var m_sf2 = zfold.sf2.Model.loadWithLora(gpa, eng, sf2_dir, cfg.bf16, cfg.lora_path) catch |err| fail("SimpleFold2 load ({s}): {s}", .{ sf2_dir, @errorName(err) });
         defer m_sf2.deinit();
         const t1 = std.Io.Clock.awake.now(io);
         const sf2_tag = eng.lastWeightCacheTag();

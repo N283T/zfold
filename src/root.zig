@@ -37,6 +37,10 @@ pub const esm2 = @import("esm2.zig");
 pub const chai1 = @import("chai1.zig");
 pub const cif_writer = @import("cif_writer.zig");
 pub const serve = @import("serve.zig");
+pub const lora = @import("lora.zig");
+pub const optim = @import("optim.zig");
+pub const autograd = @import("autograd.zig");
+pub const finetune = @import("finetune.zig");
 
 test {
     _ = metal;
@@ -66,4 +70,8 @@ test {
     _ = esm2;
     _ = chai1;
     _ = serve;
+    _ = lora;
+    _ = optim;
+    _ = autograd;
+    _ = finetune;
 }

@@ -204,11 +204,24 @@ fn makeParsedAtom(
     };
 }
 
-/// Read a `.pdb` or `.cif` structure file (heavy atoms of model 1, altloc '.'/'?'/'A', excluding water).
+/// Read a `.pdb`, `.ent`, `.cif`, `.pdb.gz`, or `.cif.gz` structure file (heavy atoms of model 1, altloc '.'/'?'/'A', excluding water).
 pub fn readStructureFile(allocator: Allocator, io: std.Io, path: []const u8) !ParsedStructure {
-    const raw = try std.Io.Dir.cwd().readFileAlloc(io, path, allocator, .unlimited);
+    const is_gz = std.ascii.endsWithIgnoreCase(path, ".gz");
+    const raw = if (is_gz) blk: {
+        const file = try std.Io.Dir.cwd().openFile(io, path, .{});
+        defer file.close(io);
+        var in_buf: [64 * 1024]u8 = undefined;
+        var fr = file.readerStreaming(io, &in_buf);
+        var flate_buf: [std.compress.flate.max_window_len]u8 = undefined;
+        var decomp = std.compress.flate.Decompress.init(&fr.interface, .gzip, &flate_buf);
+        var aw: std.Io.Writer.Allocating = .init(allocator);
+        errdefer aw.deinit();
+        _ = try decomp.reader.streamRemaining(&aw.writer);
+        break :blk try aw.toOwnedSlice();
+    } else try std.Io.Dir.cwd().readFileAlloc(io, path, allocator, .unlimited);
     defer allocator.free(raw);
-    if (std.ascii.endsWithIgnoreCase(path, ".pdb") or std.ascii.endsWithIgnoreCase(path, ".ent")) {
+    const stem = if (is_gz) path[0 .. path.len - 3] else path;
+    if (std.ascii.endsWithIgnoreCase(stem, ".pdb") or std.ascii.endsWithIgnoreCase(stem, ".ent")) {
         return parsePdb(allocator, raw);
     }
     return parseCif(allocator, raw);

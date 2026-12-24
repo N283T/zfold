@@ -13,6 +13,7 @@ const feat = @import("featurize.zig");
 const e1 = @import("e1.zig");
 const esmc = @import("esmc.zig");
 const inpaint_mod = @import("inpaint.zig");
+const lora = @import("lora.zig");
 
 const ln_proj_eps: f32 = 1e-5;
 const ln_block_eps: f32 = 1e-6;
@@ -54,6 +55,48 @@ pub const LinearProjector = struct {
     }
 };
 
+fn loadLinearMaybeLora(
+    allocator: Allocator,
+    eng: *gpu.Engine,
+    store: *const st.Store,
+    prefix: []const u8,
+    has_bias: bool,
+    prefer_bf16: bool,
+    adapters: ?*const lora.AdapterSet,
+) !gpu.Linear {
+    if (adapters) |ads| {
+        if (ads.getConst(prefix)) |ad| {
+            // Fast bit-identical path when B == 0 (step-0 adapter)
+            if (!ad.isZeroB()) {
+                var b1: [256]u8 = undefined;
+                const w_name = try std.fmt.bufPrint(&b1, "{s}.weight", .{prefix});
+                const w_info = store.get(w_name) orelse return error.MissingTensor;
+                if (w_info.ndim != 2) return error.ShapeMismatch;
+                const out_d: u32 = @intCast(w_info.shape[0]);
+                const in_d: u32 = @intCast(w_info.shape[1]);
+                if (out_d != ad.out_dim or in_d != ad.in_dim) return error.ShapeMismatch;
+
+                const w_base = try allocator.alloc(f32, w_info.numel());
+                defer allocator.free(w_base);
+                try store.copyAsF32(w_name, w_base);
+                ad.mergeIntoF32(w_base, w_base);
+
+                var b_buf: ?[]f32 = null;
+                defer if (b_buf) |bb| allocator.free(bb);
+                if (has_bias) {
+                    const b_name = try std.fmt.bufPrint(&b1, "{s}.bias", .{prefix});
+                    const b_info = store.get(b_name) orelse return error.MissingTensor;
+                    const bb = try allocator.alloc(f32, b_info.numel());
+                    try store.copyAsF32(b_name, bb);
+                    b_buf = bb;
+                }
+                return eng.createLinearFromF32(w_base, out_d, in_d, b_buf, prefer_bf16);
+            }
+        }
+    }
+    return eng.loadLinear(store, prefix, has_bias, prefer_bf16);
+}
+
 pub const Block = struct {
     qkv: gpu.Linear,
     proj: gpu.Linear,
@@ -70,17 +113,21 @@ pub const Block = struct {
     head_dim: u32,
 
     pub fn load(eng: *gpu.Engine, store: *const st.Store, prefix: []const u8, has_adaln: bool, prefer_bf16: bool) !Block {
+        return loadWithLora(std.heap.smp_allocator, eng, store, prefix, has_adaln, prefer_bf16, null);
+    }
+
+    pub fn loadWithLora(allocator: Allocator, eng: *gpu.Engine, store: *const st.Store, prefix: []const u8, has_adaln: bool, prefer_bf16: bool, adapters: ?*const lora.AdapterSet) !Block {
         var b1: [256]u8 = undefined;
         var b2: [256]u8 = undefined;
 
         const qkv_p = try std.fmt.bufPrint(&b1, "{s}.attn.qkv", .{prefix});
         const qkv_b = try std.fmt.bufPrint(&b2, "{s}.attn.qkv.bias", .{prefix});
-        const qkv = try eng.loadLinear(store, qkv_p, store.get(qkv_b) != null, prefer_bf16);
+        const qkv = try loadLinearMaybeLora(allocator, eng, store, qkv_p, store.get(qkv_b) != null, prefer_bf16, adapters);
         errdefer qkv.deinit();
 
         const proj_p = try std.fmt.bufPrint(&b1, "{s}.attn.proj", .{prefix});
         const proj_b = try std.fmt.bufPrint(&b2, "{s}.attn.proj.bias", .{prefix});
-        const proj = try eng.loadLinear(store, proj_p, store.get(proj_b) != null, prefer_bf16);
+        const proj = try loadLinearMaybeLora(allocator, eng, store, proj_p, store.get(proj_b) != null, prefer_bf16, adapters);
         errdefer proj.deinit();
 
         const qn_k = try std.fmt.bufPrint(&b1, "{s}.attn.q_norm.scale", .{prefix});
@@ -95,17 +142,17 @@ pub const Block = struct {
 
         const w1_p = try std.fmt.bufPrint(&b1, "{s}.mlp.w1", .{prefix});
         const w1_b = try std.fmt.bufPrint(&b2, "{s}.mlp.w1.bias", .{prefix});
-        const w1 = try eng.loadLinear(store, w1_p, store.get(w1_b) != null, prefer_bf16);
+        const w1 = try loadLinearMaybeLora(allocator, eng, store, w1_p, store.get(w1_b) != null, prefer_bf16, adapters);
         errdefer w1.deinit();
 
         const w2_p = try std.fmt.bufPrint(&b1, "{s}.mlp.w2", .{prefix});
         const w2_b = try std.fmt.bufPrint(&b2, "{s}.mlp.w2.bias", .{prefix});
-        const w2 = try eng.loadLinear(store, w2_p, store.get(w2_b) != null, prefer_bf16);
+        const w2 = try loadLinearMaybeLora(allocator, eng, store, w2_p, store.get(w2_b) != null, prefer_bf16, adapters);
         errdefer w2.deinit();
 
         const w3_p = try std.fmt.bufPrint(&b1, "{s}.mlp.w3", .{prefix});
         const w3_b = try std.fmt.bufPrint(&b2, "{s}.mlp.w3.bias", .{prefix});
-        const w3 = try eng.loadLinear(store, w3_p, store.get(w3_b) != null, prefer_bf16);
+        const w3 = try loadLinearMaybeLora(allocator, eng, store, w3_p, store.get(w3_b) != null, prefer_bf16, adapters);
         errdefer w3.deinit();
 
         var ada_ln: ?gpu.Linear = null;
@@ -200,7 +247,7 @@ pub const Model = struct {
         return n;
     }
 
-    fn loadTrunk(allocator: Allocator, eng: *gpu.Engine, store: *const st.Store, prefix: []const u8, has_adaln: bool, prefer_bf16: bool) ![]Block {
+    fn loadTrunk(allocator: Allocator, eng: *gpu.Engine, store: *const st.Store, prefix: []const u8, has_adaln: bool, prefer_bf16: bool, adapters: ?*const lora.AdapterSet) ![]Block {
         const depth = try countBlocks(store, prefix);
         if (depth == 0) return error.MissingTensor;
         const blocks = try allocator.alloc(Block, depth);
@@ -210,17 +257,27 @@ pub const Model = struct {
         var buf: [160]u8 = undefined;
         for (0..depth) |i| {
             const p = try std.fmt.bufPrint(&buf, "{s}.blocks.{d}", .{ prefix, i });
-            blocks[i] = try Block.load(eng, store, p, has_adaln, prefer_bf16);
+            blocks[i] = try Block.loadWithLora(allocator, eng, store, p, has_adaln, prefer_bf16, adapters);
             loaded += 1;
         }
         return blocks;
     }
 
     pub fn load(allocator: Allocator, eng: *gpu.Engine, path: []const u8, bf16_weights: bool) !Model {
+        return loadWithLora(allocator, eng, path, bf16_weights, null);
+    }
+
+    pub fn loadWithLora(allocator: Allocator, eng: *gpu.Engine, path: []const u8, bf16_weights: bool, lora_path: ?[]const u8) !Model {
+        var lora_set: ?lora.AdapterSet = if (lora_path) |lp| try lora.AdapterSet.loadSafetensors(allocator, lp) else null;
+        defer if (lora_set) |*ls| ls.deinit();
+        const ads_ptr: ?*const lora.AdapterSet = if (lora_set) |*ls| ls else null;
+
         var store = try st.Store.open(allocator, path);
         defer store.deinit();
-        eng.beginWeightCacheStore(&store, bf16_weights);
-        errdefer eng.abortWeightCache();
+        // Bypass weight cache whenever a non-zero LoRA adapter is merged so cached base weights are never reused or overwritten.
+        const use_cache = (ads_ptr == null) or (ads_ptr.?.maxAbsB() == 0.0);
+        if (use_cache) eng.beginWeightCacheStore(&store, bf16_weights);
+        errdefer if (use_cache) eng.abortWeightCache();
 
         const e1_info = store.get("esm_combine.0") orelse return error.MissingTensor;
         const esm_combine_e1 = try allocator.alloc(f32, e1_info.numel());
@@ -271,22 +328,22 @@ pub const Model = struct {
         const sc_concat_proj = try eng.loadLinear(&store, "sc_concat_proj", true, bf16_weights);
         errdefer sc_concat_proj.deinit();
 
-        const encoding_trunk = try loadTrunk(allocator, eng, &store, "encoding_trunk", false, bf16_weights);
+        const encoding_trunk = try loadTrunk(allocator, eng, &store, "encoding_trunk", false, bf16_weights, ads_ptr);
         errdefer {
             for (encoding_trunk) |b| b.deinit();
             allocator.free(encoding_trunk);
         }
-        const flow_trunk = try loadTrunk(allocator, eng, &store, "flow_trunk", true, bf16_weights);
+        const flow_trunk = try loadTrunk(allocator, eng, &store, "flow_trunk", true, bf16_weights, ads_ptr);
         errdefer {
             for (flow_trunk) |b| b.deinit();
             allocator.free(flow_trunk);
         }
-        const atom_encoder = try loadTrunk(allocator, eng, &store, "atom_encoder", true, bf16_weights);
+        const atom_encoder = try loadTrunk(allocator, eng, &store, "atom_encoder", true, bf16_weights, ads_ptr);
         errdefer {
             for (atom_encoder) |b| b.deinit();
             allocator.free(atom_encoder);
         }
-        const atom_decoder = try loadTrunk(allocator, eng, &store, "atom_decoder", true, bf16_weights);
+        const atom_decoder = try loadTrunk(allocator, eng, &store, "atom_decoder", true, bf16_weights, ads_ptr);
         errdefer {
             for (atom_decoder) |b| b.deinit();
             allocator.free(atom_decoder);
@@ -294,10 +351,10 @@ pub const Model = struct {
 
         const vel_adaln = try eng.loadLinear(&store, "velocity_module.adaLN_modulation.1", true, false);
         errdefer vel_adaln.deinit();
-        const vel_linear = try eng.loadLinear(&store, "velocity_module.linear", true, false);
+        const vel_linear = try loadLinearMaybeLora(allocator, eng, &store, "velocity_module.linear", true, false, ads_ptr);
         errdefer vel_linear.deinit();
 
-        eng.endWeightCache();
+        if (use_cache) eng.endWeightCache();
         return .{
             .allocator = allocator,
             .hidden_size = residue_input_proj.proj.out_dim,
