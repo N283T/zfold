@@ -211,6 +211,118 @@ pub const MetalScratch = struct {
     }
 };
 
+pub const CacheHeader = extern struct {
+    magic: [8]u8 = "ZFWCH001".*,
+    version: u32 = 1,
+    flags: u32 = 0, // bit0=bf16, bit1=use_mpp, bits2..3=quant_mode
+    src_size: u64 = 0,
+    src_mtime_lo: u64 = 0,
+    src_mtime_hi: u64 = 0,
+    entry_count: u64 = 0,
+    table_off: u64 = 0,
+    payload_end: u64 = 0,
+    pad: [192]u8 = @splat(0),
+};
+
+pub const CacheEntry = extern struct {
+    tag_hash: u64,
+    byte_off: u64,
+    byte_len: u64,
+    scales_off: u64,
+    scales_len: u64,
+    kind: u32,
+    n_groups: u32,
+};
+
+const MappedArena = struct {
+    buf: metal.Buffer,
+    mapped: []align(std.heap.page_size_min) u8,
+
+    fn deinit(self: MappedArena) void {
+        self.buf.deinit();
+        if (comptime metal.enabled) std.posix.munmap(self.mapped);
+    }
+};
+
+const WeightCacheState = struct {
+    mode: enum { record, replay },
+    cache_path: []u8,
+    tmp_path: []u8,
+    flags: u32,
+    src_size: u64,
+    src_mtime_lo: u64,
+    src_mtime_hi: u64,
+    // Record state
+    file: ?std.Io.File = null,
+    write_off: u64 = 256,
+    entries: std.ArrayListUnmanaged(CacheEntry) = .empty,
+    record_failed: bool = false,
+    // Replay state
+    arena_buf: ?metal.Buffer = null,
+    replay_entries: []const CacheEntry = &.{},
+    cursor: usize = 0,
+    replay_failed: bool = false,
+
+    fn deinit(self: *WeightCacheState) void {
+        if (self.file) |f| {
+            var threaded: std.Io.Threaded = .init_single_threaded;
+            f.close(threaded.io());
+            self.file = null;
+        }
+        self.entries.deinit(std.heap.smp_allocator);
+        std.heap.smp_allocator.free(self.cache_path);
+        std.heap.smp_allocator.free(self.tmp_path);
+        std.heap.smp_allocator.destroy(self);
+    }
+};
+
+fn wcacheHash(prefix: []const u8, name: []const u8, a: u64, b: u64) u64 {
+    var h: u64 = 14695981039346656037;
+    for (prefix) |c| {
+        h ^= c;
+        h *%= 1099511628211;
+    }
+    h ^= 0xff;
+    h *%= 1099511628211;
+    for (name) |c| {
+        h ^= c;
+        h *%= 1099511628211;
+    }
+    for (std.mem.asBytes(&a)) |c| {
+        h ^= c;
+        h *%= 1099511628211;
+    }
+    for (std.mem.asBytes(&b)) |c| {
+        h ^= c;
+        h *%= 1099511628211;
+    }
+    return h;
+}
+
+const wcache_c = struct {
+    extern "c" fn rename(old: [*:0]const u8, new: [*:0]const u8) c_int;
+    extern "c" fn unlink(path: [*:0]const u8) c_int;
+};
+
+fn wcacheUnlink(path: []const u8) void {
+    var zbuf: [4096]u8 = undefined;
+    if (path.len >= zbuf.len) return;
+    @memcpy(zbuf[0..path.len], path);
+    zbuf[path.len] = 0;
+    _ = wcache_c.unlink(@ptrCast(&zbuf));
+}
+
+fn wcacheRename(old_path: []const u8, new_path: []const u8) bool {
+    var obuf: [4096]u8 = undefined;
+    var nbuf: [4096]u8 = undefined;
+    if (old_path.len >= obuf.len or new_path.len >= nbuf.len) return false;
+    @memcpy(obuf[0..old_path.len], old_path);
+    obuf[old_path.len] = 0;
+    @memcpy(nbuf[0..new_path.len], new_path);
+    nbuf[new_path.len] = 0;
+    return wcache_c.rename(@ptrCast(&obuf), @ptrCast(&nbuf)) == 0;
+}
+
 pub const Engine = struct {
     dev: metal.Device,
     diag: metal.Diag = .{},
@@ -225,6 +337,8 @@ pub const Engine = struct {
     metal_scratch: ?*MetalScratch = null,
     disable_mpp: bool = false,
     tri_attn_bm64: bool = false,
+    weight_cache_arenas: std.ArrayListUnmanaged(MappedArena) = .empty,
+    wcache: ?*WeightCacheState = null,
 
     // Cached compute pipelines (unused / null in CPU mode)
     p_gemm_f32_nt: metal.Pipeline = .{},
@@ -924,6 +1038,9 @@ pub const Engine = struct {
         if (comptime metal.enabled) {
             if (self.mpp_lib) |lib| metal.release(lib);
         }
+        if (self.wcache != null) self.abortWeightCache();
+        for (self.weight_cache_arenas.items) |a| a.deinit();
+        self.weight_cache_arenas.deinit(std.heap.smp_allocator);
         if (self.metal_scratch) |ms| {
             ms.deinit();
             std.heap.smp_allocator.destroy(ms);
@@ -952,6 +1069,269 @@ pub const Engine = struct {
             self.p_layer_norm_f32_to_bf16.obj != null;
     }
 
+    pub fn beginWeightCache(self: *Engine, src_path: []const u8, prefer_bf16: bool) void {
+        if (comptime !metal.enabled) return;
+        if (self.dev.isCuda() or self.use_cpu or self.wcache != null) return;
+        if (std.c.getenv("ZFOLD_NO_WEIGHT_CACHE") != null) return;
+
+        comptime {
+            std.debug.assert(@sizeOf(CacheHeader) == 256);
+        }
+
+        var threaded: std.Io.Threaded = .init_single_threaded;
+        const io = threaded.io();
+        const src_file = std.Io.Dir.cwd().openFile(io, src_path, .{}) catch return;
+        defer src_file.close(io);
+        const src_stat = src_file.stat(io) catch return;
+        if (src_stat.kind != .file) return;
+
+        const use_mpp = self.has_mpp and !self.disable_mpp;
+        const qmode: u32 = @backingInt(self.quant_mode);
+        const flags: u32 = @as(u32, @intFromBool(prefer_bf16)) |
+            (@as(u32, @intFromBool(use_mpp)) << 1) |
+            (qmode << 2);
+        const src_size: u64 = @intCast(src_stat.size);
+        const mt_u128: u128 = @bitCast(@as(i128, src_stat.mtime.nanoseconds));
+        const mt_lo: u64 = @truncate(mt_u128);
+        const mt_hi: u64 = @truncate(mt_u128 >> 64);
+
+        const mode_str: []const u8 = switch (self.quant_mode) {
+            .q8 => if (use_mpp) "q8_mpp" else "q8",
+            .q4 => if (use_mpp) "q4_mpp" else "q4",
+            .none => if (prefer_bf16)
+                (if (use_mpp) "bf16_mpp" else "bf16")
+            else
+                (if (use_mpp) "f32_mpp" else "f32"),
+        };
+
+        const cache_path = std.fmt.allocPrint(std.heap.smp_allocator, "{s}.zfold_wcache_v1_{s}.bin", .{ src_path, mode_str }) catch return;
+        errdefer std.heap.smp_allocator.free(cache_path);
+        const tmp_path = std.fmt.allocPrint(std.heap.smp_allocator, "{s}.tmp", .{cache_path}) catch return;
+        errdefer std.heap.smp_allocator.free(tmp_path);
+
+        // Try replay path first (mmap + zero-copy MTLBuffer)
+        replay_blk: {
+            const cfile = std.Io.Dir.cwd().openFile(io, cache_path, .{}) catch break :replay_blk;
+            defer cfile.close(io);
+            const cstat = cfile.stat(io) catch break :replay_blk;
+            const page: usize = @max(std.heap.pageSize(), 16384);
+            const fsize: usize = @intCast(cstat.size);
+            if (fsize < 256 + 65536 or (fsize % page) != 0 or fsize > self.dev.max_buffer) break :replay_blk;
+
+            const mapped = std.posix.mmap(
+                null,
+                fsize,
+                .{ .READ = true, .WRITE = true },
+                .{ .TYPE = .PRIVATE },
+                cfile.handle,
+                0,
+            ) catch break :replay_blk;
+            var keep_mapped = false;
+            defer if (!keep_mapped) std.posix.munmap(mapped);
+
+            const hdr: *const CacheHeader = @ptrCast(@alignCast(mapped.ptr));
+            if (!std.mem.eql(u8, &hdr.magic, "ZFWCH001") or
+                hdr.version != 1 or
+                hdr.flags != flags or
+                hdr.src_size != src_size or
+                hdr.src_mtime_lo != mt_lo or
+                hdr.src_mtime_hi != mt_hi) break :replay_blk;
+
+            const table_bytes = std.math.mul(usize, @intCast(hdr.entry_count), @sizeOf(CacheEntry)) catch break :replay_blk;
+            const table_end = std.math.add(usize, @intCast(hdr.table_off), table_bytes) catch break :replay_blk;
+            if (hdr.table_off < 256 or (hdr.table_off % 8) != 0 or hdr.payload_end > hdr.table_off or table_end + 65536 > fsize) break :replay_blk;
+
+            var d: metal.Diag = .{};
+            const buf = self.dev.bufferNoCopy(mapped.ptr, mapped.len, &d) catch break :replay_blk;
+            errdefer buf.deinit();
+
+            const entries_ptr: [*]const CacheEntry = @ptrCast(@alignCast(mapped.ptr + @as(usize, @intCast(hdr.table_off))));
+            const state = std.heap.smp_allocator.create(WeightCacheState) catch break :replay_blk;
+            state.* = .{
+                .mode = .replay,
+                .cache_path = cache_path,
+                .tmp_path = tmp_path,
+                .flags = flags,
+                .src_size = src_size,
+                .src_mtime_lo = mt_lo,
+                .src_mtime_hi = mt_hi,
+                .arena_buf = buf,
+                .replay_entries = entries_ptr[0..@intCast(hdr.entry_count)],
+            };
+            self.weight_cache_arenas.append(std.heap.smp_allocator, .{ .buf = buf, .mapped = mapped }) catch {
+                std.heap.smp_allocator.destroy(state);
+                break :replay_blk;
+            };
+            keep_mapped = true;
+            self.wcache = state;
+            return;
+        }
+
+        // Fall back to record path
+        const tfile = std.Io.Dir.cwd().createFile(io, tmp_path, .{}) catch {
+            std.heap.smp_allocator.free(tmp_path);
+            std.heap.smp_allocator.free(cache_path);
+            return;
+        };
+        const state = std.heap.smp_allocator.create(WeightCacheState) catch {
+            tfile.close(io);
+            wcacheUnlink(tmp_path);
+            std.heap.smp_allocator.free(tmp_path);
+            std.heap.smp_allocator.free(cache_path);
+            return;
+        };
+        state.* = .{
+            .mode = .record,
+            .cache_path = cache_path,
+            .tmp_path = tmp_path,
+            .flags = flags,
+            .src_size = src_size,
+            .src_mtime_lo = mt_lo,
+            .src_mtime_hi = mt_hi,
+            .file = tfile,
+        };
+        self.wcache = state;
+    }
+
+    pub fn endWeightCache(self: *Engine) void {
+        const state = self.wcache orelse return;
+        self.wcache = null;
+        defer state.deinit();
+
+        if (state.mode == .replay) {
+            if (state.replay_failed or state.cursor != state.replay_entries.len) {
+                wcacheUnlink(state.cache_path);
+            }
+            return;
+        }
+
+        // Record mode finalize
+        const f = state.file orelse return;
+        var threaded: std.Io.Threaded = .init_single_threaded;
+        const io = threaded.io();
+        if (state.record_failed) {
+            f.close(io);
+            state.file = null;
+            wcacheUnlink(state.tmp_path);
+            return;
+        }
+
+        const payload_end = state.write_off;
+        const table_off = std.mem.alignForward(u64, payload_end, 256);
+        const table_bytes = std.mem.sliceAsBytes(state.entries.items);
+        f.writePositionalAll(io, table_bytes, table_off) catch {
+            f.close(io);
+            state.file = null;
+            wcacheUnlink(state.tmp_path);
+            return;
+        };
+
+        const page: u64 = @intCast(@max(std.heap.pageSize(), 16384));
+        const total_size = std.mem.alignForward(u64, table_off + table_bytes.len + 65536, page);
+        var zoff = table_off + table_bytes.len;
+        const zeros: [16384]u8 = @splat(0);
+        while (zoff < total_size) {
+            const chunk: usize = @intCast(@min(total_size - zoff, zeros.len));
+            f.writePositionalAll(io, zeros[0..chunk], zoff) catch {
+                f.close(io);
+                state.file = null;
+                wcacheUnlink(state.tmp_path);
+                return;
+            };
+            zoff += chunk;
+        }
+
+        const hdr = CacheHeader{
+            .flags = state.flags,
+            .src_size = state.src_size,
+            .src_mtime_lo = state.src_mtime_lo,
+            .src_mtime_hi = state.src_mtime_hi,
+            .entry_count = state.entries.items.len,
+            .table_off = table_off,
+            .payload_end = payload_end,
+        };
+        f.writePositionalAll(io, std.mem.asBytes(&hdr), 0) catch {
+            f.close(io);
+            state.file = null;
+            wcacheUnlink(state.tmp_path);
+            return;
+        };
+        f.close(io);
+        state.file = null;
+        if (!wcacheRename(state.tmp_path, state.cache_path)) {
+            wcacheUnlink(state.tmp_path);
+        }
+    }
+
+    pub fn abortWeightCache(self: *Engine) void {
+        const state = self.wcache orelse return;
+        self.wcache = null;
+        if (state.mode == .record) {
+            if (state.file) |f| {
+                var threaded: std.Io.Threaded = .init_single_threaded;
+                f.close(threaded.io());
+                state.file = null;
+            }
+            wcacheUnlink(state.tmp_path);
+        }
+        state.deinit();
+    }
+
+    fn wcacheReplayNext(self: *Engine, tag: u64) ?CacheEntry {
+        const state = self.wcache orelse return null;
+        if (state.mode != .replay or state.replay_failed) return null;
+        if (state.cursor >= state.replay_entries.len) {
+            state.replay_failed = true;
+            return null;
+        }
+        const e = state.replay_entries[state.cursor];
+        if (e.tag_hash != tag) {
+            state.replay_failed = true;
+            return null;
+        }
+        state.cursor += 1;
+        return e;
+    }
+
+    fn wcacheRecordBuf(self: *Engine, tag: u64, buf: metal.Buffer, scales: ?metal.Buffer, kind: WeightKind, n_groups: u32) void {
+        const state = self.wcache orelse return;
+        if (state.mode != .record or state.record_failed) return;
+        const f = state.file orelse return;
+        var threaded: std.Io.Threaded = .init_single_threaded;
+        const io = threaded.io();
+
+        const off = std.mem.alignForward(u64, state.write_off, 256);
+        f.writePositionalAll(io, buf.slice(u8)[0..buf.len], off) catch {
+            state.record_failed = true;
+            return;
+        };
+        var next_off = off + buf.len;
+        var sc_off: u64 = 0;
+        var sc_len: u64 = 0;
+        if (scales) |sb| {
+            sc_off = std.mem.alignForward(u64, next_off, 256);
+            f.writePositionalAll(io, sb.slice(u8)[0..sb.len], sc_off) catch {
+                state.record_failed = true;
+                return;
+            };
+            sc_len = sb.len;
+            next_off = sc_off + sb.len;
+        }
+        state.entries.append(std.heap.smp_allocator, .{
+            .tag_hash = tag,
+            .byte_off = off,
+            .byte_len = buf.len,
+            .scales_off = sc_off,
+            .scales_len = sc_len,
+            .kind = @backingInt(kind),
+            .n_groups = n_groups,
+        }) catch {
+            state.record_failed = true;
+            return;
+        };
+        state.write_off = next_off;
+    }
+
     /// Concatenates contiguous `.bf16` weights along output rows into a single GPU buffer
     /// for fused Pairformer projections (`fc1+fc2`, `p_in+g_in`, `q+k+v+g`).
     /// Does not double-count `self.weight_bytes`.
@@ -963,6 +1343,11 @@ pub const Engine = struct {
             total_bytes += w.buf.len;
         }
         if (total_bytes == 0) return null;
+        const wtag = wcacheHash("CAT", "", weights.len, total_bytes);
+        if (self.wcacheReplayNext(wtag)) |e| {
+            const arena = self.wcache.?.arena_buf.?;
+            return .{ .buf = arena.sub(@intCast(e.byte_off), @intCast(e.byte_len)), .kind = .bf16 };
+        }
         const buf = try self.dev.bufferUninit(total_bytes, &self.diag);
         errdefer buf.deinit();
         const dst = buf.slice(u8)[0..total_bytes];
@@ -973,6 +1358,7 @@ pub const Engine = struct {
             off += src.len;
         }
         buf.freezeWeight();
+        self.wcacheRecordBuf(wtag, buf, null, .bf16, 0);
         return .{ .buf = buf, .kind = .bf16 };
     }
 
@@ -1173,6 +1559,11 @@ pub const Engine = struct {
         if (!self.has_mpp or self.dev.isCuda() or self.use_cpu) return null;
         if (fc1_w.kind != .bf16 or fc2_w.kind != .bf16 or (hidden & 7) != 0) return null;
         if (self.p_mpp_gemm_swiglu_bf16_32x256.obj == null and self.p_mpp_gemm_swiglu_bf16_64x128.obj == null) return null;
+        const wtag = wcacheHash("SWG", "", hidden, dim);
+        if (self.wcacheReplayNext(wtag)) |e| {
+            const arena = self.wcache.?.arena_buf.?;
+            return .{ .buf = arena.sub(@intCast(e.byte_off), @intCast(e.byte_len)), .kind = .bf16 };
+        }
         const row_bytes = @as(usize, dim) * 2;
         const total_bytes = @as(usize, hidden) * 2 * row_bytes;
         const buf = try self.dev.bufferUninit(total_bytes, &self.diag);
@@ -1188,6 +1579,7 @@ pub const Engine = struct {
             @memcpy(dst[dst_off + 8 * row_bytes .. dst_off + 16 * row_bytes], s2[src_off .. src_off + 8 * row_bytes]);
         }
         buf.freezeWeight();
+        self.wcacheRecordBuf(wtag, buf, null, .bf16, 0);
         return .{ .buf = buf, .kind = .bf16 };
     }
 
@@ -1198,6 +1590,11 @@ pub const Engine = struct {
         if (!self.has_mpp or self.dev.isCuda() or self.use_cpu) return null;
         if (p_in_w.kind != .bf16 or g_in_w.kind != .bf16 or C == 0 or (C & 31) != 0) return null;
         if (self.p_mpp_gemm_tri_gate_bf16_64x128.obj == null) return null;
+        const wtag = wcacheHash("TRG", "", C, C);
+        if (self.wcacheReplayNext(wtag)) |e| {
+            const arena = self.wcache.?.arena_buf.?;
+            return .{ .buf = arena.sub(@intCast(e.byte_off), @intCast(e.byte_len)), .kind = .bf16 };
+        }
         const row_bytes = @as(usize, C) * 2;
         const blk_bytes = 32 * row_bytes;
         const total_bytes = @as(usize, C) * 4 * row_bytes;
@@ -1217,6 +1614,7 @@ pub const Engine = struct {
             @memcpy(dst[d_off + 3 * blk_bytes .. d_off + 4 * blk_bytes], sg[b_off .. b_off + blk_bytes]);
         }
         buf.freezeWeight();
+        self.wcacheRecordBuf(wtag, buf, null, .bf16, 0);
         return .{ .buf = buf, .kind = .bf16 };
     }
 
@@ -1468,6 +1866,11 @@ pub const Engine = struct {
         if (!self.has_mpp or self.dev.isCuda() or self.use_cpu) return null;
         if (swish_gate_w.kind != .bf16 or (inner & 7) != 0) return null;
         if (self.p_mpp_gemm_swiglu_bf16_32x256.obj == null and self.p_mpp_gemm_swiglu_bf16_64x128.obj == null) return null;
+        const wtag = wcacheHash("SWB", "", inner, dim);
+        if (self.wcacheReplayNext(wtag)) |e| {
+            const arena = self.wcache.?.arena_buf.?;
+            return .{ .buf = arena.sub(@intCast(e.byte_off), @intCast(e.byte_len)), .kind = .bf16 };
+        }
         const row_bytes = @as(usize, dim) * 2;
         const total_bytes = @as(usize, inner) * 2 * row_bytes;
         const buf = try self.dev.bufferUninit(total_bytes, &self.diag);
@@ -1484,6 +1887,7 @@ pub const Engine = struct {
             @memcpy(dst[dst_off + 8 * row_bytes .. dst_off + 16 * row_bytes], s_first[src_off .. src_off + 8 * row_bytes]);
         }
         buf.freezeWeight();
+        self.wcacheRecordBuf(wtag, buf, null, .bf16, 0);
         return .{ .buf = buf, .kind = .bf16 };
     }
 
@@ -1765,10 +2169,16 @@ pub const Engine = struct {
             return error.MissingTensor;
         };
         const n = info.numel();
+        const wtag = wcacheHash("F32", name, n * @sizeOf(f32), 0);
+        if (self.wcacheReplayNext(wtag)) |e| {
+            const arena = self.wcache.?.arena_buf.?;
+            return arena.sub(@intCast(e.byte_off), @intCast(e.byte_len));
+        }
         const buf = try self.dev.bufferUninit(n * @sizeOf(f32), &self.diag);
         errdefer buf.deinit();
         try store.copyAsF32(name, buf.slice(f32)[0..n]);
         buf.freezeWeight();
+        self.wcacheRecordBuf(wtag, buf, null, .f32, 0);
         return buf;
     }
 
@@ -1783,6 +2193,17 @@ pub const Engine = struct {
             return error.MissingTensor;
         };
         const n = info.numel();
+        const wtag = wcacheHash("WGT", name, @intFromBool(prefer_bf16), n);
+        if (self.wcacheReplayNext(wtag)) |e| {
+            const arena = self.wcache.?.arena_buf.?;
+            self.weight_bytes += @as(usize, @intCast(e.byte_len)) + @as(usize, @intCast(e.scales_len));
+            return .{
+                .buf = arena.sub(@intCast(e.byte_off), @intCast(e.byte_len)),
+                .scales = if (e.scales_len > 0) arena.sub(@intCast(e.scales_off), @intCast(e.scales_len)) else null,
+                .kind = @fromBackingInt(@intCast(e.kind)),
+                .n_groups = e.n_groups,
+            };
+        }
 
         // 1. Pre-quantized I8 tensor (`<name>__q_scale`, shape [N] or [N, n_groups], F32)
         if (info.dtype == .i8 and info.ndim == 2) {
@@ -1803,6 +2224,7 @@ pub const Engine = struct {
             q_buf.freezeWeight();
             sc_buf.freezeWeight();
             self.weight_bytes += n + sc_n * @sizeOf(f32);
+            self.wcacheRecordBuf(wtag, q_buf, sc_buf, .q8, n_groups);
             return .{ .buf = q_buf, .scales = sc_buf, .kind = .q8, .n_groups = n_groups };
         }
 
@@ -1826,6 +2248,7 @@ pub const Engine = struct {
             q_buf.freezeWeight();
             sc_buf.freezeWeight();
             self.weight_bytes += n + sc_bytes;
+            self.wcacheRecordBuf(wtag, q_buf, sc_buf, .q4, n_groups);
             return .{ .buf = q_buf, .scales = sc_buf, .kind = .q4, .n_groups = n_groups };
         }
 
@@ -1845,6 +2268,7 @@ pub const Engine = struct {
                     q_buf.freezeWeight();
                     sc_buf.freezeWeight();
                     self.weight_bytes += n + sc_n * @sizeOf(f32);
+                    self.wcacheRecordBuf(wtag, q_buf, sc_buf, .q8, n_groups);
                     return .{ .buf = q_buf, .scales = sc_buf, .kind = .q8, .n_groups = n_groups };
                 } else if (self.quant_mode == .q4) {
                     const q_bytes = rows * (cols / 2);
@@ -1857,6 +2281,7 @@ pub const Engine = struct {
                     q_buf.freezeWeight();
                     sc_buf.freezeWeight();
                     self.weight_bytes += q_bytes + sc_n * @sizeOf(f16);
+                    self.wcacheRecordBuf(wtag, q_buf, sc_buf, .q4, n_groups);
                     return .{ .buf = q_buf, .scales = sc_buf, .kind = .q4, .n_groups = n_groups };
                 }
             }
@@ -1868,6 +2293,7 @@ pub const Engine = struct {
             try store.copyAsBf16(name, buf.slice(u16)[0..n]);
             buf.freezeWeight();
             self.weight_bytes += n * @sizeOf(u16);
+            self.wcacheRecordBuf(wtag, buf, null, .bf16, 0);
             return .{ .buf = buf, .kind = .bf16 };
         }
         const buf = try self.dev.bufferUninit(n * @sizeOf(f32), &self.diag);
@@ -1875,6 +2301,7 @@ pub const Engine = struct {
         try store.copyAsF32(name, buf.slice(f32)[0..n]);
         buf.freezeWeight();
         self.weight_bytes += n * @sizeOf(f32);
+        self.wcacheRecordBuf(wtag, buf, null, .f32, 0);
         return .{ .buf = buf, .kind = .f32 };
     }
 
@@ -8064,4 +8491,152 @@ test "Metal 4 MPP GEMM, FlashAttention-2 (D=32/64/128, all masks), and Batched T
             try checkFiniteTol("swiglu_boltz_packed", of, ref, 3e-2);
         }
     }
+}
+
+test "Metal zero-copy WeightCache record/replay bit-exact parity" {
+    if (comptime !metal.enabled) return error.SkipZigTest;
+    if (std.c.getenv("ZFOLD_NO_WEIGHT_CACHE") != null) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var eng1 = Engine.initWithOptions(.metal, 0) catch return error.SkipZigTest;
+    defer eng1.deinit();
+    if (!eng1.has_mpp) return error.SkipZigTest;
+    eng1.bf16_mode = true;
+
+    var threaded: std.Io.Threaded = .init_single_threaded;
+    const io = threaded.io();
+    const st_path = "/tmp/zfold_test_wcache.safetensors";
+    const cache_path = "/tmp/zfold_test_wcache.safetensors.zfold_wcache_v1_bf16_mpp.bin";
+    wcacheUnlink(st_path);
+    wcacheUnlink(cache_path);
+    defer {
+        wcacheUnlink(st_path);
+        wcacheUnlink(cache_path);
+    }
+
+    // Build a small valid safetensors file covering F32, BF16, concat, swiglu, boltz-swiglu, and trigate
+    const C: usize = 64;
+    const H: usize = 64;
+    var rng_state = std.Random.DefaultPrng.init(0xC0FFEE);
+    const rng = rng_state.random();
+    const vec = try alloc.alloc(f32, C);
+    defer alloc.free(vec);
+    const mat_cc = try alloc.alloc(f32, C * C);
+    defer alloc.free(mat_cc);
+    const mat_2cc = try alloc.alloc(f32, 2 * C * C);
+    defer alloc.free(mat_2cc);
+    for (vec) |*v| v.* = (rng.float(f32) - 0.5) * 0.5;
+    for (mat_cc) |*v| v.* = (rng.float(f32) - 0.5) * 0.3;
+    for (mat_2cc) |*v| v.* = (rng.float(f32) - 0.5) * 0.3;
+
+    const entries = [_]st.WriteEntry{
+        .{ .name = "v", .dtype = .f32, .shape = &.{C}, .f32_data = vec },
+        .{ .name = "w1", .dtype = .f32, .shape = &.{ C, C }, .f32_data = mat_cc },
+        .{ .name = "w2", .dtype = .f32, .shape = &.{ C, C }, .f32_data = mat_cc },
+        .{ .name = "wp", .dtype = .f32, .shape = &.{ 2 * C, C }, .f32_data = mat_2cc },
+        .{ .name = "wg", .dtype = .f32, .shape = &.{ 2 * C, C }, .f32_data = mat_2cc },
+    };
+    try st.writeFile(alloc, io, st_path, &entries, &.{});
+
+    var store = try st.Store.open(alloc, st_path);
+    defer store.deinit();
+
+    // 1. Record pass
+    eng1.beginWeightCache(st_path, true);
+    try std.testing.expect(eng1.wcache != null and eng1.wcache.?.mode == .record);
+    const v1 = try eng1.loadF32(&store, "v");
+    defer v1.deinit();
+    const w1a = try eng1.loadWeight(&store, "w1", true);
+    defer w1a.deinit();
+    const w1b = try eng1.loadWeight(&store, "w2", true);
+    defer w1b.deinit();
+    const w1f = try eng1.loadWeight(&store, "w1", false);
+    defer w1f.deinit();
+    const wp1 = try eng1.loadWeight(&store, "wp", true);
+    defer wp1.deinit();
+    const wg1 = try eng1.loadWeight(&store, "wg", true);
+    defer wg1.deinit();
+    const cat1 = (try eng1.concatBf16Weights(&.{ w1a, w1b })).?;
+    defer cat1.deinit();
+    const swg1 = (try eng1.packSwigluBf16Weights(w1a, w1b, H, C)).?;
+    defer swg1.deinit();
+    const swb1 = (try eng1.packSwigluBoltzBf16Weights(wp1, C, C)).?;
+    defer swb1.deinit();
+    const trg1 = (try eng1.packTriGateBf16Weights(wp1, wg1, C)).?;
+    defer trg1.deinit();
+    const wb1 = eng1.weight_bytes;
+    eng1.endWeightCache();
+
+    // 2. Replay pass on a fresh Engine
+    var eng2 = try Engine.initWithOptions(.metal, 0);
+    defer eng2.deinit();
+    eng2.bf16_mode = true;
+    eng2.beginWeightCache(st_path, true);
+    try std.testing.expect(eng2.wcache != null and eng2.wcache.?.mode == .replay);
+    const expected_entries = eng2.wcache.?.replay_entries.len;
+    try std.testing.expectEqual(@as(usize, 10), expected_entries);
+    const v2 = try eng2.loadF32(&store, "v");
+    defer v2.deinit();
+    const w2a = try eng2.loadWeight(&store, "w1", true);
+    defer w2a.deinit();
+    const w2b = try eng2.loadWeight(&store, "w2", true);
+    defer w2b.deinit();
+    const w2f = try eng2.loadWeight(&store, "w1", false);
+    defer w2f.deinit();
+    const wp2 = try eng2.loadWeight(&store, "wp", true);
+    defer wp2.deinit();
+    const wg2 = try eng2.loadWeight(&store, "wg", true);
+    defer wg2.deinit();
+    const cat2 = (try eng2.concatBf16Weights(&.{ w2a, w2b })).?;
+    defer cat2.deinit();
+    const swg2 = (try eng2.packSwigluBf16Weights(w2a, w2b, H, C)).?;
+    defer swg2.deinit();
+    const swb2 = (try eng2.packSwigluBoltzBf16Weights(wp2, C, C)).?;
+    defer swb2.deinit();
+    const trg2 = (try eng2.packTriGateBf16Weights(wp2, wg2, C)).?;
+    defer trg2.deinit();
+    try std.testing.expectEqual(expected_entries, eng2.wcache.?.cursor);
+    try std.testing.expect(!eng2.wcache.?.replay_failed);
+    try std.testing.expectEqual(wb1, eng2.weight_bytes);
+    eng2.endWeightCache();
+
+    // 3. Bit-exact byte equality across all replayed buffers + GPU SwiGLU execution
+    try std.testing.expectEqualSlices(u8, v1.slice(u8), v2.slice(u8));
+    try std.testing.expectEqualSlices(u8, w1a.buf.slice(u8), w2a.buf.slice(u8));
+    try std.testing.expectEqualSlices(u8, w1f.buf.slice(u8), w2f.buf.slice(u8));
+    try std.testing.expectEqualSlices(u8, cat1.buf.slice(u8), cat2.buf.slice(u8));
+    try std.testing.expectEqualSlices(u8, swg1.buf.slice(u8), swg2.buf.slice(u8));
+    try std.testing.expectEqualSlices(u8, swb1.buf.slice(u8), swb2.buf.slice(u8));
+    try std.testing.expectEqualSlices(u8, trg1.buf.slice(u8), trg2.buf.slice(u8));
+
+    const M: u32 = 64;
+    const x1 = try eng1.dev.bufferUninit(M * C * 2, &eng1.diag);
+    defer x1.deinit();
+    const x2 = try eng2.dev.bufferUninit(M * C * 2, &eng2.diag);
+    defer x2.deinit();
+    for (0..M * C) |i| {
+        const b = @as(u16, @intCast(i & 0x3fff)) | 0x3c00;
+        x1.slice(u16)[i] = b;
+        x2.slice(u16)[i] = b;
+    }
+    const o1 = try eng1.dev.bufferUninit(M * H * 2, &eng1.diag);
+    defer o1.deinit();
+    const o2 = try eng2.dev.bufferUninit(M * H * 2, &eng2.diag);
+    defer o2.deinit();
+    {
+        const cb = try eng1.dev.commandBuffer(&eng1.diag);
+        const enc = try cb.encoder(&eng1.diag);
+        eng1.gemmSwigluBf16(&enc, x1, swg1, o1, M, H, C);
+        enc.end();
+        cb.commit();
+        try cb.wait(&eng1.diag);
+    }
+    {
+        const cb = try eng2.dev.commandBuffer(&eng2.diag);
+        const enc = try cb.encoder(&eng2.diag);
+        eng2.gemmSwigluBf16(&enc, x2, swg2, o2, M, H, C);
+        enc.end();
+        cb.commit();
+        try cb.wait(&eng2.diag);
+    }
+    try std.testing.expectEqualSlices(u16, o1.slice(u16)[0 .. M * H], o2.slice(u16)[0 .. M * H]);
 }

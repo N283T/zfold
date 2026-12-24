@@ -70,13 +70,13 @@ pub const Transition = struct {
         errdefer fc2.deinit();
         const fc3 = try eng.loadLinear(store, try std.fmt.bufPrint(&b, "{s}.fc3", .{prefix}), false, prefer_bf16);
         errdefer fc3.deinit();
-        const fc12_bf16: ?gpu.WeightBuf = if (fc1.out_dim == fc2.out_dim and fc1.in_dim == fc2.in_dim)
-            try eng.concatBf16Weights(&.{ fc1.w, fc2.w })
-        else
-            null;
-        errdefer if (fc12_bf16) |w| w.deinit();
         const fc12_swiglu_bf16: ?gpu.WeightBuf = if (fc1.out_dim == fc2.out_dim and fc1.in_dim == fc2.in_dim)
             try eng.packSwigluBf16Weights(fc1.w, fc2.w, fc1.out_dim, fc1.in_dim)
+        else
+            null;
+        errdefer if (fc12_swiglu_bf16) |w| w.deinit();
+        const fc12_bf16: ?gpu.WeightBuf = if (fc12_swiglu_bf16 == null and fc1.out_dim == fc2.out_dim and fc1.in_dim == fc2.in_dim)
+            try eng.concatBf16Weights(&.{ fc1.w, fc2.w })
         else
             null;
         return .{
@@ -250,13 +250,13 @@ pub const TriMul = struct {
         errdefer p_out.deinit();
         const g_out = try eng.loadLinear(store, try std.fmt.bufPrint(&b, "{s}.g_out", .{prefix}), false, prefer_bf16);
         errdefer g_out.deinit();
-        const pg_in_bf16: ?gpu.WeightBuf = if (p_in.out_dim == g_in.out_dim and p_in.in_dim == g_in.in_dim and p_in.out_dim == 2 * p_in.in_dim)
-            try eng.concatBf16Weights(&.{ p_in.w, g_in.w })
-        else
-            null;
-        errdefer if (pg_in_bf16) |w| w.deinit();
         const pg_gate_q_bf16: ?gpu.WeightBuf = if (p_in.out_dim == g_in.out_dim and p_in.in_dim == g_in.in_dim and p_in.out_dim == 2 * p_in.in_dim)
             try eng.packTriGateBf16Weights(p_in.w, g_in.w, p_in.in_dim)
+        else
+            null;
+        errdefer if (pg_gate_q_bf16) |w| w.deinit();
+        const pg_in_bf16: ?gpu.WeightBuf = if (pg_gate_q_bf16 == null and p_in.out_dim == g_in.out_dim and p_in.in_dim == g_in.in_dim and p_in.out_dim == 2 * p_in.in_dim)
+            try eng.concatBf16Weights(&.{ p_in.w, g_in.w })
         else
             null;
         return .{

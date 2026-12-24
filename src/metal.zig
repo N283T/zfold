@@ -554,6 +554,29 @@ pub const Device = struct {
         return b;
     }
 
+    /// Wrap an existing page-aligned memory mapping as a zero-copy shared Metal buffer
+    /// (caller owns the underlying mapping and must munmap only after `Buffer.deinit()`).
+    pub fn bufferNoCopy(self: *Device, ptr: [*]align(std.heap.page_size_min) u8, len: usize, diag: *Diag) Error!Buffer {
+        if (comptime !enabled) return error.MetalUnavailable;
+        if (self.is_cpu or self.cuda_dev != null) return error.MetalUnavailable;
+        if (len == 0 or len > self.max_buffer) {
+            diag.set("no-copy buffer of {d} bytes exceeds maxBufferLength ({d})", .{ len, self.max_buffer });
+            return error.GpuOutOfMemory;
+        }
+        const obj = send(fn (Id, Sel, *anyopaque, usize, usize, ?*anyopaque) callconv(.c) ?Id)(
+            self.obj.?,
+            sel("newBufferWithBytesNoCopy:length:options:deallocator:"),
+            @ptrCast(ptr),
+            len,
+            0,
+            null,
+        ) orelse {
+            diag.set("newBufferWithBytesNoCopy failed for {d} bytes", .{len});
+            return error.GpuOutOfMemory;
+        };
+        return .{ .obj = obj, .ptr = ptr, .len = len, .base_off = 0, .is_sub = false };
+    }
+
     pub fn commandBuffer(self: *Device, diag: *Diag) Error!CommandBuffer {
         if (self.is_cpu) return .{ .obj = null };
         if (self.cuda_dev) |cdev| return .{ .obj = null, .cuda_dev = cdev };
