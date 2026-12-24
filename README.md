@@ -60,6 +60,11 @@ zig build test --summary all
   --sequence AEAGITGTWYNQLGSTFIVTAGADGALTGTYESAVGNAESRYVLTGRYDSAPATDGSGTALGWTVAWKNNYRNAHSATTWSGQYVGGAEARINTQWLLTSGTTEANAWKSTLVGHDTFTKVKPSAAS \
   --smiles "OC(=O)CCCC[C@@H]1SC[C@@H]2NC(=O)N[C@H]12" --affinity -o strep_biotin.cif
 
+# GPU-accelerated LoRA fine-tuning for SimpleFold2 (zero Python/PyTorch)
+./zig-out/bin/zfold finetune --model 155m --device auto --data target.cif.gz --steps 100 -o lora.safetensors
+# Optional: precompute frozen E1-600M + ESMC-6B embeddings once per structure
+./zig-out/bin/zfold finetune --model 155m --device auto --live-plm --data target.cif.gz --steps 100 -o lora.safetensors
+
 # Run a resident multi-model HTTP/1.1 server (eliminates load & page-wire latency on req #2+)
 ./zig-out/bin/zfold --serve-http 127.0.0.1:18765 --model openfold,esmfold2 --q8
 ```
@@ -81,8 +86,9 @@ Measured with `ReleaseFast` on **Apple M5 Ultra (96 GiB)** and **NVIDIA RTX 5080
 | **AlphaFold 3 Q4** (`1UBQ, r=1, 10s`) | M5 Ultra CPU (30 threads) + cache | **`2.46 s`** (load `8 ms`) | `222 MiB`, `1.53×` faster than pre-opt CPU (`3.77 s`) |
 | **Lumazine Synthase** (`I`, 60-mer) | M5 Ultra ESMFold2 `--q8` | **`33.91 s`** (`0.21 Å` fit) | 9,240 aa / 70,560 atoms, `0.0%` clash, `pLDDT 92.53` |
 | **Boltz-GenFree** (Strep × 8 ligands) | M5 Ultra `--genfree` (`recycles=0`) | **`0.32 s / lig`** | Zero diffusion; `1.68 s` 1× weight load |
+| **SimpleFold2 LoRA fine-tune** (`1LYZ`, 1000 atoms) | M5 Ultra `--device metal` (FP32 batched) | **`33.3 ms / step`** | `11.5×` faster than CPU (`381.6 ms/step`); `max\|dloss\|=8.0e-8`, `max\|dgnorm\|=0.0` |
 
-**Caveats:** Warm `WeightCache` trades extra disk (`178M–6.7G` per checkpoint) and a one-time cold build cost for fast loads; on Apple Silicon, `AGXAccelerator` shifts lazy `mmap` page-wiring into first inference (eliminated in `--serve`/`--serve-http`). On WSL2 CUDA, cold Q8/Q4 load time is still dominated by CPU quantization + synchronous `cuMemcpyHtoD` unless checkpoints are pre-quantized with `scripts/quantize_safetensors.py`. See [docs/benchmarks.md](docs/benchmarks.md) for all model-specific caveats.
+**Caveats:** Warm `WeightCache` trades extra disk (`178M–6.7G` per checkpoint) and a one-time cold build cost for fast loads; on Apple Silicon, `AGXAccelerator` shifts lazy `mmap` page-wiring into first inference (eliminated in `--serve`/`--serve-http`). On WSL2 CUDA, cold Q8/Q4 load time is still dominated by CPU quantization + synchronous `cuMemcpyHtoD` unless checkpoints are pre-quantized with `scripts/quantize_safetensors.py`. `zfold finetune` defaults to `--zero-plm` for fast smoke/CI runs (use `--live-plm` when `E1-600M`/`ESMC-6B` weights are cached; missing PLM weights fall back to `--zero-plm` with a warning). On M5 Ultra, `simplefold2_155m` LoRA fine-tuning currently plateaus around `31–34 ms/step` for `326–1000` atoms due to host-side Kabsch/AdamW and command-buffer sync overhead (`1CRN` `3.1×`, `1UBQ` `6.3×`, `1LYZ` `11.5×`); the CUDA fine-tuning backend is cross-compiled and shares the same FP32 kernels but has not yet been benchmarked on an NVIDIA GPU. See [docs/benchmarks.md](docs/benchmarks.md) for all model-specific caveats.
 
 ## Documentation
 

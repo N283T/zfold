@@ -689,3 +689,177 @@ extern "C" __global__ void gemm_q4_nt(const float *X, const u8 *W, const u16 *sc
 extern "C" __global__ void gemm_q4_nt_small(const float *X, const u8 *W, const u16 *scales, const float *bias, float *Y, GemmQParams p) {
     gemm_q_nt_16x32_cu<true>(X, W, scales, bias, Y, p);
 }
+
+// ============================================================================
+// FP32 Transpose GEMMs for autograd / LoRA backward (non-cuBLAS fallback)
+//   - gemm_f32_nn: C[M, N] = beta * C[M, N] + alpha * A[M, K] @ B[K, N] (+ bias[N])
+//   - gemm_f32_tn: C[M, N] = beta * C[M, N] + alpha * A[K, M]^T @ B[K, N]
+// ============================================================================
+
+extern "C" __global__ void gemm_f32_nn(
+    const float * __restrict__ A,
+    const float * __restrict__ B,
+    const float * __restrict__ bias,
+    float * __restrict__ C,
+    GemmAlphaParams p
+) {
+    constexpr u32 BM = 64u, BN = 64u, BK = 16u, PAD = 4u;
+    __shared__ float As[BK][BM + PAD];
+    __shared__ float Bs[BK][BN + PAD];
+
+    const u32 tid = threadIdx.x;
+    const u32 n0 = blockIdx.x * BN;
+    const u32 m0 = blockIdx.y * BM;
+    const u32 tm = (tid >> 4) * 8u;
+    const u32 tn = (tid & 15u) * 4u;
+
+    float acc[8][4];
+    #pragma unroll
+    for (u32 i = 0; i < 8; i++)
+        #pragma unroll
+        for (u32 j = 0; j < 4; j++)
+            acc[i][j] = 0.0f;
+
+    for (u32 k0 = 0; k0 < p.K; k0 += BK) {
+        #pragma unroll
+        for (u32 s = 0; s < 8; s++) {
+            const u32 idx = tid + s * 128u;
+            const u32 rm = idx >> 4;
+            const u32 rk = idx & 15u;
+            const u32 gm = m0 + rm;
+            const u32 gk = k0 + rk;
+            As[rk][rm] = (gm < p.M && gk < p.K) ? A[(u64)gm * p.K + gk] : 0.0f;
+        }
+        #pragma unroll
+        for (u32 s = 0; s < 8; s++) {
+            const u32 idx = tid + s * 128u;
+            const u32 rk = idx >> 6;
+            const u32 rn = idx & 63u;
+            const u32 gk = k0 + rk;
+            const u32 gn = n0 + rn;
+            Bs[rk][rn] = (gk < p.K && gn < p.N) ? B[(u64)gk * p.N + gn] : 0.0f;
+        }
+        __syncthreads();
+        #pragma unroll
+        for (u32 kk = 0; kk < BK; kk++) {
+            float bv[4];
+            #pragma unroll
+            for (u32 j = 0; j < 4; j++) bv[j] = Bs[kk][tn + j];
+            #pragma unroll
+            for (u32 i = 0; i < 8; i++) {
+                const float av = As[kk][tm + i];
+                #pragma unroll
+                for (u32 j = 0; j < 4; j++) acc[i][j] = fmaf(av, bv[j], acc[i][j]);
+            }
+        }
+        __syncthreads();
+    }
+
+    const bool add_bias = (p.flags & 1u) != 0u;
+    #pragma unroll
+    for (u32 i = 0; i < 8; i++) {
+        const u32 gm = m0 + tm + i;
+        if (gm >= p.M) continue;
+        #pragma unroll
+        for (u32 j = 0; j < 4; j++) {
+            const u32 gn = n0 + tn + j;
+            if (gn >= p.N) continue;
+            float v = p.alpha * acc[i][j];
+            if (add_bias) v += bias[gn];
+            const u64 out_i = (u64)gm * p.N + gn;
+            C[out_i] = (p.beta == 0.0f) ? v : (p.beta * C[out_i] + v);
+        }
+    }
+}
+
+extern "C" __global__ void gemm_f32_nn_small(
+    const float * __restrict__ A,
+    const float * __restrict__ B,
+    const float * __restrict__ bias,
+    float * __restrict__ C,
+    GemmAlphaParams p
+) {
+    gemm_f32_nn(A, B, bias, C, p);
+}
+
+extern "C" __global__ void gemm_f32_tn(
+    const float * __restrict__ A,
+    const float * __restrict__ B,
+    float * __restrict__ C,
+    GemmAlphaParams p
+) {
+    constexpr u32 BM = 64u, BN = 64u, BK = 16u, PAD = 4u;
+    __shared__ float As[BK][BM + PAD];
+    __shared__ float Bs[BK][BN + PAD];
+
+    const u32 tid = threadIdx.x;
+    const u32 n0 = blockIdx.x * BN;
+    const u32 m0 = blockIdx.y * BM;
+    const u32 tm = (tid >> 4) * 8u;
+    const u32 tn = (tid & 15u) * 4u;
+
+    float acc[8][4];
+    #pragma unroll
+    for (u32 i = 0; i < 8; i++)
+        #pragma unroll
+        for (u32 j = 0; j < 4; j++)
+            acc[i][j] = 0.0f;
+
+    for (u32 k0 = 0; k0 < p.K; k0 += BK) {
+        #pragma unroll
+        for (u32 s = 0; s < 8; s++) {
+            const u32 idx = tid + s * 128u;
+            const u32 rk = idx >> 6;
+            const u32 rm = idx & 63u;
+            const u32 gk = k0 + rk;
+            const u32 gm = m0 + rm;
+            As[rk][rm] = (gk < p.K && gm < p.M) ? A[(u64)gk * p.M + gm] : 0.0f;
+        }
+        #pragma unroll
+        for (u32 s = 0; s < 8; s++) {
+            const u32 idx = tid + s * 128u;
+            const u32 rk = idx >> 6;
+            const u32 rn = idx & 63u;
+            const u32 gk = k0 + rk;
+            const u32 gn = n0 + rn;
+            Bs[rk][rn] = (gk < p.K && gn < p.N) ? B[(u64)gk * p.N + gn] : 0.0f;
+        }
+        __syncthreads();
+        #pragma unroll
+        for (u32 kk = 0; kk < BK; kk++) {
+            float bv[4];
+            #pragma unroll
+            for (u32 j = 0; j < 4; j++) bv[j] = Bs[kk][tn + j];
+            #pragma unroll
+            for (u32 i = 0; i < 8; i++) {
+                const float av = As[kk][tm + i];
+                #pragma unroll
+                for (u32 j = 0; j < 4; j++) acc[i][j] = fmaf(av, bv[j], acc[i][j]);
+            }
+        }
+        __syncthreads();
+    }
+
+    #pragma unroll
+    for (u32 i = 0; i < 8; i++) {
+        const u32 gm = m0 + tm + i;
+        if (gm >= p.M) continue;
+        #pragma unroll
+        for (u32 j = 0; j < 4; j++) {
+            const u32 gn = n0 + tn + j;
+            if (gn >= p.N) continue;
+            const float v = p.alpha * acc[i][j];
+            const u64 out_i = (u64)gm * p.N + gn;
+            C[out_i] = (p.beta == 0.0f) ? v : (p.beta * C[out_i] + v);
+        }
+    }
+}
+
+extern "C" __global__ void gemm_f32_tn_small(
+    const float * __restrict__ A,
+    const float * __restrict__ B,
+    float * __restrict__ C,
+    GemmAlphaParams p
+) {
+    gemm_f32_tn(A, B, C, p);
+}

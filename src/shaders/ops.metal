@@ -342,6 +342,495 @@ kernel void gemm_bf16_nt_small(
 }
 
 // ============================================================================
+// 1a. FP32 Transpose GEMMs for autograd / LoRA backward:
+//     - gemm_f32_nn: C[M, N] = beta * C[M, N] + alpha * A[M, K] @ B[K, N] (+ bias[N])
+//     - gemm_f32_tn: C[M, N] = beta * C[M, N] + alpha * A[K, M]^T @ B[K, N]
+// ============================================================================
+
+struct GemmAlphaParams {
+    uint M, N, K;
+    uint flags; // bit 0: add bias[n] (NN only)
+    float alpha;
+    float beta;
+};
+
+kernel void gemm_f32_nn(
+    device const float *A [[buffer(0)]],
+    device const float *B [[buffer(1)]],
+    device const float *bias [[buffer(2)]],
+    device float *C [[buffer(3)]],
+    constant GemmAlphaParams &p [[buffer(4)]],
+    uint3 tg [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]]
+) {
+    constexpr uint BM = 64, BN = 64, BK = 32, LD_A = 36, LD_B = 68;
+    constexpr uint TM = 4, TN = 4;
+    threadgroup float As[BM * LD_A];
+    threadgroup float Bs[BK * LD_B];
+
+    const uint m0 = tg.y * BM;
+    const uint n0 = tg.x * BN;
+    const uint sm = (sg >> 1) * 32;
+    const uint sn = (sg & 1) * 32;
+    const uint lane = tid & 31;
+
+    simdgroup_float8x8 acc[TM][TN];
+    UNROLL for (uint i = 0; i < TM; i++)
+        UNROLL for (uint j = 0; j < TN; j++)
+            acc[i][j] = simdgroup_float8x8(0.0f);
+
+    const bool full_m = (m0 + BM <= p.M);
+    const bool full_n = (n0 + BN <= p.N);
+    const bool k_vec4 = ((p.K & 3u) == 0u);
+    const bool n_vec4 = ((p.N & 3u) == 0u);
+
+    for (uint k0 = 0; k0 < p.K; k0 += BK) {
+        const bool full_k = (k0 + BK <= p.K);
+        // Load A[m0..m0+64, k0..k0+32] -> As[rm, rk]
+        if (full_m && full_k && k_vec4) {
+            UNROLL for (uint s = 0; s < 4; s++) {
+                const uint vidx = tid + s * 128;
+                const uint rm = vidx >> 3;
+                const uint rk = (vidx & 7u) << 2;
+                const float4 av = *((device const float4 *)(A + (ulong)(m0 + rm) * p.K + (k0 + rk)));
+                threadgroup float *dst = As + rm * LD_A + rk;
+                dst[0] = av.x; dst[1] = av.y; dst[2] = av.z; dst[3] = av.w;
+            }
+        } else {
+            UNROLL for (uint s = 0; s < 4; s++) {
+                const uint vidx = tid + s * 128;
+                const uint rm = vidx >> 3;
+                const uint rk = (vidx & 7u) << 2;
+                const uint gm = m0 + rm;
+                threadgroup float *dst = As + rm * LD_A + rk;
+                UNROLL for (uint c = 0; c < 4; c++) {
+                    const uint gk = k0 + rk + c;
+                    dst[c] = (gm < p.M && gk < p.K) ? A[(ulong)gm * p.K + gk] : 0.0f;
+                }
+            }
+        }
+        // Load B[k0..k0+32, n0..n0+64] -> Bs[rk, rn] (coalesced along N)
+        if (full_k && full_n && n_vec4) {
+            UNROLL for (uint s = 0; s < 4; s++) {
+                const uint vidx = tid + s * 128;
+                const uint rk = vidx >> 4;
+                const uint rn = (vidx & 15u) << 2;
+                const float4 bv = *((device const float4 *)(B + (ulong)(k0 + rk) * p.N + (n0 + rn)));
+                threadgroup float *dst = Bs + rk * LD_B + rn;
+                dst[0] = bv.x; dst[1] = bv.y; dst[2] = bv.z; dst[3] = bv.w;
+            }
+        } else {
+            UNROLL for (uint s = 0; s < 4; s++) {
+                const uint vidx = tid + s * 128;
+                const uint rk = vidx >> 4;
+                const uint rn = (vidx & 15u) << 2;
+                const uint gk = k0 + rk;
+                threadgroup float *dst = Bs + rk * LD_B + rn;
+                UNROLL for (uint c = 0; c < 4; c++) {
+                    const uint gn = n0 + rn + c;
+                    dst[c] = (gk < p.K && gn < p.N) ? B[(ulong)gk * p.N + gn] : 0.0f;
+                }
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        UNROLL for (uint kk = 0; kk < BK; kk += 8) {
+            simdgroup_float8x8 a[TM], b[TN];
+            UNROLL for (uint i = 0; i < TM; i++)
+                simdgroup_load(a[i], As + (sm + i * 8) * LD_A + kk, LD_A);
+            UNROLL for (uint j = 0; j < TN; j++)
+                simdgroup_load(b[j], Bs + kk * LD_B + (sn + j * 8), LD_B);
+            UNROLL for (uint i = 0; i < TM; i++)
+                UNROLL for (uint j = 0; j < TN; j++)
+                    simdgroup_multiply_accumulate(acc[i][j], a[i], b[j], acc[i][j]);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    if (full_m && full_n && p.flags == 0u && p.alpha == 1.0f && p.beta == 0.0f) {
+        UNROLL for (uint i = 0; i < TM; i++)
+            UNROLL for (uint j = 0; j < TN; j++)
+                simdgroup_store(acc[i][j], C + (ulong)(m0 + sm + i * 8) * p.N + (n0 + sn + j * 8), p.N);
+        return;
+    }
+
+    threadgroup float *st = As + sg * 64;
+    UNROLL for (uint i = 0; i < TM; i++) {
+        UNROLL for (uint j = 0; j < TN; j++) {
+            simdgroup_store(acc[i][j], st, 8);
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+            for (uint q = lane; q < 64; q += 32) {
+                const uint m = m0 + sm + i * 8 + (q >> 3);
+                const uint n = n0 + sn + j * 8 + (q & 7u);
+                if (m < p.M && n < p.N) {
+                    float v = p.alpha * st[q];
+                    if (p.flags & 1u) v += bias[n];
+                    const ulong idx = (ulong)m * p.N + n;
+                    C[idx] = (p.beta == 0.0f) ? v : (p.beta * C[idx] + v);
+                }
+            }
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+}
+
+kernel void gemm_f32_nn_small(
+    device const float *A [[buffer(0)]],
+    device const float *B [[buffer(1)]],
+    device const float *bias [[buffer(2)]],
+    device float *C [[buffer(3)]],
+    constant GemmAlphaParams &p [[buffer(4)]],
+    uint3 tg [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]]
+) {
+    constexpr uint BM = 16, BN = 32, BK = 32, LD_A = 36, LD_B = 36;
+    constexpr uint TM = 2, TN = 2;
+    threadgroup float As[BM * LD_A];
+    threadgroup float Bs[BK * LD_B];
+
+    const uint m0 = tg.y * BM;
+    const uint n0 = tg.x * BN;
+    const uint sn = sg * 16;
+    const uint lane = tid & 31;
+
+    simdgroup_float8x8 acc[TM][TN];
+    UNROLL for (uint i = 0; i < TM; i++)
+        UNROLL for (uint j = 0; j < TN; j++)
+            acc[i][j] = simdgroup_float8x8(0.0f);
+
+    const bool full_m = (m0 + BM <= p.M);
+    const bool full_n = (n0 + BN <= p.N);
+    const bool k_vec4 = ((p.K & 3u) == 0u);
+    const bool n_vec4 = ((p.N & 3u) == 0u);
+
+    for (uint k0 = 0; k0 < p.K; k0 += BK) {
+        const bool full_k = (k0 + BK <= p.K);
+        if (full_m && full_k && k_vec4) {
+            UNROLL for (uint s = 0; s < 2; s++) {
+                const uint vidx = tid + s * 64;
+                const uint rm = vidx >> 3;
+                const uint rk = (vidx & 7u) << 2;
+                const float4 av = *((device const float4 *)(A + (ulong)(m0 + rm) * p.K + (k0 + rk)));
+                threadgroup float *dst = As + rm * LD_A + rk;
+                dst[0] = av.x; dst[1] = av.y; dst[2] = av.z; dst[3] = av.w;
+            }
+        } else {
+            UNROLL for (uint s = 0; s < 2; s++) {
+                const uint vidx = tid + s * 64;
+                const uint rm = vidx >> 3;
+                const uint rk = (vidx & 7u) << 2;
+                const uint gm = m0 + rm;
+                threadgroup float *dst = As + rm * LD_A + rk;
+                UNROLL for (uint c = 0; c < 4; c++) {
+                    const uint gk = k0 + rk + c;
+                    dst[c] = (gm < p.M && gk < p.K) ? A[(ulong)gm * p.K + gk] : 0.0f;
+                }
+            }
+        }
+        if (full_k && full_n && n_vec4) {
+            UNROLL for (uint s = 0; s < 4; s++) {
+                const uint vidx = tid + s * 64;
+                const uint rk = vidx >> 3;
+                const uint rn = (vidx & 7u) << 2;
+                const float4 bv = *((device const float4 *)(B + (ulong)(k0 + rk) * p.N + (n0 + rn)));
+                threadgroup float *dst = Bs + rk * LD_B + rn;
+                dst[0] = bv.x; dst[1] = bv.y; dst[2] = bv.z; dst[3] = bv.w;
+            }
+        } else {
+            UNROLL for (uint s = 0; s < 4; s++) {
+                const uint vidx = tid + s * 64;
+                const uint rk = vidx >> 3;
+                const uint rn = (vidx & 7u) << 2;
+                const uint gk = k0 + rk;
+                threadgroup float *dst = Bs + rk * LD_B + rn;
+                UNROLL for (uint c = 0; c < 4; c++) {
+                    const uint gn = n0 + rn + c;
+                    dst[c] = (gk < p.K && gn < p.N) ? B[(ulong)gk * p.N + gn] : 0.0f;
+                }
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        UNROLL for (uint kk = 0; kk < BK; kk += 8) {
+            simdgroup_float8x8 a[TM], b[TN];
+            UNROLL for (uint i = 0; i < TM; i++)
+                simdgroup_load(a[i], As + (i * 8) * LD_A + kk, LD_A);
+            UNROLL for (uint j = 0; j < TN; j++)
+                simdgroup_load(b[j], Bs + kk * LD_B + (sn + j * 8), LD_B);
+            UNROLL for (uint i = 0; i < TM; i++)
+                UNROLL for (uint j = 0; j < TN; j++)
+                    simdgroup_multiply_accumulate(acc[i][j], a[i], b[j], acc[i][j]);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    if (full_m && full_n && p.flags == 0u && p.alpha == 1.0f && p.beta == 0.0f) {
+        UNROLL for (uint i = 0; i < TM; i++)
+            UNROLL for (uint j = 0; j < TN; j++)
+                simdgroup_store(acc[i][j], C + (ulong)(m0 + i * 8) * p.N + (n0 + sn + j * 8), p.N);
+        return;
+    }
+
+    threadgroup float *st = As + sg * 64;
+    UNROLL for (uint i = 0; i < TM; i++) {
+        UNROLL for (uint j = 0; j < TN; j++) {
+            simdgroup_store(acc[i][j], st, 8);
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+            for (uint q = lane; q < 64; q += 32) {
+                const uint m = m0 + i * 8 + (q >> 3);
+                const uint n = n0 + sn + j * 8 + (q & 7u);
+                if (m < p.M && n < p.N) {
+                    float v = p.alpha * st[q];
+                    if (p.flags & 1u) v += bias[n];
+                    const ulong idx = (ulong)m * p.N + n;
+                    C[idx] = (p.beta == 0.0f) ? v : (p.beta * C[idx] + v);
+                }
+            }
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+}
+
+kernel void gemm_f32_tn(
+    device const float *A [[buffer(0)]],
+    device const float *B [[buffer(1)]],
+    device float *C [[buffer(2)]],
+    constant GemmAlphaParams &p [[buffer(3)]],
+    uint3 tg [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]]
+) {
+    constexpr uint BM = 64, BN = 64, BK = 32, LD_A = 68, LD_B = 68;
+    constexpr uint TM = 4, TN = 4;
+    threadgroup float As[BK * LD_A];
+    threadgroup float Bs[BK * LD_B];
+
+    const uint m0 = tg.y * BM;
+    const uint n0 = tg.x * BN;
+    const uint sm = (sg >> 1) * 32;
+    const uint sn = (sg & 1) * 32;
+    const uint lane = tid & 31;
+
+    simdgroup_float8x8 acc[TM][TN];
+    UNROLL for (uint i = 0; i < TM; i++)
+        UNROLL for (uint j = 0; j < TN; j++)
+            acc[i][j] = simdgroup_float8x8(0.0f);
+
+    const bool full_m = (m0 + BM <= p.M);
+    const bool full_n = (n0 + BN <= p.N);
+    const bool m_vec4 = ((p.M & 3u) == 0u);
+    const bool n_vec4 = ((p.N & 3u) == 0u);
+
+    for (uint k0 = 0; k0 < p.K; k0 += BK) {
+        const bool full_k = (k0 + BK <= p.K);
+        // Load A[k0..k0+32, m0..m0+64] -> As[rk, rm] (coalesced along M)
+        if (full_k && full_m && m_vec4) {
+            UNROLL for (uint s = 0; s < 4; s++) {
+                const uint vidx = tid + s * 128;
+                const uint rk = vidx >> 4;
+                const uint rm = (vidx & 15u) << 2;
+                const float4 av = *((device const float4 *)(A + (ulong)(k0 + rk) * p.M + (m0 + rm)));
+                threadgroup float *dst = As + rk * LD_A + rm;
+                dst[0] = av.x; dst[1] = av.y; dst[2] = av.z; dst[3] = av.w;
+            }
+        } else {
+            UNROLL for (uint s = 0; s < 4; s++) {
+                const uint vidx = tid + s * 128;
+                const uint rk = vidx >> 4;
+                const uint rm = (vidx & 15u) << 2;
+                const uint gk = k0 + rk;
+                threadgroup float *dst = As + rk * LD_A + rm;
+                UNROLL for (uint c = 0; c < 4; c++) {
+                    const uint gm = m0 + rm + c;
+                    dst[c] = (gk < p.K && gm < p.M) ? A[(ulong)gk * p.M + gm] : 0.0f;
+                }
+            }
+        }
+        // Load B[k0..k0+32, n0..n0+64] -> Bs[rk, rn] (coalesced along N)
+        if (full_k && full_n && n_vec4) {
+            UNROLL for (uint s = 0; s < 4; s++) {
+                const uint vidx = tid + s * 128;
+                const uint rk = vidx >> 4;
+                const uint rn = (vidx & 15u) << 2;
+                const float4 bv = *((device const float4 *)(B + (ulong)(k0 + rk) * p.N + (n0 + rn)));
+                threadgroup float *dst = Bs + rk * LD_B + rn;
+                dst[0] = bv.x; dst[1] = bv.y; dst[2] = bv.z; dst[3] = bv.w;
+            }
+        } else {
+            UNROLL for (uint s = 0; s < 4; s++) {
+                const uint vidx = tid + s * 128;
+                const uint rk = vidx >> 4;
+                const uint rn = (vidx & 15u) << 2;
+                const uint gk = k0 + rk;
+                threadgroup float *dst = Bs + rk * LD_B + rn;
+                UNROLL for (uint c = 0; c < 4; c++) {
+                    const uint gn = n0 + rn + c;
+                    dst[c] = (gk < p.K && gn < p.N) ? B[(ulong)gk * p.N + gn] : 0.0f;
+                }
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        UNROLL for (uint kk = 0; kk < BK; kk += 8) {
+            simdgroup_float8x8 a[TM], b[TN];
+            UNROLL for (uint i = 0; i < TM; i++)
+                simdgroup_load(a[i], As + kk * LD_A + (sm + i * 8), LD_A, ulong2(0, 0), true);
+            UNROLL for (uint j = 0; j < TN; j++)
+                simdgroup_load(b[j], Bs + kk * LD_B + (sn + j * 8), LD_B);
+            UNROLL for (uint i = 0; i < TM; i++)
+                UNROLL for (uint j = 0; j < TN; j++)
+                    simdgroup_multiply_accumulate(acc[i][j], a[i], b[j], acc[i][j]);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    if (full_m && full_n && p.alpha == 1.0f && p.beta == 0.0f) {
+        UNROLL for (uint i = 0; i < TM; i++)
+            UNROLL for (uint j = 0; j < TN; j++)
+                simdgroup_store(acc[i][j], C + (ulong)(m0 + sm + i * 8) * p.N + (n0 + sn + j * 8), p.N);
+        return;
+    }
+
+    threadgroup float *st = As + sg * 64;
+    UNROLL for (uint i = 0; i < TM; i++) {
+        UNROLL for (uint j = 0; j < TN; j++) {
+            simdgroup_store(acc[i][j], st, 8);
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+            for (uint q = lane; q < 64; q += 32) {
+                const uint m = m0 + sm + i * 8 + (q >> 3);
+                const uint n = n0 + sn + j * 8 + (q & 7u);
+                if (m < p.M && n < p.N) {
+                    const float v = p.alpha * st[q];
+                    const ulong idx = (ulong)m * p.N + n;
+                    C[idx] = (p.beta == 0.0f) ? v : (p.beta * C[idx] + v);
+                }
+            }
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+}
+
+kernel void gemm_f32_tn_small(
+    device const float *A [[buffer(0)]],
+    device const float *B [[buffer(1)]],
+    device float *C [[buffer(2)]],
+    constant GemmAlphaParams &p [[buffer(3)]],
+    uint3 tg [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]]
+) {
+    constexpr uint BM = 16, BN = 32, BK = 32, LD_A = 20, LD_B = 36;
+    constexpr uint TM = 2, TN = 2;
+    threadgroup float As[BK * LD_A];
+    threadgroup float Bs[BK * LD_B];
+
+    const uint m0 = tg.y * BM;
+    const uint n0 = tg.x * BN;
+    const uint sn = sg * 16;
+    const uint lane = tid & 31;
+
+    simdgroup_float8x8 acc[TM][TN];
+    UNROLL for (uint i = 0; i < TM; i++)
+        UNROLL for (uint j = 0; j < TN; j++)
+            acc[i][j] = simdgroup_float8x8(0.0f);
+
+    const bool full_m = (m0 + BM <= p.M);
+    const bool full_n = (n0 + BN <= p.N);
+    const bool m_vec4 = ((p.M & 3u) == 0u);
+    const bool n_vec4 = ((p.N & 3u) == 0u);
+
+    for (uint k0 = 0; k0 < p.K; k0 += BK) {
+        const bool full_k = (k0 + BK <= p.K);
+        // Load A[k0..k0+32, m0..m0+16] -> 128 vec4s, 64 threads -> 2 vec4s/thread
+        if (full_k && full_m && m_vec4) {
+            UNROLL for (uint s = 0; s < 2; s++) {
+                const uint vidx = tid + s * 64;
+                const uint rk = vidx >> 2;
+                const uint rm = (vidx & 3u) << 2;
+                const float4 av = *((device const float4 *)(A + (ulong)(k0 + rk) * p.M + (m0 + rm)));
+                threadgroup float *dst = As + rk * LD_A + rm;
+                dst[0] = av.x; dst[1] = av.y; dst[2] = av.z; dst[3] = av.w;
+            }
+        } else {
+            UNROLL for (uint s = 0; s < 2; s++) {
+                const uint vidx = tid + s * 64;
+                const uint rk = vidx >> 2;
+                const uint rm = (vidx & 3u) << 2;
+                const uint gk = k0 + rk;
+                threadgroup float *dst = As + rk * LD_A + rm;
+                UNROLL for (uint c = 0; c < 4; c++) {
+                    const uint gm = m0 + rm + c;
+                    dst[c] = (gk < p.K && gm < p.M) ? A[(ulong)gk * p.M + gm] : 0.0f;
+                }
+            }
+        }
+        // Load B[k0..k0+32, n0..n0+32] -> 256 vec4s, 64 threads -> 4 vec4s/thread
+        if (full_k && full_n && n_vec4) {
+            UNROLL for (uint s = 0; s < 4; s++) {
+                const uint vidx = tid + s * 64;
+                const uint rk = vidx >> 3;
+                const uint rn = (vidx & 7u) << 2;
+                const float4 bv = *((device const float4 *)(B + (ulong)(k0 + rk) * p.N + (n0 + rn)));
+                threadgroup float *dst = Bs + rk * LD_B + rn;
+                dst[0] = bv.x; dst[1] = bv.y; dst[2] = bv.z; dst[3] = bv.w;
+            }
+        } else {
+            UNROLL for (uint s = 0; s < 4; s++) {
+                const uint vidx = tid + s * 64;
+                const uint rk = vidx >> 3;
+                const uint rn = (vidx & 7u) << 2;
+                const uint gk = k0 + rk;
+                threadgroup float *dst = Bs + rk * LD_B + rn;
+                UNROLL for (uint c = 0; c < 4; c++) {
+                    const uint gn = n0 + rn + c;
+                    dst[c] = (gk < p.K && gn < p.N) ? B[(ulong)gk * p.N + gn] : 0.0f;
+                }
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        UNROLL for (uint kk = 0; kk < BK; kk += 8) {
+            simdgroup_float8x8 a[TM], b[TN];
+            UNROLL for (uint i = 0; i < TM; i++)
+                simdgroup_load(a[i], As + kk * LD_A + (i * 8), LD_A, ulong2(0, 0), true);
+            UNROLL for (uint j = 0; j < TN; j++)
+                simdgroup_load(b[j], Bs + kk * LD_B + (sn + j * 8), LD_B);
+            UNROLL for (uint i = 0; i < TM; i++)
+                UNROLL for (uint j = 0; j < TN; j++)
+                    simdgroup_multiply_accumulate(acc[i][j], a[i], b[j], acc[i][j]);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    if (full_m && full_n && p.alpha == 1.0f && p.beta == 0.0f) {
+        UNROLL for (uint i = 0; i < TM; i++)
+            UNROLL for (uint j = 0; j < TN; j++)
+                simdgroup_store(acc[i][j], C + (ulong)(m0 + i * 8) * p.N + (n0 + sn + j * 8), p.N);
+        return;
+    }
+
+    threadgroup float *st = As + sg * 64;
+    UNROLL for (uint i = 0; i < TM; i++) {
+        UNROLL for (uint j = 0; j < TN; j++) {
+            simdgroup_store(acc[i][j], st, 8);
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+            for (uint q = lane; q < 64; q += 32) {
+                const uint m = m0 + i * 8 + (q >> 3);
+                const uint n = n0 + sn + j * 8 + (q & 7u);
+                if (m < p.M && n < p.N) {
+                    const float v = p.alpha * st[q];
+                    const ulong idx = (ulong)m * p.N + n;
+                    C[idx] = (p.beta == 0.0f) ? v : (p.beta * C[idx] + v);
+                }
+            }
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+}
+
+// ============================================================================
 // 1b. Fused On-the-Fly Dequantizing GEMM (Q8 symmetric & Q4 affine, G=32 or per-row)
 //     Stages weights directly from 1 byte (Q8) / 0.5 byte (Q4) into bfloat SMEM
 //     and executes native hardware simdgroup_bfloat8x8 MMA -> FP32 accumulators.
@@ -6067,4 +6556,520 @@ kernel void boltz2_conf_pair_reduce(
         const float num = simd_sum((b0 < 20u) ? e0 : 0.0f);
         if (lane == 0u) probc_out[p_idx] = (sum_e > 0.0f) ? (num / sum_e) : 0.0f;
     }
+}
+
+// ============================================================================
+// LoRA Fine-Tuning FP32 Forward/Backward Kernels (O(H*L) LSE attention,
+// zero-atomics deterministic backward, IEEE FP32).
+// ============================================================================
+
+struct SdpaTrainParams {
+    uint L, H, D;
+    uint n_queries, n_keys;
+    float scale;
+};
+
+struct RmsNormBwdParams {
+    uint rows, dim;
+    float eps;
+    uint flags; // bit 0: eps_outside_sqrt, bit 1: dx_accum
+};
+
+struct ModBwdParams {
+    uint rows, dim;
+    float eps;
+    uint scale_off;
+    uint dx_accum;
+};
+
+struct ScatterRangeParams {
+    uint n_tokens, dim;
+};
+
+inline void train_win_bounds(uint li, uint L, uint n_queries, uint n_keys, thread uint &lo, thread uint &hi) {
+    if (n_queries == 0u) {
+        lo = 0u;
+        hi = L;
+        return;
+    }
+    const int nq = int(n_queries);
+    const int nk = int(n_keys);
+    const int block_start = (int(li) / nq) * nq;
+    const int off_lo = (nk - nq) / 2;
+    const int off_hi = (nq + nk) / 2;
+    lo = uint(max(0, block_start - off_lo));
+    hi = uint(min(int(L), block_start + off_hi));
+}
+
+kernel void sdpa_train_fwd(
+    device const float *Q [[buffer(0)]],
+    device const float *K [[buffer(1)]],
+    device const float *V [[buffer(2)]],
+    device float *O [[buffer(3)]],
+    device float *lse [[buffer(4)]],
+    constant SdpaTrainParams &p [[buffer(5)]],
+    uint2 tg [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    const uint qi = tg.x;
+    const uint hi = tg.y;
+    if (qi >= p.L || hi >= p.H) return;
+    uint lo, hi_b;
+    train_win_bounds(qi, p.L, p.n_queries, p.n_keys, lo, hi_b);
+
+    const ulong q_off = ((ulong)qi * p.H + hi) * p.D;
+    device const float *q_ptr = Q + q_off;
+
+    // 1-pass online softmax (supports D <= 256 in registers, 8 floats/lane max)
+    float q_reg[8];
+    float o_acc[8];
+    uint c = 0u;
+    for (uint d = lane; d < p.D; d += 32u, c++) {
+        q_reg[c] = q_ptr[d];
+        o_acc[c] = 0.0f;
+    }
+
+    float m_max = -INFINITY;
+    float s_sum = 0.0f;
+    for (uint kj = lo; kj < hi_b; kj++) {
+        const ulong kv_off = ((ulong)kj * p.H + hi) * p.D;
+        float dot = 0.0f;
+        uint ci = 0u;
+        for (uint d = lane; d < p.D; d += 32u, ci++) {
+            dot += q_reg[ci] * K[kv_off + d];
+        }
+        const float score = simd_sum(dot) * p.scale;
+        const float m_new = max(m_max, score);
+        const float alpha = (m_max == -INFINITY) ? 0.0f : exp(m_max - m_new);
+        const float p_v = exp(score - m_new);
+        s_sum = s_sum * alpha + p_v;
+        m_max = m_new;
+        ci = 0u;
+        for (uint d = lane; d < p.D; d += 32u, ci++) {
+            o_acc[ci] = o_acc[ci] * alpha + p_v * V[kv_off + d];
+        }
+    }
+    const float inv_s = (s_sum > 0.0f) ? (1.0f / s_sum) : 0.0f;
+    device float *o_ptr = O + q_off;
+    uint ci = 0u;
+    for (uint d = lane; d < p.D; d += 32u, ci++) {
+        o_ptr[d] = o_acc[ci] * inv_s;
+    }
+    if (lane == 0u) {
+        lse[(ulong)hi * p.L + qi] = (s_sum > 0.0f) ? (m_max + log(s_sum)) : -INFINITY;
+    }
+}
+
+kernel void sdpa_train_bwd_q(
+    device const float *Q [[buffer(0)]],
+    device const float *K [[buffer(1)]],
+    device const float *V [[buffer(2)]],
+    device const float *O [[buffer(3)]],
+    device const float *dO [[buffer(4)]],
+    device const float *lse [[buffer(5)]],
+    device float *dQ [[buffer(6)]],
+    device float *delta [[buffer(7)]],
+    constant SdpaTrainParams &p [[buffer(8)]],
+    uint2 tg [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    const uint qi = tg.x;
+    const uint hi = tg.y;
+    if (qi >= p.L || hi >= p.H) return;
+    uint lo, hi_b;
+    train_win_bounds(qi, p.L, p.n_queries, p.n_keys, lo, hi_b);
+
+    const ulong q_off = ((ulong)qi * p.H + hi) * p.D;
+    float q_reg[8], do_reg[8], dq_acc[8];
+    float d_dot = 0.0f;
+    uint c = 0u;
+    for (uint d = lane; d < p.D; d += 32u, c++) {
+        q_reg[c] = Q[q_off + d];
+        const float dov = dO[q_off + d];
+        do_reg[c] = dov;
+        dq_acc[c] = 0.0f;
+        d_dot += dov * O[q_off + d];
+    }
+    const float del = simd_sum(d_dot);
+    if (lane == 0u) delta[(ulong)hi * p.L + qi] = del;
+    const float lse_q = lse[(ulong)hi * p.L + qi];
+
+    for (uint kj = lo; kj < hi_b; kj++) {
+        const ulong kv_off = ((ulong)kj * p.H + hi) * p.D;
+        float qk = 0.0f;
+        float dp = 0.0f;
+        uint ci = 0u;
+        for (uint d = lane; d < p.D; d += 32u, ci++) {
+            qk += q_reg[ci] * K[kv_off + d];
+            dp += do_reg[ci] * V[kv_off + d];
+        }
+        const float score = simd_sum(qk) * p.scale;
+        const float dp_s = simd_sum(dp);
+        const float p_ij = exp(score - lse_q);
+        const float ds = p.scale * p_ij * (dp_s - del);
+        ci = 0u;
+        for (uint d = lane; d < p.D; d += 32u, ci++) {
+            dq_acc[ci] += ds * K[kv_off + d];
+        }
+    }
+    uint ci = 0u;
+    for (uint d = lane; d < p.D; d += 32u, ci++) {
+        dQ[q_off + d] = dq_acc[ci];
+    }
+}
+
+kernel void sdpa_train_bwd_kv(
+    device const float *Q [[buffer(0)]],
+    device const float *K [[buffer(1)]],
+    device const float *V [[buffer(2)]],
+    device const float *dO [[buffer(3)]],
+    device const float *lse [[buffer(4)]],
+    device const float *delta [[buffer(5)]],
+    device float *dK [[buffer(6)]],
+    device float *dV [[buffer(7)]],
+    constant SdpaTrainParams &p [[buffer(8)]],
+    uint2 tg [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    const uint kj = tg.x;
+    const uint hi = tg.y;
+    if (kj >= p.L || hi >= p.H) return;
+
+    uint q_lo = 0u;
+    uint q_hi = p.L;
+    if (p.n_queries > 0u) {
+        const int nq = int(p.n_queries);
+        const int nk = int(p.n_keys);
+        const int off_lo = (nk - nq) / 2;
+        const int off_hi = (nq + nk) / 2;
+        q_lo = uint(max(0, int(kj) - off_hi));
+        q_hi = uint(min(int(p.L), int(kj) + off_lo + nq));
+    }
+
+    const ulong kv_off = ((ulong)kj * p.H + hi) * p.D;
+    float k_reg[8], v_reg[8], dk_acc[8], dv_acc[8];
+    uint c = 0u;
+    for (uint d = lane; d < p.D; d += 32u, c++) {
+        k_reg[c] = K[kv_off + d];
+        v_reg[c] = V[kv_off + d];
+        dk_acc[c] = 0.0f;
+        dv_acc[c] = 0.0f;
+    }
+
+    for (uint qi = q_lo; qi < q_hi; qi++) {
+        if (p.n_queries > 0u) {
+            uint wlo, whi;
+            train_win_bounds(qi, p.L, p.n_queries, p.n_keys, wlo, whi);
+            if (kj < wlo || kj >= whi) continue;
+        }
+        const ulong q_off = ((ulong)qi * p.H + hi) * p.D;
+        float qk = 0.0f;
+        float dp = 0.0f;
+        uint ci = 0u;
+        for (uint d = lane; d < p.D; d += 32u, ci++) {
+            qk += Q[q_off + d] * k_reg[ci];
+            dp += dO[q_off + d] * v_reg[ci];
+        }
+        const float score = simd_sum(qk) * p.scale;
+        const float dp_s = simd_sum(dp);
+        const float lse_q = lse[(ulong)hi * p.L + qi];
+        const float del_q = delta[(ulong)hi * p.L + qi];
+        const float p_ij = exp(score - lse_q);
+        const float ds = p.scale * p_ij * (dp_s - del_q);
+        ci = 0u;
+        for (uint d = lane; d < p.D; d += 32u, ci++) {
+            dk_acc[ci] += ds * Q[q_off + d];
+            dv_acc[ci] += p_ij * dO[q_off + d];
+        }
+    }
+    uint ci = 0u;
+    for (uint d = lane; d < p.D; d += 32u, ci++) {
+        dK[kv_off + d] = dk_acc[ci];
+        dV[kv_off + d] = dv_acc[ci];
+    }
+}
+
+kernel void rms_norm_bwd_dx(
+    device const float *X [[buffer(0)]],
+    device const float *W [[buffer(1)]],
+    device const float *dY [[buffer(2)]],
+    device float *dX [[buffer(3)]],
+    constant RmsNormBwdParams &p [[buffer(4)]],
+    uint row [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    if (row >= p.rows) return;
+    const ulong off = (ulong)row * p.dim;
+    const bool eps_out = (p.flags & 1u) != 0u;
+    const bool accum = (p.flags & 2u) != 0u;
+    float sq = 0.0f;
+    float dot = 0.0f;
+    for (uint j = lane; j < p.dim; j += 32u) {
+        const float xv = X[off + j];
+        sq += xv * xv;
+        dot += dY[off + j] * W[j] * xv;
+    }
+    sq = simd_sum(sq);
+    dot = simd_sum(dot);
+    const float inv_d = 1.0f / float(p.dim);
+    const float ms = sq * inv_d;
+    const float rms_raw = sqrt(ms);
+    const float denom = eps_out ? (rms_raw + p.eps) : sqrt(ms + p.eps);
+    const float inv_r = 1.0f / denom;
+    const float coef = eps_out
+        ? ((rms_raw > 0.0f) ? (dot * inv_d * inv_r / (denom * rms_raw)) : 0.0f)
+        : (dot * inv_d * inv_r * inv_r * inv_r);
+    for (uint j = lane; j < p.dim; j += 32u) {
+        const float gv = dY[off + j] * W[j] * inv_r - X[off + j] * coef;
+        dX[off + j] = accum ? (dX[off + j] + gv) : gv;
+    }
+}
+
+kernel void rope_nd_bwd(
+    device float *dX [[buffer(0)]],
+    device const float *cos_tab [[buffer(1)]],
+    device const float *sin_tab [[buffer(2)]],
+    constant RopeNDParams &p [[buffer(3)]],
+    uint3 gid [[thread_position_in_grid]]
+) {
+    const uint half_d = p.D >> 1;
+    const uint pair = gid.x;
+    const uint hi = gid.y;
+    const uint li = gid.z;
+    if (pair >= half_d || hi >= p.H || li >= p.L) return;
+    const ulong off = ((ulong)li * p.H + hi) * p.D + pair * 2u;
+    const float dy0 = dX[off];
+    const float dy1 = dX[off + 1u];
+    const float c = cos_tab[(ulong)li * half_d + pair];
+    const float s = sin_tab[(ulong)li * half_d + pair];
+    dX[off] = dy0 * c + dy1 * s;
+    dX[off + 1u] = -dy0 * s + dy1 * c;
+}
+
+kernel void pack_dqkv(
+    device const float *dQ [[buffer(0)]],
+    device const float *dK [[buffer(1)]],
+    device const float *dV [[buffer(2)]],
+    device float *dQKV [[buffer(3)]],
+    constant SplitQkvParams &p [[buffer(4)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    const uint c = gid.x;
+    const uint li = gid.y;
+    if (c >= p.C || li >= p.L) return;
+    const ulong src = (ulong)li * p.C + c;
+    const ulong dst = (ulong)li * (3u * p.C) + c;
+    dQKV[dst] = dQ[src];
+    dQKV[dst + p.C] = dK[src];
+    dQKV[dst + 2u * p.C] = dV[src];
+}
+
+kernel void silu_mul_bwd(
+    device const float *u [[buffer(0)]],
+    device const float *v [[buffer(1)]],
+    device const float *dz [[buffer(2)]],
+    device float *du [[buffer(3)]],
+    device float *dv [[buffer(4)]],
+    constant uint &n [[buffer(5)]],
+    uint i [[thread_position_in_grid]]
+) {
+    if (i >= n) return;
+    const float xv = u[i];
+    const float s = 1.0f / (1.0f + exp(-xv));
+    const float dzv = dz[i];
+    dv[i] = dzv * (xv * s);
+    du[i] = dzv * v[i] * s * (1.0f + xv * (1.0f - s));
+}
+
+kernel void gated_add_bwd_mul(
+    device const float *dy [[buffer(0)]],
+    device const float *mod6 [[buffer(1)]],
+    device float *dproj [[buffer(2)]],
+    constant GateParams &p [[buffer(3)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    const uint c = gid.x;
+    const uint r = gid.y;
+    if (c >= p.dim || r >= p.rows) return;
+    const ulong idx = (ulong)r * p.dim + c;
+    dproj[idx] = dy[idx] * mod6[p.gate_off + c];
+}
+
+kernel void modulate_ln_bwd_dx(
+    device const float *X [[buffer(0)]],
+    device const float *mod6 [[buffer(1)]],
+    device const float *dY [[buffer(2)]],
+    device float *dX [[buffer(3)]],
+    constant ModBwdParams &p [[buffer(4)]],
+    uint row [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint tg_size [[threads_per_threadgroup]]
+) {
+    if (row >= p.rows) return;
+    threadgroup float red[32];
+    const ulong off = (ulong)row * p.dim;
+    const float inv_d = 1.0f / float(p.dim);
+    const uint lane = tid & 31u;
+    const uint sg = tid >> 5;
+    const uint n_sg = (tg_size + 31u) >> 5;
+
+    float sum = 0.0f;
+    for (uint j = tid; j < p.dim; j += tg_size) sum += X[off + j];
+    sum = simd_sum(sum);
+    if (lane == 0u) red[sg] = sum;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0u) {
+        float w = (lane < n_sg) ? red[lane] : 0.0f;
+        w = simd_sum(w);
+        if (lane == 0u) red[0] = w * inv_d;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float mean = red[0];
+
+    float vsum = 0.0f;
+    for (uint j = tid; j < p.dim; j += tg_size) {
+        const float d = X[off + j] - mean;
+        vsum += d * d;
+    }
+    vsum = simd_sum(vsum);
+    if (lane == 0u) red[sg] = vsum;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0u) {
+        float w = (lane < n_sg) ? red[lane] : 0.0f;
+        w = simd_sum(w);
+        if (lane == 0u) red[0] = rsqrt(w * inv_d + p.eps);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float inv_std = red[0];
+
+    float c1 = 0.0f;
+    float c2 = 0.0f;
+    for (uint j = tid; j < p.dim; j += tg_size) {
+        const float xh = (X[off + j] - mean) * inv_std;
+        const float g = 1.0f + mod6[p.scale_off + j];
+        const float dxh = dY[off + j] * g;
+        c1 += dxh;
+        c2 += dxh * xh;
+    }
+    c1 = simd_sum(c1);
+    c2 = simd_sum(c2);
+    if (lane == 0u) { red[sg] = c1; red[sg + 16u] = c2; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0u) {
+        float w1 = (lane < n_sg) ? red[lane] : 0.0f;
+        float w2 = (lane < n_sg) ? red[lane + 16u] : 0.0f;
+        w1 = simd_sum(w1);
+        w2 = simd_sum(w2);
+        if (lane == 0u) { red[0] = w1 * inv_d; red[1] = w2 * inv_d; }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float m1 = red[0];
+    const float m2 = red[1];
+    const bool accum = (p.dx_accum != 0u);
+    for (uint j = tid; j < p.dim; j += tg_size) {
+        const float xh = (X[off + j] - mean) * inv_std;
+        const float g = 1.0f + mod6[p.scale_off + j];
+        const float dxh = dY[off + j] * g;
+        const float gv = inv_std * (dxh - m1 - xh * m2);
+        dX[off + j] = accum ? (dX[off + j] + gv) : gv;
+    }
+}
+
+kernel void layer_norm_bwd_dx(
+    device const float *X [[buffer(0)]],
+    device const float *gamma [[buffer(1)]],
+    device const float *dY [[buffer(2)]],
+    device float *dX [[buffer(3)]],
+    constant NormParams &p [[buffer(4)]],
+    uint row [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint tg_size [[threads_per_threadgroup]]
+) {
+    if (row >= p.rows) return;
+    threadgroup float red[32];
+    const ulong off = (ulong)row * p.dim;
+    const float inv_d = 1.0f / float(p.dim);
+    const uint lane = tid & 31u;
+    const uint sg = tid >> 5;
+    const uint n_sg = (tg_size + 31u) >> 5;
+    const bool has_gamma = (p.flags & 1u) != 0u;
+    const bool accum = (p.flags & 2u) != 0u;
+
+    float sum = 0.0f;
+    for (uint j = tid; j < p.dim; j += tg_size) sum += X[off + j];
+    sum = simd_sum(sum);
+    if (lane == 0u) red[sg] = sum;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0u) {
+        float w = (lane < n_sg) ? red[lane] : 0.0f;
+        w = simd_sum(w);
+        if (lane == 0u) red[0] = w * inv_d;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float mean = red[0];
+
+    float vsum = 0.0f;
+    for (uint j = tid; j < p.dim; j += tg_size) {
+        const float d = X[off + j] - mean;
+        vsum += d * d;
+    }
+    vsum = simd_sum(vsum);
+    if (lane == 0u) red[sg] = vsum;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0u) {
+        float w = (lane < n_sg) ? red[lane] : 0.0f;
+        w = simd_sum(w);
+        if (lane == 0u) red[0] = rsqrt(w * inv_d + p.eps);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float inv_std = red[0];
+
+    float c1 = 0.0f;
+    float c2 = 0.0f;
+    for (uint j = tid; j < p.dim; j += tg_size) {
+        const float xh = (X[off + j] - mean) * inv_std;
+        const float g = has_gamma ? gamma[j] : 1.0f;
+        const float dxh = dY[off + j] * g;
+        c1 += dxh;
+        c2 += dxh * xh;
+    }
+    c1 = simd_sum(c1);
+    c2 = simd_sum(c2);
+    if (lane == 0u) { red[sg] = c1; red[sg + 16u] = c2; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0u) {
+        float w1 = (lane < n_sg) ? red[lane] : 0.0f;
+        float w2 = (lane < n_sg) ? red[lane + 16u] : 0.0f;
+        w1 = simd_sum(w1);
+        w2 = simd_sum(w2);
+        if (lane == 0u) { red[0] = w1 * inv_d; red[1] = w2 * inv_d; }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float m1 = red[0];
+    const float m2 = red[1];
+    for (uint j = tid; j < p.dim; j += tg_size) {
+        const float xh = (X[off + j] - mean) * inv_std;
+        const float g = has_gamma ? gamma[j] : 1.0f;
+        const float dxh = dY[off + j] * g;
+        const float gv = inv_std * (dxh - m1 - xh * m2);
+        dX[off + j] = accum ? (dX[off + j] + gv) : gv;
+    }
+}
+
+kernel void scatter_add_by_range(
+    device const float *d_atom [[buffer(0)]],
+    device const uint *tok_start [[buffer(1)]],
+    device const uint *tok_end [[buffer(2)]],
+    device float *d_tok [[buffer(3)]],
+    constant ScatterRangeParams &p [[buffer(4)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    const uint c = gid.x;
+    const uint t = gid.y;
+    if (c >= p.dim || t >= p.n_tokens) return;
+    const uint s = tok_start[t];
+    const uint e = tok_end[t];
+    float acc = 0.0f;
+    for (uint ai = s; ai < e; ai++) acc += d_atom[(ulong)ai * p.dim + c];
+    d_tok[(ulong)t * p.dim + c] = acc;
 }

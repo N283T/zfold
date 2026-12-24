@@ -20,8 +20,162 @@ const builtin = @import("builtin");
 const Allocator = std.mem.Allocator;
 const lora = @import("lora.zig");
 const boltz2 = @import("boltz2.zig");
+const gpu = @import("gpu.zig");
 
 extern "c" fn erf(x: f64) f64;
+
+// ============================================================================
+// Optional GPU Acceleration Context (Metal unified memory / CUDA cuBLAS)
+// ============================================================================
+
+pub const GpuContext = struct {
+    eng: *gpu.Engine,
+    scratch_x: ?gpu.metal.Buffer = null,
+    scratch_x_cap: usize = 0,
+    scratch_y: ?gpu.metal.Buffer = null,
+    scratch_y_cap: usize = 0,
+    scratch_a: ?gpu.metal.Buffer = null,
+    scratch_a_cap: usize = 0,
+    scratch_b: ?gpu.metal.Buffer = null,
+    scratch_b_cap: usize = 0,
+    /// Minimum MAC count (`M * N * K`) before dispatching FP32 GEMM to GPU.
+    min_macs: u64 = 1 << 18,
+    gemm_calls: u64 = 0,
+    gpu_gemm_calls: u64 = 0,
+
+    pub fn init(eng: *gpu.Engine) GpuContext {
+        return .{ .eng = eng };
+    }
+
+    pub fn deinit(self: *GpuContext) void {
+        if (self.scratch_x) |b| b.deinit();
+        if (self.scratch_y) |b| b.deinit();
+        if (self.scratch_a) |b| b.deinit();
+        if (self.scratch_b) |b| b.deinit();
+        self.* = undefined;
+    }
+
+    fn ensureBuf(self: *GpuContext, slot: *?gpu.metal.Buffer, cap: *usize, n_f32: usize) !gpu.metal.Buffer {
+        const bytes = @max(n_f32, 16) * @sizeOf(f32);
+        if (slot.*) |b| {
+            if (cap.* >= bytes) return b;
+            b.deinit();
+            slot.* = null;
+            cap.* = 0;
+        }
+        const grown = @max(bytes, cap.* * 2);
+        const nb = try self.eng.dev.bufferUninit(grown, &self.eng.diag);
+        slot.* = nb;
+        cap.* = grown;
+        return nb;
+    }
+
+    fn uploadSlice(self: *GpuContext, slot: *?gpu.metal.Buffer, cap: *usize, src: []const f32) !gpu.metal.Buffer {
+        const b = try self.ensureBuf(slot, cap, src.len);
+        @memcpy(b.slice(f32)[0..src.len], src);
+        return b;
+    }
+
+    /// `C[M, N] = beta * C + alpha * A[M, K] @ B[N, K]^T (+ bias[N])` using persistent `w_buf` if provided.
+    pub fn gemmNT(
+        self: *GpuContext,
+        a: []const f32,
+        w_buf: gpu.metal.Buffer,
+        bias_buf: ?gpu.metal.Buffer,
+        c: []f32,
+        m: usize,
+        n: usize,
+        k: usize,
+        accumulate: bool,
+    ) !void {
+        const ab = try self.uploadSlice(&self.scratch_x, &self.scratch_x_cap, a[0 .. m * k]);
+        const cb = if (accumulate)
+            try self.uploadSlice(&self.scratch_y, &self.scratch_y_cap, c[0 .. m * n])
+        else
+            try self.ensureBuf(&self.scratch_y, &self.scratch_y_cap, m * n);
+
+        const cmd = try self.eng.dev.commandBuffer(&self.eng.diag);
+        const enc = try cmd.encoder(&self.eng.diag);
+        self.eng.gemmNT(
+            &enc,
+            ab,
+            .{ .buf = w_buf, .kind = .f32 },
+            bias_buf,
+            cb,
+            @intCast(m),
+            @intCast(n),
+            @intCast(k),
+            accumulate,
+        );
+        enc.end();
+        cmd.commit();
+        try cmd.wait(&self.eng.diag);
+
+        @memcpy(c[0 .. m * n], cb.slice(f32)[0 .. m * n]);
+        self.gpu_gemm_calls += 1;
+    }
+
+    /// `C[M, N] = beta * C + alpha * A[M, K] @ B[K, N]` using persistent `b_buf`.
+    pub fn gemmNN(
+        self: *GpuContext,
+        a: []const f32,
+        b_buf: gpu.metal.Buffer,
+        c: []f32,
+        m: usize,
+        n: usize,
+        k: usize,
+        alpha: f32,
+        beta: f32,
+    ) !void {
+        const ab = try self.uploadSlice(&self.scratch_x, &self.scratch_x_cap, a[0 .. m * k]);
+        const cb = if (beta != 0.0)
+            try self.uploadSlice(&self.scratch_y, &self.scratch_y_cap, c[0 .. m * n])
+        else
+            try self.ensureBuf(&self.scratch_y, &self.scratch_y_cap, m * n);
+
+        const cmd = try self.eng.dev.commandBuffer(&self.eng.diag);
+        const enc = try cmd.encoder(&self.eng.diag);
+        self.eng.gemmNN(&enc, ab, b_buf, null, cb, @intCast(m), @intCast(n), @intCast(k), alpha, beta);
+        enc.end();
+        cmd.commit();
+        try cmd.wait(&self.eng.diag);
+
+        @memcpy(c[0 .. m * n], cb.slice(f32)[0 .. m * n]);
+        self.gpu_gemm_calls += 1;
+    }
+
+    /// `C[M, N] = beta * C + alpha * A[K, M]^T @ B[K, N]`.
+    pub fn gemmTN(
+        self: *GpuContext,
+        a: []const f32,
+        b: []const f32,
+        c: []f32,
+        m: usize,
+        n: usize,
+        k: usize,
+        alpha: f32,
+        beta: f32,
+    ) !void {
+        const ab = try self.uploadSlice(&self.scratch_a, &self.scratch_a_cap, a[0 .. k * m]);
+        const bb = try self.uploadSlice(&self.scratch_b, &self.scratch_b_cap, b[0 .. k * n]);
+        const cb = if (beta != 0.0)
+            try self.uploadSlice(&self.scratch_y, &self.scratch_y_cap, c[0 .. m * n])
+        else
+            try self.ensureBuf(&self.scratch_y, &self.scratch_y_cap, m * n);
+
+        const cmd = try self.eng.dev.commandBuffer(&self.eng.diag);
+        const enc = try cmd.encoder(&self.eng.diag);
+        self.eng.gemmTN(&enc, ab, bb, cb, @intCast(m), @intCast(n), @intCast(k), alpha, beta);
+        enc.end();
+        cmd.commit();
+        try cmd.wait(&self.eng.diag);
+
+        @memcpy(c[0 .. m * n], cb.slice(f32)[0 .. m * n]);
+        self.gpu_gemm_calls += 1;
+    }
+};
+
+pub var active_gpu: ?*GpuContext = null;
 
 // ============================================================================
 // Optional macOS Accelerate AMX (`cblas_sgemm`) dynamic loader
@@ -198,6 +352,8 @@ pub const LoraGrad = struct {
 pub const LinearRef = struct {
     w: []const f32, // [out_dim, in_dim]
     b: ?[]const f32 = null, // [out_dim]
+    w_buf: ?gpu.metal.Buffer = null, // optional persistent GPU buffer for W
+    b_buf: ?gpu.metal.Buffer = null, // optional persistent GPU buffer for b
     in_dim: usize,
     out_dim: usize,
     adapter: ?*const lora.LayerAdapter = null,
@@ -220,7 +376,24 @@ pub fn linearForward(
 ) void {
     const in_d = lin.in_dim;
     const out_d = lin.out_dim;
-    matmulNT(x, lin.w, y, m, out_d, in_d, 1.0, 0.0);
+    var used_gpu = false;
+    var bias_fused = false;
+
+    if (active_gpu) |gctx| {
+        gctx.gemm_calls += 1;
+        const macs: u64 = @as(u64, m) * out_d * in_d;
+        if (!gctx.eng.use_cpu and macs >= gctx.min_macs) {
+            if (lin.w_buf) |wb| {
+                if (gctx.gemmNT(x, wb, lin.b_buf, y, m, out_d, in_d, false)) {
+                    used_gpu = true;
+                    bias_fused = (lin.b_buf != null);
+                } else |_| {}
+            }
+        }
+    }
+    if (!used_gpu) {
+        matmulNT(x, lin.w, y, m, out_d, in_d, 1.0, 0.0);
+    }
 
     if (lin.adapter) |ad| {
         const r: usize = ad.rank;
@@ -229,10 +402,12 @@ pub fn linearForward(
         matmulNT(h, ad.b, y, m, out_d, r, ad.scale(), 1.0);
     }
 
-    if (lin.b) |bias| {
-        for (0..m) |row| {
-            const yr = y[row * out_d ..][0..out_d];
-            for (yr, bias) |*yv, bv| yv.* += bv;
+    if (!bias_fused) {
+        if (lin.b) |bias| {
+            for (0..m) |row| {
+                const yr = y[row * out_d ..][0..out_d];
+                for (yr, bias) |*yv, bv| yv.* += bv;
+            }
         }
     }
 }
@@ -257,7 +432,21 @@ pub fn linearBackward(
     const beta: f32 = if (dx_accum) 1.0 else 0.0;
 
     // dx = beta*dx + dy @ W
-    matmulNN(dy, lin.w, dx, m, in_d, out_d, 1.0, beta);
+    var used_gpu = false;
+    if (active_gpu) |gctx| {
+        gctx.gemm_calls += 1;
+        const macs: u64 = @as(u64, m) * in_d * out_d;
+        if (!gctx.eng.use_cpu and macs >= gctx.min_macs) {
+            if (lin.w_buf) |wb| {
+                if (gctx.gemmNN(dy, wb, dx, m, in_d, out_d, 1.0, beta)) {
+                    used_gpu = true;
+                } else |_| {}
+            }
+        }
+    }
+    if (!used_gpu) {
+        matmulNN(dy, lin.w, dx, m, in_d, out_d, 1.0, beta);
+    }
 
     if (lin.adapter) |ad| {
         const r: usize = ad.rank;
@@ -278,8 +467,19 @@ pub fn linearBackward(
     }
 
     if (dw) |dw_buf| {
-        // dW[out, in] += dy[M, out]^T @ x[M, in]
-        matmulTN(dy, x, dw_buf, out_d, in_d, m, 1.0, 1.0);
+        var dw_gpu = false;
+        if (active_gpu) |gctx| {
+            const macs: u64 = @as(u64, out_d) * in_d * m;
+            if (!gctx.eng.use_cpu and macs >= gctx.min_macs) {
+                if (gctx.gemmTN(dy, x, dw_buf, out_d, in_d, m, 1.0, 1.0)) {
+                    dw_gpu = true;
+                } else |_| {}
+            }
+        }
+        if (!dw_gpu) {
+            // dW[out, in] += dy[M, out]^T @ x[M, in]
+            matmulTN(dy, x, dw_buf, out_d, in_d, m, 1.0, 1.0);
+        }
     }
     if (db) |db_buf| {
         for (0..m) |row| {

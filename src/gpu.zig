@@ -22,6 +22,11 @@ pub const cuda_shader_source: [:0]const u8 =
     @embedFile("shaders/cuda_models.cu");
 
 pub const GemmParams = extern struct { M: u32, N: u32, K: u32, has_bias: u32 };
+pub const GemmAlphaParams = extern struct { M: u32, N: u32, K: u32, flags: u32, alpha: f32, beta: f32 };
+pub const SdpaTrainParams = extern struct { L: u32, H: u32, D: u32, n_queries: u32, n_keys: u32, scale: f32 };
+pub const RmsNormBwdParams = extern struct { rows: u32, dim: u32, eps: f32, flags: u32 };
+pub const ModBwdParams = extern struct { rows: u32, dim: u32, eps: f32, scale_off: u32, dx_accum: u32 };
+pub const ScatterRangeParams = extern struct { n_tokens: u32, dim: u32 };
 pub const GemmQParams = extern struct { M: u32, N: u32, K: u32, has_bias: u32, n_groups: u32 };
 pub const ConvNParams = extern struct { n: u32 };
 pub const DequantParams = extern struct { N: u32, K: u32, n_groups: u32 };
@@ -393,6 +398,21 @@ pub const Engine = struct {
     p_gemm_f32_nt: metal.Pipeline = .{},
     p_gemm_bf16_nt: metal.Pipeline = .{},
     p_gemm_f32_nt_small: metal.Pipeline = .{},
+    p_gemm_f32_nn: metal.Pipeline = .{},
+    p_gemm_f32_nn_small: metal.Pipeline = .{},
+    p_gemm_f32_tn: metal.Pipeline = .{},
+    p_gemm_f32_tn_small: metal.Pipeline = .{},
+    p_sdpa_train_fwd: metal.Pipeline = .{},
+    p_sdpa_train_bwd_q: metal.Pipeline = .{},
+    p_sdpa_train_bwd_kv: metal.Pipeline = .{},
+    p_rms_norm_bwd_dx: metal.Pipeline = .{},
+    p_rope_nd_bwd: metal.Pipeline = .{},
+    p_pack_dqkv: metal.Pipeline = .{},
+    p_silu_mul_bwd: metal.Pipeline = .{},
+    p_gated_add_bwd_mul: metal.Pipeline = .{},
+    p_modulate_ln_bwd_dx: metal.Pipeline = .{},
+    p_layer_norm_bwd_dx: metal.Pipeline = .{},
+    p_scatter_add_by_range: metal.Pipeline = .{},
     p_gemm_bf16_nt_small: metal.Pipeline = .{},
     p_gemm_q8_nt: metal.Pipeline = .{},
     p_gemm_q8_nt_small: metal.Pipeline = .{},
@@ -712,6 +732,21 @@ pub const Engine = struct {
             .p_gemm_f32_nt = try dev.pipeline("gemm_f32_nt", &d),
             .p_gemm_bf16_nt = try dev.pipeline("gemm_bf16_nt", &d),
             .p_gemm_f32_nt_small = try dev.pipeline("gemm_f32_nt_small", &d),
+            .p_gemm_f32_nn = try dev.pipeline("gemm_f32_nn", &d),
+            .p_gemm_f32_nn_small = try dev.pipeline("gemm_f32_nn_small", &d),
+            .p_gemm_f32_tn = try dev.pipeline("gemm_f32_tn", &d),
+            .p_gemm_f32_tn_small = try dev.pipeline("gemm_f32_tn_small", &d),
+            .p_sdpa_train_fwd = try dev.pipeline("sdpa_train_fwd", &d),
+            .p_sdpa_train_bwd_q = try dev.pipeline("sdpa_train_bwd_q", &d),
+            .p_sdpa_train_bwd_kv = try dev.pipeline("sdpa_train_bwd_kv", &d),
+            .p_rms_norm_bwd_dx = try dev.pipeline("rms_norm_bwd_dx", &d),
+            .p_rope_nd_bwd = try dev.pipeline("rope_nd_bwd", &d),
+            .p_pack_dqkv = try dev.pipeline("pack_dqkv", &d),
+            .p_silu_mul_bwd = try dev.pipeline("silu_mul_bwd", &d),
+            .p_gated_add_bwd_mul = try dev.pipeline("gated_add_bwd_mul", &d),
+            .p_modulate_ln_bwd_dx = try dev.pipeline("modulate_ln_bwd_dx", &d),
+            .p_layer_norm_bwd_dx = try dev.pipeline("layer_norm_bwd_dx", &d),
+            .p_scatter_add_by_range = try dev.pipeline("scatter_add_by_range", &d),
             .p_gemm_bf16_nt_small = try dev.pipeline("gemm_bf16_nt_small", &d),
             .p_gemm_q8_nt = try dev.pipeline("gemm_q8_nt", &d),
             .p_gemm_q8_nt_small = try dev.pipeline("gemm_q8_nt_small", &d),
@@ -929,6 +964,21 @@ pub const Engine = struct {
         self.p_gemm_f32_nt.deinit();
         self.p_gemm_bf16_nt.deinit();
         self.p_gemm_f32_nt_small.deinit();
+        self.p_gemm_f32_nn.deinit();
+        self.p_gemm_f32_nn_small.deinit();
+        self.p_gemm_f32_tn.deinit();
+        self.p_gemm_f32_tn_small.deinit();
+        self.p_sdpa_train_fwd.deinit();
+        self.p_sdpa_train_bwd_q.deinit();
+        self.p_sdpa_train_bwd_kv.deinit();
+        self.p_rms_norm_bwd_dx.deinit();
+        self.p_rope_nd_bwd.deinit();
+        self.p_pack_dqkv.deinit();
+        self.p_silu_mul_bwd.deinit();
+        self.p_gated_add_bwd_mul.deinit();
+        self.p_modulate_ln_bwd_dx.deinit();
+        self.p_layer_norm_bwd_dx.deinit();
+        self.p_scatter_add_by_range.deinit();
         self.p_gemm_bf16_nt_small.deinit();
         self.p_gemm_q8_nt.deinit();
         self.p_gemm_q8_nt_small.deinit();
@@ -2586,6 +2636,178 @@ pub const Engine = struct {
         self.gemmNT(enc, x, lin.w, lin.b, y, m, lin.out_dim, lin.in_dim, false);
     }
 
+    /// Row-major `C[M, N] = beta * C[M, N] + alpha * A[M, K] @ B[K, N] (+ bias[N])` in FP32.
+    pub fn gemmNN(
+        self: *const Engine,
+        enc: *const metal.Encoder,
+        a: metal.Buffer,
+        b: metal.Buffer,
+        bias: ?metal.Buffer,
+        c: metal.Buffer,
+        m: u32,
+        n: u32,
+        k: u32,
+        alpha: f32,
+        beta: f32,
+    ) void {
+        if (m == 0 or n == 0) return;
+        if (k == 0) {
+            const out = c.slice(f32)[0 .. @as(usize, m) * n];
+            if (beta == 0.0) {
+                @memset(out, 0.0);
+            } else if (beta != 1.0) {
+                for (out) |*v| v.* *= beta;
+            }
+            return;
+        }
+        if (self.cpu_pool != null) {
+            const as = a.slice(f32)[0 .. @as(usize, m) * k];
+            const bs = b.slice(f32)[0 .. @as(usize, k) * n];
+            const cs = c.slice(f32)[0 .. @as(usize, m) * n];
+            for (0..m) |i| {
+                const c_row = cs[i * n ..][0..n];
+                if (beta == 0.0) {
+                    @memset(c_row, 0.0);
+                } else if (beta != 1.0) {
+                    for (c_row) |*v| v.* *= beta;
+                }
+                for (0..k) |p| {
+                    const sa = alpha * as[i * k + p];
+                    const b_row = bs[p * n ..][0..n];
+                    for (c_row, b_row) |*cv, bv| cv.* += sa * bv;
+                }
+                if (bias) |bb| {
+                    const bsl = bb.slice(f32)[0..n];
+                    for (c_row, bsl) |*cv, bv| cv.* += bv;
+                }
+            }
+            return;
+        }
+        if (self.dev.cuda_dev) |cdev| {
+            if (cdev.hasCublas()) {
+                const a_ptr = a.cudaDevicePtr(0, false);
+                const b_ptr = b.cudaDevicePtr(0, false);
+                const c_ptr = c.cudaDevicePtr(0, true);
+                if (cdev.gemmSgemmNN(m, n, k, a_ptr, b_ptr, c_ptr, alpha, beta)) {
+                    if (bias) |b_buf| self.launchAddBiasRowsCuda(enc, c, b_buf, m, n);
+                    return;
+                }
+            }
+        }
+        const gx64 = (n + 63) / 64;
+        const gy64 = (m + 63) / 64;
+        const params = GemmAlphaParams{ .M = m, .N = n, .K = k, .flags = @intFromBool(bias != null), .alpha = alpha, .beta = beta };
+        if (self.dev.isCuda()) {
+            enc.setPipeline(self.p_gemm_f32_nn);
+            enc.setBufferRo(a, 0, 0);
+            enc.setBufferRo(b, 0, 1);
+            enc.setBufferRo(bias orelse self.dummy, 0, 2);
+            enc.setBuffer(c, 0, 3);
+            enc.setValue(params, 4);
+            enc.dispatchGroups(.{ .width = gx64, .height = gy64 }, .{ .width = 128 });
+            return;
+        }
+        const use_small = (m <= 48) or (m <= 128 and gx64 * gy64 < 48);
+        if (use_small) {
+            enc.setPipeline(self.p_gemm_f32_nn_small);
+            enc.setBufferRo(a, 0, 0);
+            enc.setBufferRo(b, 0, 1);
+            enc.setBufferRo(bias orelse self.dummy, 0, 2);
+            enc.setBuffer(c, 0, 3);
+            enc.setValue(params, 4);
+            enc.dispatchGroups(.{ .width = (n + 31) / 32, .height = (m + 15) / 16 }, .{ .width = 64 });
+        } else {
+            enc.setPipeline(self.p_gemm_f32_nn);
+            enc.setBufferRo(a, 0, 0);
+            enc.setBufferRo(b, 0, 1);
+            enc.setBufferRo(bias orelse self.dummy, 0, 2);
+            enc.setBuffer(c, 0, 3);
+            enc.setValue(params, 4);
+            enc.dispatchGroups(.{ .width = gx64, .height = gy64 }, .{ .width = 128 });
+        }
+    }
+
+    /// Row-major `C[M, N] = beta * C[M, N] + alpha * A[K, M]^T @ B[K, N]` in FP32.
+    pub fn gemmTN(
+        self: *const Engine,
+        enc: *const metal.Encoder,
+        a: metal.Buffer,
+        b: metal.Buffer,
+        c: metal.Buffer,
+        m: u32,
+        n: u32,
+        k: u32,
+        alpha: f32,
+        beta: f32,
+    ) void {
+        if (m == 0 or n == 0) return;
+        if (k == 0) {
+            const out = c.slice(f32)[0 .. @as(usize, m) * n];
+            if (beta == 0.0) {
+                @memset(out, 0.0);
+            } else if (beta != 1.0) {
+                for (out) |*v| v.* *= beta;
+            }
+            return;
+        }
+        if (self.cpu_pool != null) {
+            const as = a.slice(f32)[0 .. @as(usize, k) * m];
+            const bs = b.slice(f32)[0 .. @as(usize, k) * n];
+            const cs = c.slice(f32)[0 .. @as(usize, m) * n];
+            if (beta == 0.0) {
+                @memset(cs, 0.0);
+            } else if (beta != 1.0) {
+                for (cs) |*v| v.* *= beta;
+            }
+            for (0..k) |p| {
+                const a_row = as[p * m ..][0..m];
+                const b_row = bs[p * n ..][0..n];
+                for (0..m) |i| {
+                    const sa = alpha * a_row[i];
+                    const c_row = cs[i * n ..][0..n];
+                    for (c_row, b_row) |*cv, bv| cv.* += sa * bv;
+                }
+            }
+            return;
+        }
+        if (self.dev.cuda_dev) |cdev| {
+            if (cdev.hasCublas()) {
+                const a_ptr = a.cudaDevicePtr(0, false);
+                const b_ptr = b.cudaDevicePtr(0, false);
+                const c_ptr = c.cudaDevicePtr(0, true);
+                if (cdev.gemmSgemmTN(m, n, k, a_ptr, b_ptr, c_ptr, alpha, beta)) return;
+            }
+        }
+        const gx64 = (n + 63) / 64;
+        const gy64 = (m + 63) / 64;
+        const params = GemmAlphaParams{ .M = m, .N = n, .K = k, .flags = 0, .alpha = alpha, .beta = beta };
+        if (self.dev.isCuda()) {
+            enc.setPipeline(self.p_gemm_f32_tn);
+            enc.setBufferRo(a, 0, 0);
+            enc.setBufferRo(b, 0, 1);
+            enc.setBuffer(c, 0, 2);
+            enc.setValue(params, 3);
+            enc.dispatchGroups(.{ .width = gx64, .height = gy64 }, .{ .width = 128 });
+            return;
+        }
+        const use_small = (m <= 48) or (m <= 128 and gx64 * gy64 < 48);
+        if (use_small) {
+            enc.setPipeline(self.p_gemm_f32_tn_small);
+            enc.setBufferRo(a, 0, 0);
+            enc.setBufferRo(b, 0, 1);
+            enc.setBuffer(c, 0, 2);
+            enc.setValue(params, 3);
+            enc.dispatchGroups(.{ .width = (n + 31) / 32, .height = (m + 15) / 16 }, .{ .width = 64 });
+        } else {
+            enc.setPipeline(self.p_gemm_f32_tn);
+            enc.setBufferRo(a, 0, 0);
+            enc.setBufferRo(b, 0, 1);
+            enc.setBuffer(c, 0, 2);
+            enc.setValue(params, 3);
+            enc.dispatchGroups(.{ .width = gx64, .height = gy64 }, .{ .width = 128 });
+        }
+    }
+
     pub fn gemmNT(
         self: *const Engine,
         enc: *const metal.Encoder,
@@ -3187,6 +3409,141 @@ pub const Engine = struct {
         enc.setBuffer(out, 0, 3);
         enc.setValue(PoolParams{ .n_tokens = n_tokens, .max_atoms = max_atoms, .dim = dim }, 4);
         enc.dispatchThreads(.{ .width = dim, .height = n_tokens }, .{ .width = @min(dim, 64), .height = @min(n_tokens, 4) });
+    }
+
+    pub fn sdpaTrainFwd(self: *const Engine, enc: *const metal.Encoder, q: metal.Buffer, k: metal.Buffer, v: metal.Buffer, out: metal.Buffer, lse: metal.Buffer, L: u32, H: u32, D: u32, n_queries: u32, n_keys: u32) void {
+        if (L == 0 or H == 0 or D == 0) return;
+        const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(D)));
+        enc.setPipeline(self.p_sdpa_train_fwd);
+        enc.setBufferRo(q, 0, 0);
+        enc.setBufferRo(k, 0, 1);
+        enc.setBufferRo(v, 0, 2);
+        enc.setBuffer(out, 0, 3);
+        enc.setBuffer(lse, 0, 4);
+        enc.setValue(SdpaTrainParams{ .L = L, .H = H, .D = D, .n_queries = n_queries, .n_keys = n_keys, .scale = scale }, 5);
+        enc.dispatchGroups(.{ .width = L, .height = H }, .{ .width = 32 });
+    }
+
+    pub fn sdpaTrainBwdQ(self: *const Engine, enc: *const metal.Encoder, q: metal.Buffer, k: metal.Buffer, v: metal.Buffer, o: metal.Buffer, do_buf: metal.Buffer, lse: metal.Buffer, dq: metal.Buffer, delta: metal.Buffer, L: u32, H: u32, D: u32, n_queries: u32, n_keys: u32) void {
+        if (L == 0 or H == 0 or D == 0) return;
+        const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(D)));
+        enc.setPipeline(self.p_sdpa_train_bwd_q);
+        enc.setBufferRo(q, 0, 0);
+        enc.setBufferRo(k, 0, 1);
+        enc.setBufferRo(v, 0, 2);
+        enc.setBufferRo(o, 0, 3);
+        enc.setBufferRo(do_buf, 0, 4);
+        enc.setBufferRo(lse, 0, 5);
+        enc.setBuffer(dq, 0, 6);
+        enc.setBuffer(delta, 0, 7);
+        enc.setValue(SdpaTrainParams{ .L = L, .H = H, .D = D, .n_queries = n_queries, .n_keys = n_keys, .scale = scale }, 8);
+        enc.dispatchGroups(.{ .width = L, .height = H }, .{ .width = 32 });
+    }
+
+    pub fn sdpaTrainBwdKV(self: *const Engine, enc: *const metal.Encoder, q: metal.Buffer, k: metal.Buffer, v: metal.Buffer, do_buf: metal.Buffer, lse: metal.Buffer, delta: metal.Buffer, dk: metal.Buffer, dv: metal.Buffer, L: u32, H: u32, D: u32, n_queries: u32, n_keys: u32) void {
+        if (L == 0 or H == 0 or D == 0) return;
+        const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(D)));
+        enc.setPipeline(self.p_sdpa_train_bwd_kv);
+        enc.setBufferRo(q, 0, 0);
+        enc.setBufferRo(k, 0, 1);
+        enc.setBufferRo(v, 0, 2);
+        enc.setBufferRo(do_buf, 0, 3);
+        enc.setBufferRo(lse, 0, 4);
+        enc.setBufferRo(delta, 0, 5);
+        enc.setBuffer(dk, 0, 6);
+        enc.setBuffer(dv, 0, 7);
+        enc.setValue(SdpaTrainParams{ .L = L, .H = H, .D = D, .n_queries = n_queries, .n_keys = n_keys, .scale = scale }, 8);
+        enc.dispatchGroups(.{ .width = L, .height = H }, .{ .width = 32 });
+    }
+
+    pub fn rmsNormBwdDx(self: *const Engine, enc: *const metal.Encoder, x: metal.Buffer, w: metal.Buffer, dy: metal.Buffer, dx: metal.Buffer, rows: u32, dim: u32, eps: f32, eps_outside: bool, accum: bool) void {
+        if (rows == 0 or dim == 0) return;
+        const flags: u32 = @as(u32, @intFromBool(eps_outside)) | (@as(u32, @intFromBool(accum)) << 1);
+        enc.setPipeline(self.p_rms_norm_bwd_dx);
+        enc.setBufferRo(x, 0, 0);
+        enc.setBufferRo(w, 0, 1);
+        enc.setBufferRo(dy, 0, 2);
+        enc.setBuffer(dx, 0, 3);
+        enc.setValue(RmsNormBwdParams{ .rows = rows, .dim = dim, .eps = eps, .flags = flags }, 4);
+        enc.dispatchGroups(.{ .width = rows }, .{ .width = 32 });
+    }
+
+    pub fn ropeNDBwd(self: *const Engine, enc: *const metal.Encoder, dx: metal.Buffer, cos_tab: metal.Buffer, sin_tab: metal.Buffer, L: u32, H: u32, D: u32) void {
+        if (L == 0 or H == 0 or D < 2) return;
+        const half_d = D / 2;
+        enc.setPipeline(self.p_rope_nd_bwd);
+        enc.setBuffer(dx, 0, 0);
+        enc.setBufferRo(cos_tab, 0, 1);
+        enc.setBufferRo(sin_tab, 0, 2);
+        enc.setValue(RopeNDParams{ .L = L, .H = H, .D = D, .qkv_stride = 0, .qkv_off = 0 }, 3);
+        enc.dispatchThreads(.{ .width = half_d, .height = H, .depth = L }, .{ .width = @min(half_d, 32), .height = 1, .depth = 1 });
+    }
+
+    pub fn packDqkv(self: *const Engine, enc: *const metal.Encoder, dq: metal.Buffer, dk: metal.Buffer, dv: metal.Buffer, dqkv: metal.Buffer, L: u32, C: u32) void {
+        if (L == 0 or C == 0) return;
+        enc.setPipeline(self.p_pack_dqkv);
+        enc.setBufferRo(dq, 0, 0);
+        enc.setBufferRo(dk, 0, 1);
+        enc.setBufferRo(dv, 0, 2);
+        enc.setBuffer(dqkv, 0, 3);
+        enc.setValue(SplitQkvParams{ .L = L, .C = C }, 4);
+        enc.dispatchThreads(.{ .width = C, .height = L }, .{ .width = @min(C, 64), .height = 1 });
+    }
+
+    pub fn siluMulBwd(self: *const Engine, enc: *const metal.Encoder, u: metal.Buffer, v: metal.Buffer, dz: metal.Buffer, du: metal.Buffer, dv: metal.Buffer, n: u32) void {
+        if (n == 0) return;
+        enc.setPipeline(self.p_silu_mul_bwd);
+        enc.setBufferRo(u, 0, 0);
+        enc.setBufferRo(v, 0, 1);
+        enc.setBufferRo(dz, 0, 2);
+        enc.setBuffer(du, 0, 3);
+        enc.setBuffer(dv, 0, 4);
+        enc.setValue(n, 5);
+        enc.dispatchThreads(.{ .width = n }, .{ .width = @min(n, 256) });
+    }
+
+    pub fn gatedAddBwdMul(self: *const Engine, enc: *const metal.Encoder, dy: metal.Buffer, mod6: metal.Buffer, dproj: metal.Buffer, rows: u32, dim: u32, gate_off: u32) void {
+        if (rows == 0 or dim == 0) return;
+        enc.setPipeline(self.p_gated_add_bwd_mul);
+        enc.setBufferRo(dy, 0, 0);
+        enc.setBufferRo(mod6, 0, 1);
+        enc.setBuffer(dproj, 0, 2);
+        enc.setValue(GateParams{ .rows = rows, .dim = dim, .gate_off = gate_off }, 3);
+        enc.dispatchThreads(.{ .width = dim, .height = rows }, .{ .width = @min(dim, 64), .height = 1 });
+    }
+
+    pub fn modulateLNBwdDx(self: *const Engine, enc: *const metal.Encoder, x: metal.Buffer, mod6: metal.Buffer, dy: metal.Buffer, dx: metal.Buffer, rows: u32, dim: u32, eps: f32, scale_off: u32, accum: bool) void {
+        if (rows == 0 or dim == 0) return;
+        enc.setPipeline(self.p_modulate_ln_bwd_dx);
+        enc.setBufferRo(x, 0, 0);
+        enc.setBufferRo(mod6, 0, 1);
+        enc.setBufferRo(dy, 0, 2);
+        enc.setBuffer(dx, 0, 3);
+        enc.setValue(ModBwdParams{ .rows = rows, .dim = dim, .eps = eps, .scale_off = scale_off, .dx_accum = @intFromBool(accum) }, 4);
+        enc.dispatchGroups(.{ .width = rows }, .{ .width = normThreads(dim) });
+    }
+
+    pub fn layerNormBwdDx(self: *const Engine, enc: *const metal.Encoder, x: metal.Buffer, gamma: ?metal.Buffer, dy: metal.Buffer, dx: metal.Buffer, rows: u32, dim: u32, eps: f32, accum: bool) void {
+        if (rows == 0 or dim == 0) return;
+        const flags: u32 = @as(u32, @intFromBool(gamma != null)) | (@as(u32, @intFromBool(accum)) << 1);
+        enc.setPipeline(self.p_layer_norm_bwd_dx);
+        enc.setBufferRo(x, 0, 0);
+        enc.setBufferRo(gamma orelse self.dummy, 0, 1);
+        enc.setBufferRo(dy, 0, 2);
+        enc.setBuffer(dx, 0, 3);
+        enc.setValue(NormParams{ .rows = rows, .dim = dim, .eps = eps, .flags = flags }, 4);
+        enc.dispatchGroups(.{ .width = rows }, .{ .width = normThreads(dim) });
+    }
+
+    pub fn scatterAddByRange(self: *const Engine, enc: *const metal.Encoder, d_atom: metal.Buffer, tok_start: metal.Buffer, tok_end: metal.Buffer, d_tok: metal.Buffer, n_tokens: u32, dim: u32) void {
+        if (n_tokens == 0 or dim == 0) return;
+        enc.setPipeline(self.p_scatter_add_by_range);
+        enc.setBufferRo(d_atom, 0, 0);
+        enc.setBufferRo(tok_start, 0, 1);
+        enc.setBufferRo(tok_end, 0, 2);
+        enc.setBuffer(d_tok, 0, 3);
+        enc.setValue(ScatterRangeParams{ .n_tokens = n_tokens, .dim = dim }, 4);
+        enc.dispatchThreads(.{ .width = dim, .height = n_tokens }, .{ .width = @min(dim, 64), .height = 1 });
     }
 
     pub fn fourierEncode(self: *const Engine, enc: *const metal.Encoder, pos: metal.Buffer, freqs: metal.Buffer, out: metal.Buffer, N: u32, in_dim: u32, num_freqs: u32, out_stride: u32, out_off: u32) void {
@@ -9085,5 +9442,101 @@ test "CPU zero-copy WeightCache record/replay bit-exact parity (Q8/Q4/createLine
         try std.testing.expectEqualSlices(u8, w1.scales.?.slice(u8), w2.scales.?.slice(u8));
         try std.testing.expectEqualSlices(u8, l1.w.buf.slice(u8), l2.w.buf.slice(u8));
         try std.testing.expectEqualSlices(u8, l1.b.?.slice(u8), l2.b.?.slice(u8));
+    }
+}
+
+test "Metal FP32 gemmNN and gemmTN parity vs CPU (aligned, unaligned, alpha/beta)" {
+    if (comptime !metal.enabled) return error.SkipZigTest;
+    var eng = Engine.initWithOptions(.metal, 0) catch |err| {
+        if (err == error.MetalUnavailable) return error.SkipZigTest;
+        return err;
+    };
+    defer eng.deinit();
+
+    const alloc = std.testing.allocator;
+    var rng = std.Random.DefaultPrng.init(0x5eed1234);
+    const r = rng.random();
+
+    const shapes = [_]struct { m: u32, n: u32, k: u32, alpha: f32, beta: f32, use_bias: bool }{
+        .{ .m = 64, .n = 64, .k = 64, .alpha = 1.0, .beta = 0.0, .use_bias = false },
+        .{ .m = 129, .n = 256, .k = 768, .alpha = 1.0, .beta = 0.0, .use_bias = false },
+        .{ .m = 33, .n = 77, .k = 45, .alpha = 0.5, .beta = 1.0, .use_bias = true },
+        .{ .m = 16, .n = 8, .k = 129, .alpha = 2.0, .beta = 1.0, .use_bias = false },
+        .{ .m = 768, .n = 256, .k = 129, .alpha = 1.0, .beta = 0.0, .use_bias = false },
+    };
+
+    for (shapes) |sh| {
+        // Test gemmNN: C[M, N] = beta * C + alpha * A[M, K] @ B[K, N] (+ bias[N])
+        const a_buf = try eng.allocF32(@as(usize, sh.m) * sh.k);
+        defer a_buf.deinit();
+        const b_buf = try eng.allocF32(@as(usize, sh.k) * sh.n);
+        defer b_buf.deinit();
+        const c_buf = try eng.allocF32(@as(usize, sh.m) * sh.n);
+        defer c_buf.deinit();
+        const bias_buf = try eng.allocF32(sh.n);
+        defer bias_buf.deinit();
+        const c_ref = try alloc.alloc(f32, @as(usize, sh.m) * sh.n);
+        defer alloc.free(c_ref);
+
+        for (a_buf.slice(f32)) |*v| v.* = (r.float(f32) - 0.5) * 0.5;
+        for (b_buf.slice(f32)) |*v| v.* = (r.float(f32) - 0.5) * 0.5;
+        for (bias_buf.slice(f32)) |*v| v.* = (r.float(f32) - 0.5) * 0.2;
+        for (c_buf.slice(f32), c_ref) |*cg, *cr| {
+            const iv = (r.float(f32) - 0.5) * 0.3;
+            cg.* = iv;
+            cr.* = iv;
+        }
+
+        const cb = try eng.dev.commandBuffer(&eng.diag);
+        const enc = try cb.encoder(&eng.diag);
+        eng.gemmNN(&enc, a_buf, b_buf, if (sh.use_bias) bias_buf else null, c_buf, sh.m, sh.n, sh.k, sh.alpha, sh.beta);
+        enc.end();
+        cb.commit();
+        try cb.wait(&eng.diag);
+
+        const as = a_buf.slice(f32);
+        const bs = b_buf.slice(f32);
+        const bias_s = bias_buf.slice(f32);
+        for (0..sh.m) |i| {
+            for (0..sh.n) |j| {
+                var acc: f64 = 0.0;
+                for (0..sh.k) |p| acc += @as(f64, as[i * sh.k + p]) * @as(f64, bs[p * sh.n + j]);
+                var v = @as(f64, sh.alpha) * acc;
+                if (sh.use_bias) v += @as(f64, bias_s[j]);
+                c_ref[i * sh.n + j] = @floatCast(if (sh.beta == 0.0) v else (@as(f64, sh.beta) * c_ref[i * sh.n + j] + v));
+            }
+        }
+        var max_err: f32 = 0.0;
+        for (c_buf.slice(f32), c_ref) |g, ref| max_err = @max(max_err, @abs(g - ref));
+        try std.testing.expect(max_err < 1e-4);
+
+        // Test gemmTN: C[M, N] = beta * C + alpha * A[K, M]^T @ B[K, N]
+        const at_buf = try eng.allocF32(@as(usize, sh.k) * sh.m);
+        defer at_buf.deinit();
+        for (at_buf.slice(f32)) |*v| v.* = (r.float(f32) - 0.5) * 0.5;
+        for (c_buf.slice(f32), c_ref) |*cg, *cr| {
+            const iv = (r.float(f32) - 0.5) * 0.3;
+            cg.* = iv;
+            cr.* = iv;
+        }
+        const cb2 = try eng.dev.commandBuffer(&eng.diag);
+        const enc2 = try cb2.encoder(&eng.diag);
+        eng.gemmTN(&enc2, at_buf, b_buf, c_buf, sh.m, sh.n, sh.k, sh.alpha, sh.beta);
+        enc2.end();
+        cb2.commit();
+        try cb2.wait(&eng.diag);
+
+        const ats = at_buf.slice(f32);
+        for (0..sh.m) |i| {
+            for (0..sh.n) |j| {
+                var acc: f64 = 0.0;
+                for (0..sh.k) |p| acc += @as(f64, ats[p * sh.m + i]) * @as(f64, bs[p * sh.n + j]);
+                const v = @as(f64, sh.alpha) * acc;
+                c_ref[i * sh.n + j] = @floatCast(if (sh.beta == 0.0) v else (@as(f64, sh.beta) * c_ref[i * sh.n + j] + v));
+            }
+        }
+        max_err = 0.0;
+        for (c_buf.slice(f32), c_ref) |g, ref| max_err = @max(max_err, @abs(g - ref));
+        try std.testing.expect(max_err < 1e-4);
     }
 }

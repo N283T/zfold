@@ -101,6 +101,11 @@ __device__ __forceinline__ int clamp_i(int x, int lo, int hi) {
 // ============================================================================
 
 struct GemmParams { u32 M, N, K, has_bias; };
+struct GemmAlphaParams { u32 M, N, K, flags; float alpha, beta; };
+struct SdpaTrainParams { u32 L, H, D, n_queries, n_keys; float scale; };
+struct RmsNormBwdParams { u32 rows, dim; float eps; u32 flags; };
+struct ModBwdParams { u32 rows, dim; float eps; u32 scale_off, dx_accum; };
+struct ScatterRangeParams { u32 n_tokens, dim; };
 struct GemmQParams { u32 M, N, K, has_bias, n_groups; };
 struct NormParams { u32 rows, dim; float eps; u32 flags; };
 struct ModParams { u32 rows, dim; float eps; u32 shift_off, scale_off; };

@@ -738,6 +738,54 @@ pub const Device = struct {
         return res == CUBLAS_STATUS_SUCCESS;
     }
 
+    /// Row-major C[M, N] = beta * C[M, N] + alpha * A[M, K] @ B[K, N] via cuBLAS SGEMM.
+    pub fn gemmSgemmNN(self: *Device, m: u32, n: u32, k: u32, a_ptr: CUdeviceptr, b_ptr: CUdeviceptr, c_ptr: CUdeviceptr, alpha: f32, beta: f32) bool {
+        if (comptime !enabled) return false;
+        const h = self.cublas_handle orelse return false;
+        const cb = rt().cublas orelse return false;
+        const res = cb.sgemm(
+            h,
+            CUBLAS_OP_N,
+            CUBLAS_OP_N,
+            @intCast(n),
+            @intCast(m),
+            @intCast(k),
+            &alpha,
+            b_ptr,
+            @intCast(n),
+            a_ptr,
+            @intCast(k),
+            &beta,
+            c_ptr,
+            @intCast(n),
+        );
+        return res == CUBLAS_STATUS_SUCCESS;
+    }
+
+    /// Row-major C[M, N] = beta * C[M, N] + alpha * A[K, M]^T @ B[K, N] via cuBLAS SGEMM.
+    pub fn gemmSgemmTN(self: *Device, m: u32, n: u32, k: u32, a_ptr: CUdeviceptr, b_ptr: CUdeviceptr, c_ptr: CUdeviceptr, alpha: f32, beta: f32) bool {
+        if (comptime !enabled) return false;
+        const h = self.cublas_handle orelse return false;
+        const cb = rt().cublas orelse return false;
+        const res = cb.sgemm(
+            h,
+            CUBLAS_OP_N,
+            CUBLAS_OP_T,
+            @intCast(n),
+            @intCast(m),
+            @intCast(k),
+            &alpha,
+            b_ptr,
+            @intCast(n),
+            a_ptr,
+            @intCast(m),
+            &beta,
+            c_ptr,
+            @intCast(n),
+        );
+        return res == CUBLAS_STATUS_SUCCESS;
+    }
+
     /// Row-major Y_f32[M, N] = X_bf16[M, K] @ W_bf16[N, K]^T (+ beta * Y_f32) via cuBLAS GemmEx (FP32 accum).
     pub fn gemmBf16(self: *Device, m: u32, n: u32, k: u32, w_bf16_ptr: CUdeviceptr, x_bf16_ptr: CUdeviceptr, y_f32_ptr: CUdeviceptr, accumulate: bool) bool {
         if (comptime !enabled) return false;
