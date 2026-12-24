@@ -2,6 +2,9 @@
 
 `zfold` selects compute backends at runtime with `--device auto|metal|cuda|cpu` (`auto` picks Metal on Apple Silicon, CUDA when available on Linux/WSL2, and SIMD CPU otherwise).
 
+> [!NOTE]
+> **Current platform focus:** Development and low-level kernel tuning currently prioritize **macOS / Apple Silicon (Metal / Metal 4 MPP)**. The NVIDIA CUDA (Linux/WSL2) and cross-platform SIMD CPU backends are functional and verified against upstream oracles, but receive secondary optimization priority.
+
 ## 1. Apple Metal GPU (MSL 3.1 + Metal 4 TensorOps MPP)
 
 - **Self-contained runtime (`src/metal.zig`, `src/gpu.zig`)**: Uses `dlopen` + `objc_msgSend` for `Metal.framework` with zero Xcode CLI dependency. Compiles MSL 3.1 (`0x30001`) at runtime with `fastMathEnabled = false` and native `bfloat`. Uses `bufferUninit` for weight tensors and `bufferNoCopy` (`newBufferWithBytesNoCopy:length:options:deallocator:`) for zero-copy `mmap` weight caches.

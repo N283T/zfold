@@ -9,7 +9,7 @@ Standalone multi-model biomolecular structure prediction and equilibrium ensembl
 **Zero Python, PyTorch, MLX, RDKit, Xcode CLI, or compile-time CUDA SDK dependencies.** Only [`zchem`](https://github.com/N283T/zchem) is used for pure-Zig cheminformatics.
 
 > [!WARNING]
-> <a id="alpha-status"></a>**Alpha / Active Development:** `zfold` is experimental software under active development. CLI flags, cache formats, and internal APIs may change. Pretrained model weights are **not bundled** and remain governed by their respective upstream licenses (including non-commercial restrictions on AlphaFold 3, SimpleFold2, and Protenix-2 v2 weights — see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)).
+> <a id="alpha-status"></a>**Alpha / Active Development:** `zfold` is experimental software under active development. CLI flags, cache formats, and internal APIs may change. **Platform focus:** development and kernel optimization currently prioritize **macOS / Apple Silicon (Metal)**; the NVIDIA CUDA (Linux/WSL2) and SIMD CPU backends are functional and tested but less heavily tuned. Pretrained model weights are **not bundled** and remain governed by their respective upstream licenses (including non-commercial restrictions on AlphaFold 3, SimpleFold2, and Protenix-2 v2 weights — see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)).
 
 ## Supported Models
 
