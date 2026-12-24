@@ -423,6 +423,46 @@ pub const Device = struct {
         return send(fn (Id, Sel) callconv(.c) usize)(self.obj.?, sel("currentAllocatedSize"));
     }
 
+    pub fn compileLibraryOpt(self: *Device, source: [:0]const u8, lang_ver: usize, diag: *Diag) ?Id {
+        if (self.is_cpu or self.cuda_dev != null or comptime !enabled) return null;
+        const pool = AutoreleasePool.push();
+        defer pool.pop();
+        const opts_cls = class("MTLCompileOptions") orelse return null;
+        const opts = send(fn (Id, Sel) callconv(.c) ?Id)(send(fn (Id, Sel) callconv(.c) ?Id)(opts_cls, sel("alloc")).?, sel("init")) orelse return null;
+        defer release(opts);
+        send(fn (Id, Sel, bool) callconv(.c) void)(opts, sel("setFastMathEnabled:"), false);
+        send(fn (Id, Sel, usize) callconv(.c) void)(opts, sel("setLanguageVersion:"), lang_ver);
+        const src = nsString(source.ptr) orelse return null;
+        var err: ?Id = null;
+        const lib = send(fn (Id, Sel, Id, Id, *?Id) callconv(.c) ?Id)(self.obj.?, sel("newLibraryWithSource:options:error:"), src, opts, &err);
+        if (lib == null) {
+            diag.set("optional Metal shader compile failed: {s}", .{errorText(err)});
+        }
+        return lib;
+    }
+
+    pub fn pipelineFromLib(self: *Device, lib: Id, comptime kernel: [:0]const u8, diag: *Diag) ?Pipeline {
+        if (self.is_cpu or self.cuda_dev != null or comptime !enabled) return null;
+        const pool = AutoreleasePool.push();
+        defer pool.pop();
+        const fname = nsString(kernel.ptr) orelse return null;
+        const func = send(fn (Id, Sel, Id) callconv(.c) ?Id)(lib, sel("newFunctionWithName:"), fname) orelse {
+            diag.set("Metal kernel '{s}' not found", .{kernel});
+            return null;
+        };
+        defer release(func);
+        var err: ?Id = null;
+        const p = send(fn (Id, Sel, Id, *?Id) callconv(.c) ?Id)(self.obj.?, sel("newComputePipelineStateWithFunction:error:"), func, &err) orelse {
+            diag.set("cannot create pipeline '{s}': {s}", .{ kernel, errorText(err) });
+            return null;
+        };
+        return .{
+            .obj = p,
+            .max_threads = send(fn (Id, Sel) callconv(.c) usize)(p, sel("maxTotalThreadsPerThreadgroup")),
+            .simd_width = send(fn (Id, Sel) callconv(.c) usize)(p, sel("threadExecutionWidth")),
+        };
+    }
+
     pub fn pipeline(self: *Device, comptime kernel: [:0]const u8, diag: *Diag) Error!Pipeline {
         if (self.is_cpu) return .{};
         if (self.cuda_dev) |cdev| {
@@ -560,6 +600,25 @@ pub const CommandBuffer = struct {
         const o = self.obj orelse return .completed;
         if (comptime !enabled) return .completed;
         return @fromBackingInt(@intCast(send(fn (Id, Sel) callconv(.c) usize)(o, sel("status"))));
+    }
+
+    pub fn gpuStartTime(self: CommandBuffer) f64 {
+        if (self.cuda_dev != null) return 0.0;
+        const o = self.obj orelse return 0.0;
+        if (comptime !enabled) return 0.0;
+        return send(fn (Id, Sel) callconv(.c) f64)(o, sel("GPUStartTime"));
+    }
+
+    pub fn gpuEndTime(self: CommandBuffer) f64 {
+        if (self.cuda_dev != null) return 0.0;
+        const o = self.obj orelse return 0.0;
+        if (comptime !enabled) return 0.0;
+        return send(fn (Id, Sel) callconv(.c) f64)(o, sel("GPUEndTime"));
+    }
+
+    pub fn gpuTimeUs(self: CommandBuffer) f64 {
+        const dt = self.gpuEndTime() - self.gpuStartTime();
+        return if (dt > 0.0) dt * 1.0e6 else 0.0;
     }
 
     pub fn wait(self: CommandBuffer, diag: *Diag) Error!void {

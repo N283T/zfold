@@ -109,6 +109,22 @@ All seven model families achieve exact numerical parity against upstream FP32 CP
 | **Chai-1** `5CAJ+MSA` (`L=261`) | ESM2-3B + 128 MSA, 3 recycles, 50 steps | **4.71 s** | **2.60 s** | **8.34 s** |
 | **ESMFold2** `6MRR` (`L=68`) | ESMC-6B + 4×24 Trunk + Karras EDM | **0.44 s** | **0.11 s** | **7.58 s** |
 
+#### Metal 4 TensorOps (MPP), Batched TriMul & FlashAttention-2 (Apple M5 Ultra, `--bench-kernels` / `--no-mpp`)
+
+`zfold` dynamically compiles `src/shaders/mpp_gemm.metal` with `MTLLanguageVersion4_0` (`0x40000`, silent fallback to MSL 3.1 on older macOS/GPUs; `--no-mpp` disables MPP for A/B comparison) and adds tiled `sdpa_flash_d{32,64,128}` (all 5 `mask_mode`s, GQA, block-local windowing, zero-NaN guard) plus `GPUStartTime`/`GPUEndTime` microbenchmarking (`--bench-kernels`).
+
+- **Kernel microbenchmarks (`zfold --device metal --bench-kernels`, median GPU µs)**:
+  - **BF16 GEMM (`bfloat×bfloat → float`)**: `[512×2560]×[2560×2560]^T`: `628.9 → 91.9 µs` (**`73.0 TFLOP/s`**, **`6.8×`**); `[256×2560]×[6912×2560]^T`: `553.9 → 129.3 µs` (**`70.0 TFLOP/s`**, **`4.3×`**); `[128×2560]×[2560×2560]^T`: `302.6 → 48.2 µs` (**`6.3×`**). FP32 exact MPP also speeds up large GEMMs `2.2–2.3×`.
+  - **Batched TriMul (`C=128`)**: `T=128`: `150.0 → 57.2 µs` (`mpp_f32`, `2.6×`) / **`40.0 µs`** (`mpp_bf16`, `3.8×`); `T=256`: `1941.9 → 438.1 µs` (`mpp_f32`, `4.4×`) / **`209.8 µs`** (`mpp_bf16`, **`9.3×`**).
+  - **SDPA FlashAttention-2**: `L=256 H=40 D=64`: `1233.8 → 64.2 µs` (`msl_fa2`, `19.2×`) / **`57.3 µs`** (`mpp_bf16_fa2`, **`21.5×`**); `L=512 H=16 D=64`: `2255.1 → 99.7 / 94.6 µs` (**`23.8×`**); `L=256 H=20 D=128`: `1320.6 → 92.3 µs` (`msl_fa2`, **`14.3×`**); `L=512 H=20 D=128`: `4681.7 → 315.0 / 220.4 µs` (**`21.2×`**).
+- **Real-model A/B & parity (Apple M5 Ultra, `ReleaseFast`)**:
+  - **E1-600M** (`126 res`, bf16): `76 → 41 ms` (**`1.85×`**).
+  - **ESMC-6B** (`126 res` / `252 res`, bf16): `294 → 178 ms` (**`1.65×`**) / `626 → 243 ms` infer+save (**`2.58×`**; `L=504` vs `--no-mpp`: `591 → 336 ms`, **`1.76×`**). Embedding parity: `pooled` `cos=0.999999` (`rel_L2=1.0–1.2e-3`), `single` `cos=0.999993` (`rel_L2=3.7e-3`).
+  - **SimpleFold2-155M** (`126 res`, 20 steps, bf16): sample `211 → 90 ms` (**`2.34×`**).
+  - **Boltz-2 Ubiquitin** (`76 res`, 3 recycles, 20 steps): `bf16` Trunk `421 → 319 ms` (`1.32×`), Diffusion `417 → 210 ms` (**`1.99×`**), total `1.06 → 0.75 s` (`pLDDT=91.54 vs 91.51`, Cα Kabsch RMSD **`0.0155 Å`** vs `--no-mpp` and **`0.0304 Å`** vs FP32 MPP). On `L=252` (`r=1, steps=5`, bf16): Trunk `1704 → 1407 ms`, Diffusion `205 → 74 ms` (**`2.77×`**).
+  - **Boltz-2 FP32 exact** (`64 res`, `r=1, steps=5`): `Trunk 168 → 138 ms`, `Diffusion 88 → 78 ms`, **`0.000000e+00 Å`** raw RMSD vs `--no-mpp`.
+- **Caveats**: Metal 4 MPP requires macOS/Apple Silicon supporting `MTLLanguageVersion4_0` (older systems fall back silently to MSL 3.1 + tiled `sdpa_flash`). `MetalScratch` keeps retired grown buffers alive until `Engine.deinit()` for `commandBufferWithUnretainedReferences` safety. On BF16 runs, small rounding differences vs MSL 3.1 can diverge unaligned global coordinates in under-sampled low-step trajectories (`steps=5`, unfolded coil `pTM ~ 0.11–0.17`), while converged folds agree to `0.0155 Å` Cα RMSD.
+
 ### 5. Fused INT8 (`--q8`) & INT4 (`--q4`) Quantized Inference (`6MRR` / `1STP`, Apple M5 Ultra)
 
 Fused on-the-fly dequantizing `simdgroup_bfloat8x8` Metal GEMM kernels work across all 7 model families (both on-the-fly from standard checkpoints via `--q8` / `--q4` and zero-conversion from pre-quantized `.safetensors` created by `scripts/quantize_safetensors.py`):

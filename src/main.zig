@@ -76,6 +76,8 @@ const usage_text =
     \\      --quant MODE         Weight precision: none, bf16, q8, q4 (auto-detects pre-quantized safetensors)
     \\      --device MODE        Compute device: auto (Metal on macOS, CUDA on Linux, CPU fallback), metal, cuda, or cpu
     \\      --threads N          CPU worker threads when running with --device cpu (default: auto CPU count)
+    \\      --no-mpp             Disable Metal 4 TensorOps MPP fast paths (A/B compare against MSL 3.1)
+    \\      --bench-kernels      Run Metal GEMM/TriMul/SDPA kernel microbenchmarks and exit
     \\      --cache-dir DIR      Weight cache root (default: ~/.cache/simplefold2)
     \\      --boltz2-dir DIR     Override Boltz-2 safetensors directory (default: ~/.cache/zfold/boltz2)
     \\      --boltz2-aff PATH    Override Boltz-2 affinity safetensors path (default: ~/.cache/zfold/boltz2/affinity.safetensors)
@@ -185,6 +187,8 @@ const Config = struct {
     quant_mode: zfold.gpu.QuantMode = .none,
     quant_set: bool = false,
     device_mode: zfold.gpu.DeviceMode = .auto,
+    no_mpp: bool = false,
+    bench_kernels: bool = false,
     threads: usize = 0,
     cache_dir: ?[]const u8 = null,
     boltz2_dir: ?[]const u8 = null,
@@ -529,6 +533,10 @@ fn parseArgs(arena: std.mem.Allocator, args: []const []const u8) !Config {
             c.noise_bin = nextVal(args, &i, a);
         } else if (std.mem.eql(u8, a, "--dump-vel0")) {
             c.dump_vel0 = nextVal(args, &i, a);
+        } else if (std.mem.eql(u8, a, "--no-mpp")) {
+            c.no_mpp = true;
+        } else if (std.mem.eql(u8, a, "--bench-kernels")) {
+            c.bench_kernels = true;
         } else if (std.mem.eql(u8, a, "-q") or std.mem.eql(u8, a, "--quiet")) {
             c.quiet = true;
         } else {
@@ -540,7 +548,7 @@ fn parseArgs(arena: std.mem.Allocator, args: []const []const u8) !Config {
     c.template_paths = try tmpl_arr.toOwnedSlice(arena);
     c.pocket_specs = try pocket_arr.toOwnedSlice(arena);
     c.contact_specs = try contact_arr.toOwnedSlice(arena);
-    const has_any = (c.input_spec_path != null or c.embed_batch != null or c.sequence != null or c.fasta != null or c.dna != null or c.rna != null or c.smiles_list.len > 0 or c.ccd_list.len > 0 or c.input_structure != null);
+    const has_any = (c.bench_kernels or c.input_spec_path != null or c.embed_batch != null or c.sequence != null or c.fasta != null or c.dna != null or c.rna != null or c.smiles_list.len > 0 or c.ccd_list.len > 0 or c.input_structure != null);
     if (!has_any) fail("provide --input, --embed-batch, --sequence, --fasta, --dna, --rna, --smiles, --ccd, or --input-structure (see --help)", .{});
     return c;
 }
@@ -1363,6 +1371,13 @@ pub fn main(init: std.process.Init) !void {
     var eng = zfold.gpu.Engine.initWithOptions(cfg.device_mode, cfg.threads) catch |err| fail("Compute engine init: {s}", .{@errorName(err)});
     defer eng.deinit();
     eng.quant_mode = cfg.quant_mode;
+    eng.bf16_mode = cfg.bf16;
+    eng.disable_mpp = cfg.no_mpp;
+
+    if (cfg.bench_kernels) {
+        try eng.benchKernels();
+        return;
+    }
 
     if (!cfg.quiet) {
         const q_label: []const u8 = switch (cfg.quant_mode) {
