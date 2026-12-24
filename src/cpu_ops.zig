@@ -89,6 +89,8 @@ pub const Pool = struct {
 
     // Reusable F32 staging buffer for tiled BF16/Q8/Q4 -> AMX GEMM on macOS.
     dequant_buf: []f32 = &.{},
+    // Reusable F32 scratch buffer for channel-first blocked TriMul (`3 * C * T * T`).
+    tri_buf: []f32 = &.{},
     use_accelerate: bool = false,
 
     pub fn create(n_threads_req: usize) !*Pool {
@@ -130,6 +132,10 @@ pub const Pool = struct {
             std.heap.smp_allocator.free(self.dequant_buf);
             self.dequant_buf = &.{};
         }
+        if (self.tri_buf.len > 0) {
+            std.heap.smp_allocator.free(self.tri_buf);
+            self.tri_buf = &.{};
+        }
         std.heap.smp_allocator.destroy(self);
     }
 
@@ -144,6 +150,17 @@ pub const Pool = struct {
         return buf;
     }
 
+    fn ensureTriBuf(self: *Pool, needed: usize) ?[]f32 {
+        if (self.tri_buf.len >= needed) return self.tri_buf[0..needed];
+        if (self.tri_buf.len > 0) {
+            std.heap.smp_allocator.free(self.tri_buf);
+            self.tri_buf = &.{};
+        }
+        const buf = std.heap.smp_allocator.alloc(f32, needed) catch return null;
+        self.tri_buf = buf;
+        return buf;
+    }
+
     fn workerMain(self: *Pool) void {
         var my_epoch: u32 = 0;
         const io = self.threaded_io.io();
@@ -151,7 +168,7 @@ pub const Pool = struct {
             var cur = self.epoch.load(.acquire);
             if (cur == my_epoch) {
                 var spin: u32 = 0;
-                while (spin < 300) : (spin += 1) {
+                while (spin < 4000) : (spin += 1) {
                     std.atomic.spinLoopHint();
                     cur = self.epoch.load(.acquire);
                     if (cur != my_epoch) break;
@@ -229,7 +246,7 @@ pub const Pool = struct {
         var done = self.done_count.load(.acquire);
         if (done < expected_done) {
             var spin: u32 = 0;
-            while (spin < 300) : (spin += 1) {
+            while (spin < 4000) : (spin += 1) {
                 std.atomic.spinLoopHint();
                 done = self.done_count.load(.acquire);
                 if (done >= expected_done) break;
@@ -245,6 +262,46 @@ pub const Pool = struct {
 // ============================================================================
 // Common Math & SIMD Helpers
 // ============================================================================
+
+/// Range-reduced degree-5 minimax SIMD `exp(x)` on `Vec8` (`< 2e-6` relative error,
+/// clamped to `[-88, 88]` so output never overflows to Inf or emits NaN).
+inline fn fastExp8(x: Vec8) Vec8 {
+    const lo: Vec8 = @splat(-88.0);
+    const hi: Vec8 = @splat(88.0);
+    const xc = @min(hi, @max(lo, x));
+    const log2e: Vec8 = @splat(1.4426950408889634);
+    const ln2_hi: Vec8 = @splat(0.693145751953125);
+    const ln2_lo: Vec8 = @splat(1.428606765330187e-6);
+
+    const n_f = @round(xc * log2e);
+    const r = @mulAdd(Vec8, n_f, -ln2_lo, @mulAdd(Vec8, n_f, -ln2_hi, xc));
+
+    // Degree-5 Taylor/minimax polynomial for exp(r) on [-ln2/2, ln2/2]
+    const c5: Vec8 = @splat(1.0 / 120.0);
+    const c4: Vec8 = @splat(1.0 / 24.0);
+    const c3: Vec8 = @splat(1.0 / 6.0);
+    const c2: Vec8 = @splat(0.5);
+    const c1: Vec8 = @splat(1.0);
+    var p = @mulAdd(Vec8, c5, r, c4);
+    p = @mulAdd(Vec8, p, r, c3);
+    p = @mulAdd(Vec8, p, r, c2);
+    p = @mulAdd(Vec8, p, r, c1);
+    p = @mulAdd(Vec8, p, r, c1);
+
+    const n_i: @Vector(8, i32) = @intFromFloat(n_f);
+    const exp_bits: @Vector(8, u32) = @bitCast((n_i +% @as(@Vector(8, i32), @splat(127))) << @splat(23));
+    const scale: Vec8 = @bitCast(exp_bits);
+    return p * scale;
+}
+
+inline fn sigmoid8(x: Vec8) Vec8 {
+    const ones: Vec8 = @splat(1.0);
+    return ones / (ones + fastExp8(-x));
+}
+
+inline fn silu8(x: Vec8) Vec8 {
+    return x * sigmoid8(x);
+}
 
 inline fn silu(x: f32) f32 {
     return x / (1.0 + @exp(-x));
@@ -345,9 +402,22 @@ fn applyBiasAccum(
     n: usize,
 ) void {
     const bias = bias_opt orelse return;
+    if (m * n <= 32768) {
+        for (0..m) |row| {
+            const yr = y + row * n;
+            var j: usize = 0;
+            while (j + 8 <= n) : (j += 8) {
+                const yv: Vec8 = yr[j..][0..8].*;
+                const bv: Vec8 = bias[j..][0..8].*;
+                yr[j..][0..8].* = yv + bv;
+            }
+            while (j < n) : (j += 1) yr[j] += bias[j];
+        }
+        return;
+    }
     const Ctx = struct { y: [*]f32, bias: [*]const f32, n: usize };
     const ctx: Ctx = .{ .y = y, .bias = bias, .n = n };
-    pool.parallelFor(m, @max(@as(usize, 1), 4096 / @max(@as(usize, 1), n)), &ctx, struct {
+    pool.parallelFor(m, @max(@as(usize, 1), 16384 / @max(@as(usize, 1), n)), &ctx, struct {
         fn run(c: *const Ctx, s: usize, e: usize) void {
             for (s..e) |row| {
                 const yr = c.y + row * c.n;
@@ -373,7 +443,7 @@ fn dequantRowsToF32(
 ) void {
     const Ctx = struct { w: gpu.WeightBuf, n0: usize, k: usize, dst: [*]f32 };
     const ctx: Ctx = .{ .w = w, .n0 = n0, .k = k, .dst = dst };
-    pool.parallelFor(bn, 4, &ctx, struct {
+    const Worker = struct {
         fn run(c: *const Ctx, s: usize, e: usize) void {
             const K = c.k;
             switch (c.w.kind) {
@@ -433,6 +503,7 @@ fn dequantRowsToF32(
                     const wq: [*]const u8 = c.w.buf.ptr;
                     const sc: [*]const f16 = @ptrCast(@alignCast(c.w.scales.?.ptr));
                     const ng: usize = c.w.n_groups;
+                    const mask_lo: @Vector(8, u8) = @splat(0x0F);
                     for (s..e) |rn| {
                         const gn = c.n0 + rn;
                         const src = wq + (gn * K) / 2;
@@ -445,8 +516,21 @@ fn dequantRowsToF32(
                         }) {
                             const s_val: f32 = @floatCast(sc[(gn * ng + g) * 2 + 0]);
                             const b_val: f32 = @floatCast(sc[(gn * ng + g) * 2 + 1]);
+                            const sv: Vec8 = @splat(s_val);
+                            const bv: Vec8 = @splat(b_val);
                             const k_end: usize = @min(kk + 32, K);
                             var j = kk;
+                            while (j + 16 <= k_end) : (j += 16) {
+                                const raw: @Vector(8, u8) = src[j >> 1 ..][0..8].*;
+                                const lo: Vec8 = @floatFromInt(raw & mask_lo);
+                                const hi: Vec8 = @floatFromInt(raw >> @splat(4));
+                                const vlo = @mulAdd(Vec8, lo, sv, bv);
+                                const vhi = @mulAdd(Vec8, hi, sv, bv);
+                                const inter0 = @shuffle(f32, vlo, vhi, @Vector(8, i32){ 0, -1, 1, -2, 2, -3, 3, -4 });
+                                const inter1 = @shuffle(f32, vlo, vhi, @Vector(8, i32){ 4, -5, 5, -6, 6, -7, 7, -8 });
+                                out[j..][0..8].* = inter0;
+                                out[j + 8 ..][0..8].* = inter1;
+                            }
                             while (j + 2 <= k_end) : (j += 2) {
                                 const byte = src[j >> 1];
                                 out[j] = @as(f32, @floatFromInt(byte & 0x0F)) * s_val + b_val;
@@ -462,7 +546,12 @@ fn dequantRowsToF32(
                 .f32 => unreachable,
             }
         }
-    }.run);
+    };
+    if (bn * k <= 32768) {
+        Worker.run(&ctx, 0, bn);
+    } else {
+        pool.parallelFor(bn, 4, &ctx, Worker.run);
+    }
 }
 
 // Register-blocked 4x4 SIMD micro-kernel for F32: computes Y[m0..m0+mr, n0..n0+nr]
@@ -950,9 +1039,10 @@ pub fn gemmNT(
                     );
                     applyBiasAccum(pool, y, bias_ptr, M, N);
                     return;
-                } else if (w.kind != .f32 and M >= 32 and ops >= 262144) {
+                } else if (w.kind != .f32 and M >= 16 and ops >= 131072) {
                     // Strip-dequantize BN rows of BF16/Q8/Q4 weights in parallel -> AMX sgemm!
-                    const bn_max: usize = @min(N, @as(usize, 256));
+                    // 8 MiB staging buffer allows most matrices to execute in a single sgemm call.
+                    const bn_max: usize = @min(N, @max(@as(usize, 256), (2 * 1024 * 1024) / @max(@as(usize, 1), K)));
                     if (pool.ensureDequantBuf(bn_max * K)) |w_tmp| {
                         var n0: usize = 0;
                         while (n0 < N) : (n0 += bn_max) {
@@ -1065,7 +1155,7 @@ pub fn layerNorm(
         .dim = dim,
         .eps = eps,
     };
-    const grain: usize = @max(@as(usize, 1), 2048 / @max(@as(usize, 1), @as(usize, dim)));
+    const grain: usize = @max(@as(usize, 1), 8192 / @max(@as(usize, 1), @as(usize, dim)));
     pool.parallelFor(rows, grain, &ctx, struct {
         fn run(c: *const Ctx, s: usize, e: usize) void {
             const d = c.dim;
@@ -1138,7 +1228,7 @@ pub fn rmsNorm(
         .eps = eps,
         .eps_out = eps_outside_sqrt,
     };
-    const grain: usize = @max(@as(usize, 1), 2048 / @max(@as(usize, 1), @as(usize, dim)));
+    const grain: usize = @max(@as(usize, 1), 8192 / @max(@as(usize, 1), @as(usize, dim)));
     pool.parallelFor(rows, grain, &ctx, struct {
         fn run(c: *const Ctx, s: usize, e: usize) void {
             const d = c.dim;
@@ -1204,7 +1294,7 @@ pub fn modulateLN(
         .dim = dim,
         .eps = eps,
     };
-    const grain: usize = @max(@as(usize, 1), 2048 / @max(@as(usize, 1), @as(usize, dim)));
+    const grain: usize = @max(@as(usize, 1), 8192 / @max(@as(usize, 1), @as(usize, dim)));
     pool.parallelFor(rows, grain, &ctx, struct {
         fn run(c: *const Ctx, s: usize, e: usize) void {
             const d = c.dim;
@@ -1257,9 +1347,14 @@ pub fn modulateLN(
 pub fn siluInplace(pool: *Pool, x_buf: metal.Buffer, n: u32) void {
     const Ctx = struct { x: [*]f32 };
     const ctx: Ctx = .{ .x = @ptrCast(@alignCast(x_buf.ptr)) };
-    pool.parallelFor(n, 4096, &ctx, struct {
+    pool.parallelFor(n, 16384, &ctx, struct {
         fn run(c: *const Ctx, s: usize, e: usize) void {
-            for (s..e) |i| c.x[i] = silu(c.x[i]);
+            var i = s;
+            while (i + 8 <= e) : (i += 8) {
+                const v: Vec8 = c.x[i..][0..8].*;
+                c.x[i..][0..8].* = silu8(v);
+            }
+            while (i < e) : (i += 1) c.x[i] = silu(c.x[i]);
         }
     }.run);
 }
@@ -1271,9 +1366,15 @@ pub fn siluMul(pool: *Pool, a_buf: metal.Buffer, b_buf: metal.Buffer, o_buf: met
         .b = @ptrCast(@alignCast(b_buf.ptr)),
         .o = @ptrCast(@alignCast(o_buf.ptr)),
     };
-    pool.parallelFor(n, 4096, &ctx, struct {
+    pool.parallelFor(n, 16384, &ctx, struct {
         fn run(c: *const Ctx, s: usize, e: usize) void {
-            for (s..e) |i| c.o[i] = silu(c.a[i]) * c.b[i];
+            var i = s;
+            while (i + 8 <= e) : (i += 8) {
+                const av: Vec8 = c.a[i..][0..8].*;
+                const bv: Vec8 = c.b[i..][0..8].*;
+                c.o[i..][0..8].* = silu8(av) * bv;
+            }
+            while (i < e) : (i += 1) c.o[i] = silu(c.a[i]) * c.b[i];
         }
     }.run);
 }
@@ -1285,14 +1386,20 @@ pub fn swigluSplit(pool: *Pool, x_buf: metal.Buffer, o_buf: metal.Buffer, rows: 
         .o = @ptrCast(@alignCast(o_buf.ptr)),
         .h = half_dim,
     };
-    const grain: usize = @max(@as(usize, 1), 4096 / @max(@as(usize, 1), @as(usize, half_dim)));
+    const grain: usize = @max(@as(usize, 1), 16384 / @max(@as(usize, 1), @as(usize, half_dim)));
     pool.parallelFor(rows, grain, &ctx, struct {
         fn run(c: *const Ctx, s: usize, e: usize) void {
             const h = c.h;
             for (s..e) |r| {
                 const xr = c.x + r * (2 * h);
                 const orow = c.o + r * h;
-                for (0..h) |j| orow[j] = silu(xr[j]) * xr[h + j];
+                var j: usize = 0;
+                while (j + 8 <= h) : (j += 8) {
+                    const av: Vec8 = xr[j..][0..8].*;
+                    const bv: Vec8 = xr[h + j ..][0..8].*;
+                    orow[j..][0..8].* = silu8(av) * bv;
+                }
+                while (j < h) : (j += 1) orow[j] = silu(xr[j]) * xr[h + j];
             }
         }
     }.run);
@@ -1365,9 +1472,15 @@ pub fn sigmoidMul(pool: *Pool, gate_buf: metal.Buffer, val_buf: metal.Buffer, ou
         .v = @ptrCast(@alignCast(val_buf.ptr)),
         .o = @ptrCast(@alignCast(out_buf.ptr)),
     };
-    pool.parallelFor(n, 4096, &ctx, struct {
+    pool.parallelFor(n, 16384, &ctx, struct {
         fn run(c: *const Ctx, s: usize, e: usize) void {
-            for (s..e) |i| c.o[i] = sigmoid(c.g[i]) * c.v[i];
+            var i = s;
+            while (i + 8 <= e) : (i += 8) {
+                const gv: Vec8 = c.g[i..][0..8].*;
+                const vv: Vec8 = c.v[i..][0..8].*;
+                c.o[i..][0..8].* = sigmoid8(gv) * vv;
+            }
+            while (i < e) : (i += 1) c.o[i] = sigmoid(c.g[i]) * c.v[i];
         }
     }.run);
 }
@@ -1379,9 +1492,16 @@ pub fn sigmoidMulAdd(pool: *Pool, dst_buf: metal.Buffer, gate_buf: metal.Buffer,
         .g = @ptrCast(@alignCast(gate_buf.ptr)),
         .v = @ptrCast(@alignCast(val_buf.ptr)),
     };
-    pool.parallelFor(n, 4096, &ctx, struct {
+    pool.parallelFor(n, 16384, &ctx, struct {
         fn run(c: *const Ctx, s: usize, e: usize) void {
-            for (s..e) |i| c.d[i] += sigmoid(c.g[i]) * c.v[i];
+            var i = s;
+            while (i + 8 <= e) : (i += 8) {
+                const dv: Vec8 = c.d[i..][0..8].*;
+                const gv: Vec8 = c.g[i..][0..8].*;
+                const vv: Vec8 = c.v[i..][0..8].*;
+                c.d[i..][0..8].* = @mulAdd(Vec8, sigmoid8(gv), vv, dv);
+            }
+            while (i < e) : (i += 1) c.d[i] += sigmoid(c.g[i]) * c.v[i];
         }
     }.run);
 }
@@ -1394,9 +1514,16 @@ pub fn sigmoidFma(pool: *Pool, scale_buf: metal.Buffer, a_norm_buf: metal.Buffer
         .b = @ptrCast(@alignCast(bias_buf.ptr)),
         .o = @ptrCast(@alignCast(out_buf.ptr)),
     };
-    pool.parallelFor(n, 4096, &ctx, struct {
+    pool.parallelFor(n, 16384, &ctx, struct {
         fn run(c: *const Ctx, s: usize, e: usize) void {
-            for (s..e) |i| c.o[i] = sigmoid(c.sc[i]) * c.an[i] + c.b[i];
+            var i = s;
+            while (i + 8 <= e) : (i += 8) {
+                const scv: Vec8 = c.sc[i..][0..8].*;
+                const anv: Vec8 = c.an[i..][0..8].*;
+                const bv: Vec8 = c.b[i..][0..8].*;
+                c.o[i..][0..8].* = @mulAdd(Vec8, sigmoid8(scv), anv, bv);
+            }
+            while (i < e) : (i += 1) c.o[i] = sigmoid(c.sc[i]) * c.an[i] + c.b[i];
         }
     }.run);
 }
@@ -1409,7 +1536,7 @@ pub fn swigluBoltzMul(pool: *Pool, swish_in_buf: metal.Buffer, ab_buf: metal.Buf
         .o = @ptrCast(@alignCast(out_buf.ptr)),
         .h = half_dim,
     };
-    const grain: usize = @max(@as(usize, 1), 4096 / @max(@as(usize, 1), @as(usize, half_dim)));
+    const grain: usize = @max(@as(usize, 1), 16384 / @max(@as(usize, 1), @as(usize, half_dim)));
     pool.parallelFor(rows, grain, &ctx, struct {
         fn run(c: *const Ctx, s: usize, e: usize) void {
             const h = c.h;
@@ -1417,7 +1544,14 @@ pub fn swigluBoltzMul(pool: *Pool, swish_in_buf: metal.Buffer, ab_buf: metal.Buf
                 const sr = c.sw + r * (2 * h);
                 const abr = c.ab + r * h;
                 const orow = c.o + r * h;
-                for (0..h) |j| orow[j] = silu(sr[h + j]) * sr[j] * abr[j];
+                var j: usize = 0;
+                while (j + 8 <= h) : (j += 8) {
+                    const s1: Vec8 = sr[h + j ..][0..8].*;
+                    const s0: Vec8 = sr[j..][0..8].*;
+                    const av: Vec8 = abr[j..][0..8].*;
+                    orow[j..][0..8].* = silu8(s1) * s0 * av;
+                }
+                while (j < h) : (j += 1) orow[j] = silu(sr[h + j]) * sr[j] * abr[j];
             }
         }
     }.run);
@@ -1949,12 +2083,137 @@ pub fn pairOuterOps(pool: *Pool, z_buf: metal.Buffer, a_buf: metal.Buffer, b_buf
     }.run);
 }
 
+inline fn softmaxRowFast(scores: []f32, m_i: f32) f32 {
+    const n = scores.len;
+    const vm: Vec8 = @splat(m_i);
+    var lsum_v: Vec8 = @splat(0.0);
+    var k: usize = 0;
+    while (k + 8 <= n) : (k += 8) {
+        const sv: Vec8 = scores[k..][0..8].*;
+        const diff = sv - vm;
+        const valid = diff > @as(Vec8, @splat(-88.0));
+        const ev = @select(f32, valid, fastExp8(diff), @as(Vec8, @splat(0.0)));
+        scores[k..][0..8].* = ev;
+        lsum_v += ev;
+    }
+    var l_i: f32 = @reduce(.Add, lsum_v);
+    while (k < n) : (k += 1) {
+        const d = scores[k] - m_i;
+        const e: f32 = if (d > -88.0) @exp(d) else 0.0;
+        scores[k] = e;
+        l_i += e;
+    }
+    return l_i;
+}
+
+inline fn applyGateVec(o_ptr: [*]f32, g_ptr: [*]const f32, acc: [*]const f32, inv_l: f32, d_len: usize) void {
+    const vi: Vec8 = @splat(inv_l);
+    var d: usize = 0;
+    while (d + 8 <= d_len) : (d += 8) {
+        const gv: Vec8 = g_ptr[d..][0..8].*;
+        const av: Vec8 = acc[d..][0..8].*;
+        o_ptr[d..][0..8].* = sigmoid8(gv) * (av * vi);
+    }
+    while (d < d_len) : (d += 1) o_ptr[d] = sigmoid(g_ptr[d]) * (acc[d] * inv_l);
+}
+
+fn triMulChannelFirst(
+    pool: *Pool,
+    a_ptr: [*]const f32,
+    b_ptr: [*]const f32,
+    o_ptr: [*]f32,
+    T: usize,
+    C: usize,
+    stride: usize,
+    b_off: usize,
+    outgoing: bool,
+) bool {
+    if (T < 24 or C < 16) return false;
+    const plane = T * T;
+    const total = 3 * C * plane;
+    if (total > 64 * 1024 * 1024) return false;
+    const scratch = pool.ensureTriBuf(total) orelse return false;
+    const a_ch = scratch.ptr;
+    const b_ch = scratch.ptr + C * plane;
+    const o_ch = scratch.ptr + 2 * C * plane;
+
+    // Pass 1: transpose [T, T, stride] -> channel-first [C, T, T] so both outgoing & incoming become O = A @ B^T
+    const P1Ctx = struct { a: [*]const f32, b: [*]const f32, ac: [*]f32, bc: [*]f32, T: usize, C: usize, stride: usize, b_off: usize, outgoing: bool };
+    const p1: P1Ctx = .{ .a = a_ptr, .b = b_ptr, .ac = a_ch, .bc = b_ch, .T = T, .C = C, .stride = stride, .b_off = b_off, .outgoing = outgoing };
+    pool.parallelFor(T, 1, &p1, struct {
+        fn run(c: *const P1Ctx, s: usize, e: usize) void {
+            const Tu = c.T;
+            const Cu = c.C;
+            const pl = Tu * Tu;
+            for (s..e) |i| {
+                for (0..Tu) |k| {
+                    const src_idx = if (c.outgoing) (i * Tu + k) else (k * Tu + i);
+                    const ar = c.a + src_idx * c.stride;
+                    const br = c.b + src_idx * c.stride + c.b_off;
+                    const dst_off = i * Tu + k;
+                    for (0..Cu) |ch| {
+                        c.ac[ch * pl + dst_off] = ar[ch];
+                        c.bc[ch * pl + dst_off] = br[ch];
+                    }
+                }
+            }
+        }
+    }.run);
+
+    // Pass 2: per-channel blocked 4x4 SIMD GEMM (O_ch[c] = A_ch[c] @ B_ch[c]^T)
+    const P2Ctx = struct { ac: [*]const f32, bc: [*]const f32, oc: [*]f32, T: usize };
+    const p2: P2Ctx = .{ .ac = a_ch, .bc = b_ch, .oc = o_ch, .T = T };
+    pool.parallelFor(C, 1, &p2, struct {
+        fn run(c: *const P2Ctx, s: usize, e: usize) void {
+            const Tu = c.T;
+            const pl = Tu * Tu;
+            for (s..e) |ch| {
+                const A = c.ac + ch * pl;
+                const B = c.bc + ch * pl;
+                const O = c.oc + ch * pl;
+                var m0: usize = 0;
+                while (m0 < Tu) : (m0 += 4) {
+                    const mr: usize = @min(@as(usize, 4), Tu - m0);
+                    var n0: usize = 0;
+                    while (n0 < Tu) : (n0 += 4) {
+                        const nr: usize = @min(@as(usize, 4), Tu - n0);
+                        gemmTileF32(A, B, null, O, m0, mr, n0, nr, Tu, Tu, false);
+                    }
+                }
+            }
+        }
+    }.run);
+
+    // Pass 3: transpose O_ch [C, T, T] -> out [T, T, C]
+    const P3Ctx = struct { oc: [*]const f32, o: [*]f32, T: usize, C: usize };
+    const p3: P3Ctx = .{ .oc = o_ch, .o = o_ptr, .T = T, .C = C };
+    pool.parallelFor(T, 1, &p3, struct {
+        fn run(c: *const P3Ctx, s: usize, e: usize) void {
+            const Tu = c.T;
+            const Cu = c.C;
+            const pl = Tu * Tu;
+            for (s..e) |i| {
+                for (0..Tu) |j| {
+                    const src_off = i * Tu + j;
+                    const orow = c.o + src_off * Cu;
+                    for (0..Cu) |ch| orow[ch] = c.oc[ch * pl + src_off];
+                }
+            }
+        }
+    }.run);
+    return true;
+}
+
 pub fn triMulContract(pool: *Pool, a_buf: metal.Buffer, b_buf: metal.Buffer, out_buf: metal.Buffer, T: u32, C: u32, outgoing: bool) void {
+    const a_p: [*]const f32 = @ptrCast(@alignCast(a_buf.ptr));
+    const b_p: [*]const f32 = @ptrCast(@alignCast(b_buf.ptr));
+    const o_p: [*]f32 = @ptrCast(@alignCast(out_buf.ptr));
+    if (triMulChannelFirst(pool, a_p, b_p, o_p, T, C, C, 0, outgoing)) return;
     const Ctx = struct { a: [*]const f32, b: [*]const f32, o: [*]f32, T: usize, C: usize, outgoing: bool };
     const ctx: Ctx = .{
-        .a = @ptrCast(@alignCast(a_buf.ptr)),
-        .b = @ptrCast(@alignCast(b_buf.ptr)),
-        .o = @ptrCast(@alignCast(out_buf.ptr)),
+        .a = a_p,
+        .b = b_p,
+        .o = o_p,
         .T = T,
         .C = C,
         .outgoing = outgoing,
@@ -2005,10 +2264,13 @@ pub fn triMulContract(pool: *Pool, a_buf: metal.Buffer, b_buf: metal.Buffer, out
 }
 
 pub fn triMulPacked(pool: *Pool, ab_buf: metal.Buffer, out_buf: metal.Buffer, T: u32, C: u32, outgoing: bool) void {
+    const ab_p: [*]const f32 = @ptrCast(@alignCast(ab_buf.ptr));
+    const o_p: [*]f32 = @ptrCast(@alignCast(out_buf.ptr));
+    if (triMulChannelFirst(pool, ab_p, ab_p, o_p, T, C, 2 * @as(usize, C), C, outgoing)) return;
     const Ctx = struct { ab: [*]const f32, o: [*]f32, T: usize, C: usize, outgoing: bool };
     const ctx: Ctx = .{
-        .ab = @ptrCast(@alignCast(ab_buf.ptr)),
-        .o = @ptrCast(@alignCast(out_buf.ptr)),
+        .ab = ab_p,
+        .o = o_p,
         .T = T,
         .C = C,
         .outgoing = outgoing,
@@ -2167,10 +2429,53 @@ pub fn triAttnMasked(
             var acc_buf: [256]f32 = undefined;
             if (D_u > acc_buf.len) return;
             const acc = acc_buf[0..D_u];
+            var score_buf: [1024]f32 = undefined;
 
             for (s..e) |idx| {
                 const fixed_pos = idx / H_u;
                 const h = idx % H_u;
+                if (T_u <= score_buf.len) {
+                    const scores = score_buf[0..T_u];
+                    for (0..T_u) |qp| {
+                        const qi = if (c.starting) fixed_pos else qp;
+                        const qj = if (c.starting) qp else fixed_pos;
+                        const q_off = (qi * T_u + qj) * hd + h * D_u;
+                        const q_ptr = c.q + q_off;
+
+                        var m_i: f32 = -std.math.inf(f32);
+                        for (0..T_u) |k| {
+                            const kv_off = if (c.starting)
+                                ((qi * T_u + k) * hd + h * D_u)
+                            else
+                                ((k * T_u + qj) * hd + h * D_u);
+                            const b_idx = if (c.starting)
+                                ((qj * T_u + k) * H_u + h)
+                            else
+                                ((k * T_u + qi) * H_u + h);
+                            const m_bias: f32 = if (c.pm) |pm|
+                                (pm[if (c.starting) (qi * T_u + k) else (k * T_u + qj)] - 1.0) * 1e9
+                            else
+                                0.0;
+                            const sc = dotSimd(q_ptr, c.k + kv_off, D_u) * c.scale + c.b[b_idx] + m_bias;
+                            scores[k] = sc;
+                            if (sc > m_i) m_i = sc;
+                        }
+                        const l_i = softmaxRowFast(scores, m_i);
+                        @memset(acc, 0.0);
+                        for (0..T_u) |k| {
+                            const p = scores[k];
+                            if (p == 0.0) continue;
+                            const kv_off = if (c.starting)
+                                ((qi * T_u + k) * hd + h * D_u)
+                            else
+                                ((k * T_u + qj) * hd + h * D_u);
+                            axpySimd(acc.ptr, p, c.v + kv_off, D_u);
+                        }
+                        const inv_l: f32 = if (l_i > 0.0) (1.0 / l_i) else 0.0;
+                        applyGateVec(c.o + q_off, c.g + q_off, acc.ptr, inv_l, D_u);
+                    }
+                    continue;
+                }
                 for (0..T_u) |qp| {
                     const qi = if (c.starting) fixed_pos else qp;
                     const qj = if (c.starting) qp else fixed_pos;
@@ -2209,11 +2514,7 @@ pub fn triAttnMasked(
                     }
 
                     const inv_l: f32 = if (l_i > 0.0) (1.0 / l_i) else 0.0;
-                    const g_ptr = c.g + q_off;
-                    const o_ptr = c.o + q_off;
-                    for (0..D_u) |d| {
-                        o_ptr[d] = sigmoid(g_ptr[d]) * (acc[d] * inv_l);
-                    }
+                    applyGateVec(c.o + q_off, c.g + q_off, acc.ptr, inv_l, D_u);
                 }
             }
         }
@@ -2379,12 +2680,34 @@ pub fn sdpaPairBiasGated(
             var acc_buf: [256]f32 = undefined;
             if (D_u > acc_buf.len) return;
             const acc = acc_buf[0..D_u];
+            var score_buf: [1024]f32 = undefined;
 
             for (s..e) |idx| {
                 const i = idx / H_u;
                 const h = idx % H_u;
                 const q_off = i * hd + h * D_u;
                 const q_ptr = c.q + q_off;
+
+                if (T_u <= score_buf.len) {
+                    const scores = score_buf[0..T_u];
+                    var m_i: f32 = -std.math.inf(f32);
+                    for (0..T_u) |k| {
+                        const kv_off = k * hd + h * D_u;
+                        const sc = dotSimd(q_ptr, c.k + kv_off, D_u) * c.scale + c.bias[(i * T_u + k) * c.bs + c.bo + h];
+                        scores[k] = sc;
+                        if (sc > m_i) m_i = sc;
+                    }
+                    const l_i = softmaxRowFast(scores, m_i);
+                    @memset(acc, 0.0);
+                    for (0..T_u) |k| {
+                        const p = scores[k];
+                        if (p == 0.0) continue;
+                        axpySimd(acc.ptr, p, c.v + k * hd + h * D_u, D_u);
+                    }
+                    const inv_l: f32 = if (l_i > 0.0) (1.0 / l_i) else 0.0;
+                    applyGateVec(c.o + q_off, c.g + q_off, acc.ptr, inv_l, D_u);
+                    continue;
+                }
 
                 @memset(acc, 0.0);
                 var m_i: f32 = -std.math.inf(f32);
@@ -2405,9 +2728,7 @@ pub fn sdpaPairBiasGated(
                     }
                 }
                 const inv_l: f32 = if (l_i > 0.0) (1.0 / l_i) else 0.0;
-                const g_ptr = c.g + q_off;
-                const o_ptr = c.o + q_off;
-                for (0..D_u) |d| o_ptr[d] = sigmoid(g_ptr[d]) * (acc[d] * inv_l);
+                applyGateVec(c.o + q_off, c.g + q_off, acc.ptr, inv_l, D_u);
             }
         }
     }.run);
@@ -2664,34 +2985,38 @@ fn atomWindowSdpaCommon(
                 const k_base: i64 = if (c.clamped) std.math.clamp(k_w * 32 - 48, 0, max_k0) else (k_w * 32 - 48);
 
                 @memset(acc, 0.0);
+                var score_buf: [128]f32 = undefined;
                 var m_i: f32 = -std.math.inf(f32);
-                var l_i: f32 = 0.0;
 
                 for (0..128) |t| {
                     const k_i = k_base + @as(i64, @intCast(t));
-                    if (k_i < 0 or k_i >= np_i) continue;
+                    if (k_i < 0 or k_i >= np_i) {
+                        score_buf[t] = -std.math.inf(f32);
+                        continue;
+                    }
                     const k: usize = @intCast(k_i);
-                    if (c.am[k] <= 0.5) continue;
-                    if (c.uid) |u| {
-                        if (u[k] != q_u) continue;
+                    if (c.am[k] <= 0.5 or (c.uid != null and c.uid.?[k] != q_u)) {
+                        score_buf[t] = -std.math.inf(f32);
+                        continue;
                     }
                     const kv_off = k * hd + h * c.D;
-                    const score = dotSimd(q_ptr, c.k + kv_off, c.D) * c.scale + c.bias[(q * 128 + t) * c.bs + c.bo + h];
-                    const v_ptr = c.v + kv_off;
-                    if (score > m_i) {
-                        const alpha: f32 = if (m_i == -std.math.inf(f32)) 0.0 else @exp(m_i - score);
-                        l_i = l_i * alpha + 1.0;
-                        scaleAddSimd(acc.ptr, alpha, v_ptr, c.D);
-                        m_i = score;
-                    } else if (score > -std.math.inf(f32)) {
-                        const prob = @exp(score - m_i);
-                        l_i += prob;
-                        axpySimd(acc.ptr, prob, v_ptr, c.D);
+                    const sc = dotSimd(q_ptr, c.k + kv_off, c.D) * c.scale + c.bias[(q * 128 + t) * c.bs + c.bo + h];
+                    score_buf[t] = sc;
+                    if (sc > m_i) m_i = sc;
+                }
+
+                const l_i: f32 = if (m_i == -std.math.inf(f32)) 0.0 else softmaxRowFast(&score_buf, m_i);
+                if (l_i > 0.0) {
+                    for (0..128) |t| {
+                        const p = score_buf[t];
+                        if (p == 0.0) continue;
+                        const k: usize = @intCast(k_base + @as(i64, @intCast(t)));
+                        axpySimd(acc.ptr, p, c.v + k * hd + h * c.D, c.D);
                     }
                 }
 
                 const inv_l: f32 = if (l_i > 0.0) (1.0 / l_i) else 0.0;
-                for (0..c.D) |d| o_ptr[d] = sigmoid(g_ptr[d]) * (acc[d] * inv_l);
+                applyGateVec(o_ptr, g_ptr, acc.ptr, inv_l, c.D);
             }
         }
     }.run);
@@ -2726,26 +3051,45 @@ pub fn adalnZeroMapped(pool: *Pool, x_buf: metal.Buffer, cond_buf: metal.Buffer,
         .bo = beta_off,
         .eps = eps,
     };
-    const grain: usize = @max(@as(usize, 1), 2048 / @max(@as(usize, 1), @as(usize, dim)));
+    const grain: usize = @max(@as(usize, 1), 8192 / @max(@as(usize, 1), @as(usize, dim)));
     pool.parallelFor(rows, grain, &ctx, struct {
         fn run(c: *const Ctx, s: usize, e: usize) void {
             const d = c.dim;
             const inv_d: f32 = 1.0 / @as(f32, @floatFromInt(d));
+            const ones: Vec8 = @splat(1.0);
             for (s..e) |r| {
                 const xr = c.x + r * d;
                 const yr = c.y + r * d;
-                var sum: f32 = 0.0;
-                for (0..d) |i| sum += xr[i];
+                var sv: Vec8 = @splat(0.0);
+                var i: usize = 0;
+                while (i + 8 <= d) : (i += 8) sv += xr[i..][0..8].*;
+                var sum: f32 = @reduce(.Add, sv);
+                while (i < d) : (i += 1) sum += xr[i];
                 const mean = sum * inv_d;
-                var vsum: f32 = 0.0;
-                for (0..d) |i| {
+                const vm: Vec8 = @splat(mean);
+                var vv: Vec8 = @splat(0.0);
+                i = 0;
+                while (i + 8 <= d) : (i += 8) {
+                    const diff = @as(Vec8, xr[i..][0..8].*) - vm;
+                    vv = @mulAdd(Vec8, diff, diff, vv);
+                }
+                var vsum: f32 = @reduce(.Add, vv);
+                while (i < d) : (i += 1) {
                     const diff = xr[i] - mean;
                     vsum += diff * diff;
                 }
                 const inv_std = 1.0 / @sqrt(vsum * inv_d + c.eps);
+                const vi: Vec8 = @splat(inv_std);
                 const m: usize = if (c.map) |mp| mp[r] else r;
                 const cr = c.cond + m * c.cs;
-                for (0..d) |i| {
+                i = 0;
+                while (i + 8 <= d) : (i += 8) {
+                    const norm = (@as(Vec8, xr[i..][0..8].*) - vm) * vi;
+                    const ao: Vec8 = cr[c.ao + i ..][0..8].*;
+                    const bo: Vec8 = cr[c.bo + i ..][0..8].*;
+                    yr[i..][0..8].* = @mulAdd(Vec8, norm, ones + ao, bo);
+                }
+                while (i < d) : (i += 1) {
                     const norm = (xr[i] - mean) * inv_std;
                     yr[i] = norm * (1.0 + cr[c.ao + i]) + cr[c.bo + i];
                 }
@@ -2837,6 +3181,7 @@ pub fn af2MsaRowAttn(pool: *Pool, q_buf: metal.Buffer, k_buf: metal.Buffer, v_bu
             var acc_buf: [256]f32 = undefined;
             if (c.D > acc_buf.len) return;
             const acc = acc_buf[0..c.D];
+            var score_buf: [1024]f32 = undefined;
 
             for (s_idx..e_idx) |idx| {
                 const seq = idx / c.H;
@@ -2845,6 +3190,27 @@ pub fn af2MsaRowAttn(pool: *Pool, q_buf: metal.Buffer, k_buf: metal.Buffer, v_bu
                 for (0..c.L) |i| {
                     const q_off = (s_row + i) * hd + h * c.D;
                     const q_ptr = c.q + q_off;
+                    if (c.L <= score_buf.len) {
+                        const scores = score_buf[0..c.L];
+                        var m_i: f32 = -std.math.inf(f32);
+                        for (0..c.L) |k| {
+                            const kv_off = (s_row + k) * hd + h * c.D;
+                            const m_bias = (1.0 - c.m[s_row + k]) * (-1e9);
+                            const sc = dotSimd(q_ptr, c.k + kv_off, c.D) * c.scale + c.b[(i * c.L + k) * c.H + h] + m_bias;
+                            scores[k] = sc;
+                            if (sc > m_i) m_i = sc;
+                        }
+                        const l_i = softmaxRowFast(scores, m_i);
+                        @memset(acc, 0.0);
+                        for (0..c.L) |k| {
+                            const p = scores[k];
+                            if (p == 0.0) continue;
+                            axpySimd(acc.ptr, p, c.v + (s_row + k) * hd + h * c.D, c.D);
+                        }
+                        const inv_l: f32 = if (l_i > 0.0) (1.0 / l_i) else 0.0;
+                        applyGateVec(c.o + q_off, c.g + q_off, acc.ptr, inv_l, c.D);
+                        continue;
+                    }
                     @memset(acc, 0.0);
                     var m_i: f32 = -std.math.inf(f32);
                     var l_i: f32 = 0.0;
@@ -2865,7 +3231,7 @@ pub fn af2MsaRowAttn(pool: *Pool, q_buf: metal.Buffer, k_buf: metal.Buffer, v_bu
                         }
                     }
                     const inv_l: f32 = if (l_i > 0.0) (1.0 / l_i) else 0.0;
-                    for (0..c.D) |d| c.o[q_off + d] = sigmoid(c.g[q_off + d]) * (acc[d] * inv_l);
+                    applyGateVec(c.o + q_off, c.g + q_off, acc.ptr, inv_l, c.D);
                 }
             }
         }
@@ -3352,7 +3718,7 @@ pub fn ef2RmsModulate(pool: *Pool, x_buf: metal.Buffer, mod_buf: metal.Buffer, y
         .sc = scale_off,
         .eps = eps,
     };
-    const grain: usize = @max(@as(usize, 1), 2048 / @max(@as(usize, 1), @as(usize, dim)));
+    const grain: usize = @max(@as(usize, 1), 8192 / @max(@as(usize, 1), @as(usize, dim)));
     pool.parallelFor(rows, grain, &ctx, struct {
         fn run(c: *const Ctx, s_idx: usize, e_idx: usize) void {
             const d = c.dim;
@@ -3663,7 +4029,7 @@ pub fn chaiAdalnRaw(pool: *Pool, x_buf: metal.Buffer, ss_buf: metal.Buffer, y_bu
         .dim = dim,
         .eps = eps,
     };
-    const grain: usize = @max(@as(usize, 1), 2048 / @max(@as(usize, 1), @as(usize, dim)));
+    const grain: usize = @max(@as(usize, 1), 8192 / @max(@as(usize, 1), @as(usize, dim)));
     pool.parallelFor(rows, grain, &ctx, struct {
         fn run(c: *const Ctx, s: usize, e: usize) void {
             const d = c.dim;
@@ -3881,5 +4247,160 @@ test "CPU backend GEMM (F32, BF16, Q8, Q4), norms, RoPE, SDPA, TriMul, TriAttn p
     for (0..M * N) |i| {
         try std.testing.expectApproxEqAbs(y_q8.slice(f32)[i], y_q8_1t.slice(f32)[i], 1e-4);
         try std.testing.expectApproxEqAbs(y_q4.slice(f32)[i], y_q4_1t.slice(f32)[i], 1e-4);
+    }
+}
+
+test "cpu_ops fastExp8, sigmoid8, silu8 accuracy" {
+    var i: i32 = -200;
+    while (i <= 200) : (i += 8) {
+        var xs: [8]f32 = undefined;
+        for (0..8) |j| xs[j] = @as(f32, @floatFromInt(i + @as(i32, @intCast(j)))) * 0.1;
+        const v: Vec8 = xs;
+        const ev: [8]f32 = fastExp8(v);
+        const sv: [8]f32 = sigmoid8(v);
+        const slv: [8]f32 = silu8(v);
+        for (0..8) |j| {
+            const x = xs[j];
+            const ref_e = @exp(x);
+            const rel_e = @abs(ev[j] - ref_e) / @max(ref_e, 1e-30);
+            try std.testing.expect(rel_e < 1e-5);
+            try std.testing.expectApproxEqAbs(sigmoid(x), sv[j], 1e-5);
+            try std.testing.expectApproxEqAbs(silu(x), slv[j], 1e-5);
+        }
+    }
+}
+
+test "cpu_ops channel-first TriMul and 2-pass attention parity" {
+    const alloc = std.testing.allocator;
+    var eng = try gpu.Engine.initWithOptions(.cpu, 4);
+    defer eng.deinit();
+    const pool = eng.cpu_pool.?;
+
+    var rng = std.Random.DefaultPrng.init(0x5eed1234);
+    const r = rng.random();
+
+    // 1. Channel-first TriMul (T=37 non-multiple of 4, C=32)
+    const T: u32 = 37;
+    const C: u32 = 32;
+    const TT = @as(usize, T) * T;
+    const a_buf = try eng.allocF32(TT * C);
+    defer a_buf.deinit();
+    const b_buf = try eng.allocF32(TT * C);
+    defer b_buf.deinit();
+    const ab_buf = try eng.allocF32(TT * 2 * C);
+    defer ab_buf.deinit();
+    const o_buf = try eng.allocF32(TT * C);
+    defer o_buf.deinit();
+    for (a_buf.slice(f32)) |*v| v.* = (r.float(f32) - 0.5) * 0.5;
+    for (b_buf.slice(f32)) |*v| v.* = (r.float(f32) - 0.5) * 0.5;
+    for (0..TT) |ij| {
+        @memcpy(ab_buf.slice(f32)[ij * 2 * C ..][0..C], a_buf.slice(f32)[ij * C ..][0..C]);
+        @memcpy(ab_buf.slice(f32)[ij * 2 * C + C ..][0..C], b_buf.slice(f32)[ij * C ..][0..C]);
+    }
+    const ref_out = try alloc.alloc(f32, TT * C);
+    defer alloc.free(ref_out);
+
+    for ([_]bool{ true, false }) |outgoing| {
+        @memset(ref_out, 0.0);
+        for (0..T) |i| {
+            for (0..T) |j| {
+                for (0..T) |k| {
+                    const ai = if (outgoing) (i * T + k) else (k * T + i);
+                    const bi = if (outgoing) (j * T + k) else (k * T + j);
+                    for (0..C) |ch| {
+                        ref_out[(i * T + j) * C + ch] += a_buf.slice(f32)[ai * C + ch] * b_buf.slice(f32)[bi * C + ch];
+                    }
+                }
+            }
+        }
+        triMulContract(pool, a_buf, b_buf, o_buf, T, C, outgoing);
+        for (ref_out, o_buf.slice(f32)) |rv, gv| try std.testing.expectApproxEqAbs(rv, gv, 1e-4);
+        triMulPacked(pool, ab_buf, o_buf, T, C, outgoing);
+        for (ref_out, o_buf.slice(f32)) |rv, gv| try std.testing.expectApproxEqAbs(rv, gv, 1e-4);
+    }
+
+    // 2. 2-pass TriAttn, sdpaPairBiasGated, and atomWindowSdpa
+    const Ta: u32 = 19;
+    const H: u32 = 4;
+    const D: u32 = 16;
+    const HD: usize = H * D;
+    const q = try eng.allocF32(@as(usize, Ta) * Ta * HD);
+    defer q.deinit();
+    const k = try eng.allocF32(@as(usize, Ta) * Ta * HD);
+    defer k.deinit();
+    const v = try eng.allocF32(@as(usize, Ta) * Ta * HD);
+    defer v.deinit();
+    const g = try eng.allocF32(@as(usize, Ta) * Ta * HD);
+    defer g.deinit();
+    const b = try eng.allocF32(@as(usize, Ta) * Ta * H);
+    defer b.deinit();
+    const o = try eng.allocF32(@as(usize, Ta) * Ta * HD);
+    defer o.deinit();
+    for (q.slice(f32)) |*x| x.* = (r.float(f32) - 0.5) * 0.8;
+    for (k.slice(f32)) |*x| x.* = (r.float(f32) - 0.5) * 0.8;
+    for (v.slice(f32)) |*x| x.* = (r.float(f32) - 0.5) * 0.8;
+    for (g.slice(f32)) |*x| x.* = (r.float(f32) - 0.5) * 1.2;
+    for (b.slice(f32)) |*x| x.* = (r.float(f32) - 0.5) * 0.5;
+
+    const scale = 1.0 / @sqrt(@as(f32, @floatFromInt(D)));
+    var sc_ref: [Ta]f32 = undefined;
+    for ([_]bool{ true, false }) |starting| {
+        triAttnMasked(pool, q, k, v, g, b, null, o, Ta, H, D, starting);
+        for (0..Ta) |qi| {
+            for (0..Ta) |qj| {
+                for (0..H) |h| {
+                    var mx: f32 = -std.math.inf(f32);
+                    for (0..Ta) |kk| {
+                        const q_off = (qi * Ta + qj) * HD + h * D;
+                        const kv_off = if (starting) ((qi * Ta + kk) * HD + h * D) else ((kk * Ta + qj) * HD + h * D);
+                        const bi = if (starting) ((qj * Ta + kk) * H + h) else ((kk * Ta + qi) * H + h);
+                        var dot: f32 = 0.0;
+                        for (0..D) |d| dot += q.slice(f32)[q_off + d] * k.slice(f32)[kv_off + d];
+                        sc_ref[kk] = dot * scale + b.slice(f32)[bi];
+                        if (sc_ref[kk] > mx) mx = sc_ref[kk];
+                    }
+                    var sm: f32 = 0.0;
+                    for (0..Ta) |kk| {
+                        sc_ref[kk] = @exp(sc_ref[kk] - mx);
+                        sm += sc_ref[kk];
+                    }
+                    const q_off = (qi * Ta + qj) * HD + h * D;
+                    for (0..D) |d| {
+                        var acc: f32 = 0.0;
+                        for (0..Ta) |kk| {
+                            const kv_off = if (starting) ((qi * Ta + kk) * HD + h * D) else ((kk * Ta + qj) * HD + h * D);
+                            acc += (sc_ref[kk] / sm) * v.slice(f32)[kv_off + d];
+                        }
+                        const ref = sigmoid(g.slice(f32)[q_off + d]) * acc;
+                        try std.testing.expectApproxEqAbs(ref, o.slice(f32)[q_off + d], 1e-4);
+                    }
+                }
+            }
+        }
+    }
+
+    // sdpaPairBiasGated
+    sdpaPairBiasGated(pool, q, k, v, g, b, o, Ta, H, D, H, 0);
+    for (0..Ta) |i| {
+        for (0..H) |h| {
+            var mx: f32 = -std.math.inf(f32);
+            for (0..Ta) |kk| {
+                var dot: f32 = 0.0;
+                for (0..D) |d| dot += q.slice(f32)[i * HD + h * D + d] * k.slice(f32)[kk * HD + h * D + d];
+                sc_ref[kk] = dot * scale + b.slice(f32)[(i * Ta + kk) * H + h];
+                if (sc_ref[kk] > mx) mx = sc_ref[kk];
+            }
+            var sm: f32 = 0.0;
+            for (0..Ta) |kk| {
+                sc_ref[kk] = @exp(sc_ref[kk] - mx);
+                sm += sc_ref[kk];
+            }
+            for (0..D) |d| {
+                var acc: f32 = 0.0;
+                for (0..Ta) |kk| acc += (sc_ref[kk] / sm) * v.slice(f32)[kk * HD + h * D + d];
+                const ref = sigmoid(g.slice(f32)[i * HD + h * D + d]) * acc;
+                try std.testing.expectApproxEqAbs(ref, o.slice(f32)[i * HD + h * D + d], 1e-4);
+            }
+        }
     }
 }

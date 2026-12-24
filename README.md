@@ -241,7 +241,16 @@ Screen a fixed receptor target (`--sequence`/`--fasta` + optional `--msa`, `--dn
 
 ### 12. Cross-Platform Pure-Zig SIMD CPU Backend (`--device cpu`, `--threads N`) & Linux Support
 
-Every model in `zfold` (all 9 folding architectures + 3 standalone PLMs + `--inpaint` / `--restraints` / `--symmetry` / `--affinity` / `--screen` / `--embed-only`) runs natively on CPU (`src/cpu_ops.zig`) with zero Metal calls and cross-compiles cleanly to **`x86_64-linux-gnu`** and **`aarch64-linux-gnu`** (`--device auto` picks Metal on Apple Silicon and CPU automatically on Linux).
+Every model in `zfold` (all 9 folding architectures + 3 standalone PLMs + `--inpaint` / `--restraints` / `--symmetry` / `--affinity` / `--screen` / `--embed-only`) runs natively on CPU (`src/cpu_ops.zig`) with zero Metal calls and cross-compiles cleanly to **`x86_64-linux-gnu`** and **`aarch64-linux-gnu`** (`--device auto` picks Metal on Apple Silicon and CPU automatically on Linux). CPU mode now also supports portable zero-copy `mmap` weight caching (`*.zfold_wcache_v1_{mode}.bin`, no Metal required), channel-first 4×4 register-blocked `TriMul`, 2-pass vectorized SIMD attention (`fastExp8`/`sigmoid8`/`silu8`), SIMD Q4 nibble dequantization, and wider 8 MiB macOS AMX (`cblas_sgemm`) GEMM staging.
+
+**CPU Optimization Before vs After (Apple M5 Ultra, `ReleaseFast`, 30 CPU threads; `opt_nc vs base` RMSD `3.4e-4 – 4.4e-4 Å`, `cached vs uncached` bit-exact `0.000000e+00 Å`)**:
+
+| Model & Target (CPU) | Before `real` (Load / Trunk / Diff+Conf) | After Uncached `real` | **After + CPU Cache `real`** (Load / Trunk / Diff+Conf) | Speedup |
+|---|---:|---:|---:|---:|
+| **AlphaFold 3 Q4** (`1UBQ, r=1, 10s`) | `3.77 s` (`293 / 1497 / 1970 ms`) | `2.72 s` | **`2.46 s`** (`8 / 1094 / 1355 ms`) | **`1.53×`** |
+| **Boltz-2 BF16** (`1UBQ, r=1, 10s`) | `4.41 s` (`197 / 1919 / 2129+118 ms`) | `3.12 s` | **`2.92 s`** (`20 / 1360 / 1424+90 ms`) | **`1.51×`** |
+| **OpenFold BF16** (`1UBQ, r=1`) | `1.73 s` (`39 / 1682 ms`) | `1.65 s` | **`1.38 s`** (`11 / 1362 ms`) | **`1.25×`** |
+| **Boltz-2 Q8** (`1L2Y, r=1, 20s`) | `3.11 s` (`338 / 810 / 1882+48 ms`) | `2.93 s` | **`2.62 s`** (`18 / 576 / 1976+37 ms`) | **`1.19×`** |
 
 | Model & Target (Apple M5 Ultra, 30 CPU threads) | Precision | Metal Wall | **CPU Wall** | **CPU vs Metal Parity** |
 |---|---|---:|---:|---|

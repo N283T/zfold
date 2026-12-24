@@ -240,7 +240,7 @@ const MappedArena = struct {
 
     fn deinit(self: MappedArena) void {
         self.buf.deinit();
-        if (comptime metal.enabled) std.posix.munmap(self.mapped);
+        if (comptime builtin.os.tag != .windows) std.posix.munmap(self.mapped);
     }
 };
 
@@ -1128,8 +1128,8 @@ pub const Engine = struct {
 
     pub fn beginWeightCache(self: *Engine, src_path: []const u8, prefer_bf16: bool) void {
         self.last_wcache_status = .none;
-        if (comptime !metal.enabled) return;
-        if (self.dev.isCuda() or self.use_cpu or self.wcache != null) return;
+        if (comptime builtin.os.tag == .windows) return;
+        if (self.dev.isCuda() or self.wcache != null) return;
         if (self.disable_weight_cache or std.c.getenv("ZFOLD_NO_WEIGHT_CACHE") != null) {
             self.last_wcache_status = .skipped;
             return;
@@ -1151,8 +1151,8 @@ pub const Engine = struct {
 
     pub fn beginWeightCacheStore(self: *Engine, store: *const st.Store, prefer_bf16: bool) void {
         self.last_wcache_status = .none;
-        if (comptime !metal.enabled) return;
-        if (self.dev.isCuda() or self.use_cpu or self.wcache != null) return;
+        if (comptime builtin.os.tag == .windows) return;
+        if (self.dev.isCuda() or self.wcache != null) return;
         if (self.disable_weight_cache or std.c.getenv("ZFOLD_NO_WEIGHT_CACHE") != null) {
             self.last_wcache_status = .skipped;
             return;
@@ -1186,8 +1186,8 @@ pub const Engine = struct {
         mt_hi: u64,
         prefer_bf16: bool,
     ) void {
-        if (comptime !metal.enabled) return;
-        if (self.dev.isCuda() or self.use_cpu or self.wcache != null) return;
+        if (comptime builtin.os.tag == .windows) return;
+        if (self.dev.isCuda() or self.wcache != null) return;
         if (self.disable_weight_cache or std.c.getenv("ZFOLD_NO_WEIGHT_CACHE") != null) {
             self.last_wcache_status = .skipped;
             return;
@@ -1239,10 +1239,11 @@ pub const Engine = struct {
             const fsize: usize = @intCast(cstat.size);
             if (fsize < 256 + 65536 or (fsize % page) != 0 or fsize > self.dev.max_buffer) break :replay_blk;
 
+            const prot: std.posix.PROT = if (self.use_cpu) .{ .READ = true } else .{ .READ = true, .WRITE = true };
             const mapped = std.posix.mmap(
                 null,
                 fsize,
-                .{ .READ = true, .WRITE = true },
+                prot,
                 .{ .TYPE = .PRIVATE },
                 cfile.handle,
                 0,
@@ -1262,8 +1263,13 @@ pub const Engine = struct {
             const table_end = std.math.add(usize, @intCast(hdr.table_off), table_bytes) catch break :replay_blk;
             if (hdr.table_off < 256 or (hdr.table_off % 8) != 0 or hdr.payload_end > hdr.table_off or table_end + 65536 > fsize) break :replay_blk;
 
-            var d: metal.Diag = .{};
-            const buf = self.dev.bufferNoCopy(mapped.ptr, mapped.len, &d) catch break :replay_blk;
+            const buf: metal.Buffer = if (self.use_cpu)
+                .{ .obj = null, .ptr = mapped.ptr, .len = mapped.len, .base_off = 0, .cpu_alloc_len = 0, .is_sub = true }
+            else blk: {
+                if (comptime !metal.enabled) break :replay_blk;
+                var d: metal.Diag = .{};
+                break :blk self.dev.bufferNoCopy(mapped.ptr, mapped.len, &d) catch break :replay_blk;
+            };
             errdefer buf.deinit();
 
             const entries_ptr: [*]const CacheEntry = @ptrCast(@alignCast(mapped.ptr + @as(usize, @intCast(hdr.table_off))));
@@ -9008,5 +9014,70 @@ test "Metal WeightCache flags: disable, rebuild, weight_cache_dir, and inspectWe
         defer v.deinit();
         eng.endWeightCache();
         try std.testing.expectEqual(WeightCacheStatus.built, eng.last_wcache_status);
+    }
+}
+
+test "CPU zero-copy WeightCache record/replay bit-exact parity (Q8/Q4/createLinearFromF32)" {
+    if (comptime builtin.os.tag == .windows) return error.SkipZigTest;
+    if (std.c.getenv("ZFOLD_NO_WEIGHT_CACHE") != null) return error.SkipZigTest;
+
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir_len = try tmp.dir.realPath(std.testing.io, &path_buf);
+    const st_path = try std.fs.path.join(alloc, &.{ path_buf[0..dir_len], "cpu_model.safetensors" });
+    defer alloc.free(st_path);
+
+    const N: u32 = 64;
+    const K: u32 = 64;
+    var rng = std.Random.DefaultPrng.init(0xc0ffee42);
+    const r = rng.random();
+    const w_f32 = try alloc.alloc(f32, N * K);
+    defer alloc.free(w_f32);
+    const b_f32 = try alloc.alloc(f32, N);
+    defer alloc.free(b_f32);
+    for (w_f32) |*v| v.* = (r.float(f32) - 0.5) * 0.4;
+    for (b_f32) |*v| v.* = (r.float(f32) - 0.5) * 0.1;
+
+    try st.writeFile(alloc, std.testing.io, st_path, &.{
+        .{ .name = "w", .dtype = .f32, .shape = &.{ N, K }, .f32_data = w_f32 },
+        .{ .name = "b", .dtype = .f32, .shape = &.{N}, .f32_data = b_f32 },
+    }, &.{});
+
+    var store = try st.Store.open(alloc, st_path);
+    defer store.deinit();
+
+    for ([_]QuantMode{ .q8, .q4 }) |qm| {
+        var eng1 = try Engine.initWithOptions(.cpu, 1);
+        defer eng1.deinit();
+        eng1.quant_mode = qm;
+        eng1.bf16_mode = true;
+        eng1.beginWeightCacheStore(&store, true);
+        try std.testing.expect(eng1.wcache != null and eng1.wcache.?.mode == .record);
+        const w1 = try eng1.loadWeight(&store, "w", true);
+        defer w1.deinit();
+        const l1 = try eng1.createLinearFromF32(w_f32, N, K, b_f32, true);
+        defer l1.deinit();
+        eng1.endWeightCache();
+        try std.testing.expectEqual(WeightCacheStatus.built, eng1.last_wcache_status);
+
+        var eng2 = try Engine.initWithOptions(.cpu, 1);
+        defer eng2.deinit();
+        eng2.quant_mode = qm;
+        eng2.bf16_mode = true;
+        eng2.beginWeightCacheStore(&store, true);
+        try std.testing.expect(eng2.wcache != null and eng2.wcache.?.mode == .replay);
+        const w2 = try eng2.loadWeight(&store, "w", true);
+        defer w2.deinit();
+        const l2 = try eng2.createLinearFromF32(w_f32, N, K, b_f32, true);
+        defer l2.deinit();
+        eng2.endWeightCache();
+        try std.testing.expectEqual(WeightCacheStatus.hit, eng2.last_wcache_status);
+        try std.testing.expectEqual(w1.kind, w2.kind);
+        try std.testing.expectEqualSlices(u8, w1.buf.slice(u8), w2.buf.slice(u8));
+        try std.testing.expectEqualSlices(u8, w1.scales.?.slice(u8), w2.scales.?.slice(u8));
+        try std.testing.expectEqualSlices(u8, l1.w.buf.slice(u8), l2.w.buf.slice(u8));
+        try std.testing.expectEqualSlices(u8, l1.b.?.slice(u8), l2.b.?.slice(u8));
     }
 }
