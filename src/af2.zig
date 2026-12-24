@@ -2823,6 +2823,54 @@ fn checkOracle(allocator: Allocator, io: std.Io, dir: []const u8, name: []const 
     std.debug.print("  [af2-oracle] {s: <14} rel_L2={e:.3}  rmse={d:.6}  max_abs={e:.3}\n", .{ name, rel_l2, rmse, max_abs });
 }
 
+/// Write AlphaFold 2 predicted structure as mmCIF into any `std.Io.Writer`.
+pub fn writeCif(w: *std.Io.Writer, inp: *const Af2Input, res: *const Af2Result) !void {
+    const chain_chars = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+    try w.writeAll(
+        \\data_zfold_af2
+        \\#
+        \\loop_
+        \\_atom_site.group_PDB
+        \\_atom_site.id
+        \\_atom_site.type_symbol
+        \\_atom_site.label_atom_id
+        \\_atom_site.label_alt_id
+        \\_atom_site.label_comp_id
+        \\_atom_site.label_asym_id
+        \\_atom_site.label_entity_id
+        \\_atom_site.label_seq_id
+        \\_atom_site.pdbx_PDB_ins_code
+        \\_atom_site.Cartn_x
+        \\_atom_site.Cartn_y
+        \\_atom_site.Cartn_z
+        \\_atom_site.occupancy
+        \\_atom_site.B_iso_or_equiv
+        \\_atom_site.auth_seq_id
+        \\_atom_site.auth_asym_id
+        \\_atom_site.pdbx_PDB_model_num
+        \\
+    );
+    var serial: usize = 1;
+    for (0..inp.L) |i| {
+        const aa: usize = @min(inp.aatype[i], 20);
+        const r3 = af2c.restype_names_3[aa];
+        const ch = chain_chars[@as(usize, @intCast(inp.asym_id[i] - 1)) % chain_chars.len];
+        const res_num = inp.residue_index[i] + 1;
+        const bfac = res.plddt[i];
+        for (0..37) |a| {
+            if (af2c.atom37_mask[aa * 37 + a] == 0.0) continue;
+            const aname = af2c.atom37_names[a];
+            const p = res.pos37[(i * 37 + a) * 3 .. (i * 37 + a + 1) * 3];
+            const elem = aname[0];
+            try w.print(
+                "ATOM {d} {c} {s} . {s} {c} {d} {d} ? {d:.3} {d:.3} {d:.3} 1.00 {d:.2} {d} {c} 1\n",
+                .{ serial, elem, aname, r3, ch, inp.entity_id[i], res_num, p[0], p[1], p[2], bfac, res_num, ch },
+            );
+            serial += 1;
+        }
+    }
+}
+
 /// Write AlphaFold 2 predicted structure to `.cif` (default) or `.pdb`.
 pub fn writeStructure(
     allocator: Allocator,
@@ -2865,50 +2913,10 @@ pub fn writeStructure(
         }
         try out.appendSlice(allocator, "END\n");
     } else {
-        try out.appendSlice(allocator,
-            \\data_zfold_af2
-            \\#
-            \\loop_
-            \\_atom_site.group_PDB
-            \\_atom_site.id
-            \\_atom_site.type_symbol
-            \\_atom_site.label_atom_id
-            \\_atom_site.label_alt_id
-            \\_atom_site.label_comp_id
-            \\_atom_site.label_asym_id
-            \\_atom_site.label_entity_id
-            \\_atom_site.label_seq_id
-            \\_atom_site.pdbx_PDB_ins_code
-            \\_atom_site.Cartn_x
-            \\_atom_site.Cartn_y
-            \\_atom_site.Cartn_z
-            \\_atom_site.occupancy
-            \\_atom_site.B_iso_or_equiv
-            \\_atom_site.auth_seq_id
-            \\_atom_site.auth_asym_id
-            \\_atom_site.pdbx_PDB_model_num
-            \\
-        );
-        var serial: usize = 1;
-        for (0..inp.L) |i| {
-            const aa: usize = @min(inp.aatype[i], 20);
-            const r3 = af2c.restype_names_3[aa];
-            const ch = chain_chars[@as(usize, @intCast(inp.asym_id[i] - 1)) % chain_chars.len];
-            const res_num = inp.residue_index[i] + 1;
-            const bfac = res.plddt[i];
-            for (0..37) |a| {
-                if (af2c.atom37_mask[aa * 37 + a] == 0.0) continue;
-                const aname = af2c.atom37_names[a];
-                const p = res.pos37[(i * 37 + a) * 3 .. (i * 37 + a + 1) * 3];
-                const elem = aname[0];
-                try out.print(
-                    allocator,
-                    "ATOM {d} {c} {s} . {s} {c} {d} {d} ? {d:.3} {d:.3} {d:.3} 1.00 {d:.2} {d} {c} 1\n",
-                    .{ serial, elem, aname, r3, ch, inp.entity_id[i], res_num, p[0], p[1], p[2], bfac, res_num, ch },
-                );
-                serial += 1;
-            }
-        }
+        var aw: std.Io.Writer.Allocating = .init(allocator);
+        defer aw.deinit();
+        try writeCif(&aw.writer, inp, res);
+        try out.appendSlice(allocator, aw.written());
     }
 
     const file = try std.Io.Dir.cwd().createFile(io, path, .{});

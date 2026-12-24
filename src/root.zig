@@ -36,6 +36,7 @@ pub const protenix2 = @import("protenix2.zig");
 pub const esm2 = @import("esm2.zig");
 pub const chai1 = @import("chai1.zig");
 pub const cif_writer = @import("cif_writer.zig");
+pub const serve = @import("serve.zig");
 
 test {
     _ = metal;
@@ -64,4 +65,5 @@ test {
     _ = protenix2;
     _ = esm2;
     _ = chai1;
+    _ = serve;
 }

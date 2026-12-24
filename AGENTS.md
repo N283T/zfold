@@ -50,7 +50,9 @@ zig fmt --check build.zig build.zig.zon src/*.zig
 - `src/sf2.zig` — SimpleFold2 `BioMoleculeFlowTransformer` (auto-inferred dims for 155M/410M/850M/3B), `sampleMany`, and `forwardConfidenceLatents`.
 - `src/confidence.zig` — SimpleFold2 `ConfidenceHead` and AF3 confidence metrics.
 - `src/cif_writer.zig` — mmCIF (`.cif`) and PDB (`.pdb`) output writer with optional per-atom pLDDT B-factors.
-- `src/main.zig` — Unified CLI entrypoint (`--model 155m|410m|850m|3b|boltz2`, `--msa`, `--recycles`, `--num-samples`, `--confidence`, `--json-summary`, plus cache/readiness flags `--doctor`, `--list-cache`, `--clear-cache`, `--warm-cache`, `--no-weight-cache`, `--rebuild-weight-cache`, `--weight-cache-dir`, and `[cache hit]`/`[cache built]` load tags).
+- `src/serve.zig` — Resident multi-model inference server (`--serve` newline-delimited JSON-over-stdio daemon and `--serve-http [HOST:]PORT` pure-Zig HTTP/1.1 REST API using `std.Io.net`) with shared `ModelPool` slots across all 9 folding models, `affinity`, and 3 PLMs (`esmc`/`esm2`/`e1`), inline mmCIF serialization, `preload`/`unload`/`ping`/`models`/`quit`, and unit tests.
+- `src/af2.zig` — AlphaFold 2 & OpenFold engine (`writeCif` factored out for zero-temp-file inline mmCIF responses in `serve.zig`).
+- `src/main.zig` — Unified CLI entrypoint (`--model 155m|410m|850m|3b|boltz2`, `--msa`, `--recycles`, `--num-samples`, `--confidence`, `--json-summary`, plus `--doctor`, `--setup-weights`, `--serve`, `--serve-http`, `--list-cache`, `--clear-cache`, `--warm-cache`, `--no-weight-cache`, `--rebuild-weight-cache`, `--weight-cache-dir`, and `[cache hit]`/`[cache built]` load tags).
 
 ## Rules & Conventions
 

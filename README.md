@@ -275,7 +275,31 @@ zig build test --summary all
 ./zig-out/bin/zfold --model boltz2 --bf16 --no-weight-cache --sequence ...
 ./zig-out/bin/zfold --model boltz2 --bf16 --rebuild-weight-cache --sequence ...
 ./zig-out/bin/zfold --model boltz2 --bf16 --weight-cache-dir /path/to/cache --sequence ...
+
+# Transparent upstream weight setup & licenses (never bundles weights)
+./zig-out/bin/zfold --setup-weights
+./zig-out/bin/zfold --setup-weights --model af2,boltz2,af3
+
+# Resident multi-model server (zero weight load & zero page-wiring across requests)
+# 1) Newline-delimited JSON-over-stdio daemon
+./zig-out/bin/zfold --serve --model boltz2 --bf16 --affinity
+# 2) Pure-Zig HTTP/1.1 REST API (GET /health, /v1/models; POST /v1/{fold,embed,preload,unload,quit})
+./zig-out/bin/zfold --serve-http 127.0.0.1:18765 --model openfold,esmfold2 --q8
+curl -sS -X POST http://127.0.0.1:18765/v1/fold -H 'Content-Type: application/json' \
+  -d '{"model":"esmfold2","sequence":"MQIFVKTLTGKTITLEVEPSDTIENVKAKIQDKEGIPPDQQRLIFAGKQLEDGRTLSDYNIQKESTLHLVLRLRGG","return_cif":true}'
 ```
+
+#### Resident Server Steady-State Latency (`--serve` / `--serve-http`, Apple M5 Ultra, `ReleaseFast`)
+
+Keeping models resident in unified GPU memory eliminates both weight loading and lazy `mmap` page-wiring after the first warm-up request (verified bit-exact `0.000000e+00 Å` raw RMSD and `0.000000e+00` `mean|ΔB|` vs CLI for `boltz2`):
+
+| Mode & Model (Target) | Req #1 (incl. 1× GPU page-wire) | **Req #2+ (steady-state)** | Notes |
+|---|---:|---:|---|
+| **`--serve` Boltz-2 BF16** (`1UBQ, r=3, 50s`) | `656.7 ms` | **`467.4 ms`** | Preload `41 ms [cache hit]`; `1.84×` faster than warm-cache CLI |
+| **`--serve` Boltz-2 BF16 + Affinity** (`1L2Y+Asp, r=1, 10s`) | — | **`149.0 ms`** | Preload `1 ms`; `dG=-7.790 kcal/mol`, `P=0.1883` |
+| **`--serve-http` ESMFold2 + ESMC-6B Q8** (`1UBQ`) | `2331.2 ms` | **`383.0 ms`** | **6.2B params in 0.38 s/seq** (`2.48×` faster than warm CLI, `7.7×` vs warm-OS uncached) |
+| **`--serve-http` ESMC-6B Q8 Embed** (`1UBQ, 2560-d`) | — | **`97.0 ms`** | Reuses resident `esmc` slot shared with `esmfold2` |
+| **`--serve-http` OpenFold Q8** (`1UBQ, return_cif=true`) | `449.7 ms` | **`437.3 ms`** | Returns `40.3 KB` inline mmCIF JSON |
 
 ### Model Weights
 

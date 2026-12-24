@@ -84,6 +84,9 @@ const usage_text =
     \\      --clear-cache        Delete GPU weight cache files (all, or filtered by --model; never deletes .safetensors)
     \\      --warm-cache         Pre-build GPU weight cache(s) for --model (comma-separated allowed) and exit
     \\      --doctor             Report GPU/Metal 4/MPP status, installed models, and weight cache summary
+    \\      --setup-weights      Show upstream weight sources/licenses; with --model m1,m2 download direct safetensors or print export commands
+    \\      --serve              Run resident multi-model JSON-over-stdio daemon (preloads --model if passed)
+    \\      --serve-http SPEC    Run resident HTTP/1.1 REST server on PORT or HOST:PORT (/health, /v1/models, /v1/fold, /v1/embed, /v1/preload, /v1/unload, /v1/quit)
     \\      --bench-kernels      Run Metal GEMM/TriMul/SDPA kernel microbenchmarks and exit
     \\      --cache-dir DIR      Weight cache root (default: ~/.cache/simplefold2)
     \\      --boltz2-dir DIR     Override Boltz-2 safetensors directory (default: ~/.cache/zfold/boltz2)
@@ -202,6 +205,9 @@ const Config = struct {
     clear_cache: bool = false,
     warm_cache: bool = false,
     doctor: bool = false,
+    setup_weights: bool = false,
+    serve_stdio: bool = false,
+    serve_http: ?[]const u8 = null,
     bench_kernels: bool = false,
     threads: usize = 0,
     cache_dir: ?[]const u8 = null,
@@ -563,6 +569,12 @@ fn parseArgs(arena: std.mem.Allocator, args: []const []const u8) !Config {
             c.warm_cache = true;
         } else if (std.mem.eql(u8, a, "--doctor")) {
             c.doctor = true;
+        } else if (std.mem.eql(u8, a, "--setup-weights")) {
+            c.setup_weights = true;
+        } else if (std.mem.eql(u8, a, "--serve")) {
+            c.serve_stdio = true;
+        } else if (std.mem.eql(u8, a, "--serve-http")) {
+            c.serve_http = nextVal(args, &i, a);
         } else if (std.mem.eql(u8, a, "--bench-kernels")) {
             c.bench_kernels = true;
         } else if (std.mem.eql(u8, a, "-q") or std.mem.eql(u8, a, "--quiet")) {
@@ -576,7 +588,7 @@ fn parseArgs(arena: std.mem.Allocator, args: []const []const u8) !Config {
     c.template_paths = try tmpl_arr.toOwnedSlice(arena);
     c.pocket_specs = try pocket_arr.toOwnedSlice(arena);
     c.contact_specs = try contact_arr.toOwnedSlice(arena);
-    const has_any = (c.list_cache or c.clear_cache or c.warm_cache or c.doctor or c.bench_kernels or c.input_spec_path != null or c.embed_batch != null or c.sequence != null or c.fasta != null or c.dna != null or c.rna != null or c.smiles_list.len > 0 or c.ccd_list.len > 0 or c.input_structure != null);
+    const has_any = (c.list_cache or c.clear_cache or c.warm_cache or c.doctor or c.setup_weights or c.serve_stdio or c.serve_http != null or c.bench_kernels or c.input_spec_path != null or c.embed_batch != null or c.sequence != null or c.fasta != null or c.dna != null or c.rna != null or c.smiles_list.len > 0 or c.ccd_list.len > 0 or c.input_structure != null);
     if (!has_any) fail("provide --input, --embed-batch, --sequence, --fasta, --dna, --rna, --smiles, --ccd, or --input-structure (see --help)", .{});
     return c;
 }
@@ -1406,6 +1418,10 @@ pub fn main(init: std.process.Init) !void {
         try runClearCache(arena, io, &cfg, home, sf2_cache_env, wcache_dir_env);
         return;
     }
+    if (cfg.setup_weights) {
+        try runSetupWeights(arena, io, &cfg, home, sf2_cache_env);
+        return;
+    }
 
     var eng = zfold.gpu.Engine.initWithOptions(cfg.device_mode, cfg.threads) catch |err| fail("Compute engine init: {s}", .{@errorName(err)});
     defer eng.deinit();
@@ -1422,6 +1438,10 @@ pub fn main(init: std.process.Init) !void {
     }
     if (cfg.warm_cache) {
         try runWarmCache(arena, gpa, io, &eng, &cfg, home, sf2_cache_env, no_wcache_env);
+        return;
+    }
+    if (cfg.serve_stdio or cfg.serve_http != null) {
+        try runServeMode(arena, gpa, io, &eng, &cfg, home, sf2_cache_env);
         return;
     }
     if (cfg.bench_kernels) {
@@ -7221,6 +7241,275 @@ fn runWarmCache(
             }
         } else {
             fail("unknown model '{s}' for --warm-cache", .{mname});
+        }
+    }
+}
+
+fn runServeMode(
+    arena: std.mem.Allocator,
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    eng: *zfold.gpu.Engine,
+    cfg: *const Config,
+    home: []const u8,
+    sf2_cache_env: ?[]const u8,
+) !void {
+    const sf2_root = cfg.cache_dir orelse (sf2_cache_env orelse try std.fs.path.join(arena, &.{ home, ".cache", "simplefold2" }));
+    const b2_dir = cfg.boltz2_dir orelse try std.fs.path.join(arena, &.{ home, ".cache", "zfold", "boltz2" });
+    const af3_dir = cfg.af3_dir orelse try std.fs.path.join(arena, &.{ home, ".cache", "zfold", "af3" });
+    const px2_dir = cfg.protenix2_dir orelse try std.fs.path.join(arena, &.{ home, ".cache", "zfold", "protenix2" });
+    const chai_dir = cfg.chai1_dir orelse try std.fs.path.join(arena, &.{ home, ".cache", "zfold", "chai1" });
+    const ef2_dir = cfg.esmfold2_dir orelse try std.fs.path.join(arena, &.{ home, ".cache", "zfold", "esmfold2" });
+    const be2_dir = cfg.bioemu2_dir orelse try std.fs.path.join(arena, &.{ home, ".cache", "zfold", "bioemu2" });
+    const af2_dir = try std.fs.path.join(arena, &.{ home, ".cache", "zfold", "af2" });
+    const of_path = cfg.openfold_weights orelse cfg.af2_weights orelse try std.fs.path.join(arena, &.{ home, ".cache", "zfold", "openfold", "model.safetensors" });
+
+    const paths = zfold.serve.ServePaths{
+        .boltz2_model = try std.fs.path.join(arena, &.{ b2_dir, "model.safetensors" }),
+        .boltz2_aff = cfg.boltz2_aff orelse try std.fs.path.join(arena, &.{ b2_dir, "affinity.safetensors" }),
+        .af3_model = try std.fs.path.join(arena, &.{ af3_dir, "model.safetensors" }),
+        .protenix2_model = try std.fs.path.join(arena, &.{ px2_dir, "model.safetensors" }),
+        .chai1_model = try std.fs.path.join(arena, &.{ chai_dir, "model.safetensors" }),
+        .chai1_esm2 = try std.fs.path.join(arena, &.{ chai_dir, "esm2_3b.safetensors" }),
+        .esmfold2_model = try std.fs.path.join(arena, &.{ ef2_dir, "model.safetensors" }),
+        .af2_model = cfg.af2_weights orelse try std.fs.path.join(arena, &.{ af2_dir, "model_1_ptm.safetensors" }),
+        .af2_multimer_model = cfg.af2_weights orelse try std.fs.path.join(arena, &.{ af2_dir, "model_1_multimer_v3.safetensors" }),
+        .openfold_model = of_path,
+        .bioemu2_model = try std.fs.path.join(arena, &.{ be2_dir, "model.safetensors" }),
+        .esmc_dir = cfg.esmc_dir orelse try std.fs.path.join(arena, &.{ sf2_root, "esmc-6b" }),
+        .e1_dir = cfg.e1_dir orelse try std.fs.path.join(arena, &.{ sf2_root, "e1-600m" }),
+        .ccd_dir = cfg.ccd_dir,
+        .home = home,
+    };
+
+    const defaults = zfold.serve.ServeDefaults{
+        .version = build_options.version,
+        .default_model = if (cfg.model_set) cfg.model else "boltz2",
+        .bf16 = cfg.bf16,
+        .recycles = cfg.recycles,
+        .steps = cfg.steps,
+        .steps_set = cfg.steps_set,
+        .seed = cfg.seed,
+        .step_scale = cfg.step_scale,
+        .n_msa = cfg.n_msa,
+        .affinity = cfg.affinity,
+        .affinity_mw_correction = cfg.affinity_mw_correction,
+        .quiet = cfg.quiet,
+    };
+
+    var state = zfold.serve.ServerState.init(gpa, io, eng, paths, defaults);
+    defer state.deinit();
+
+    if (cfg.model_set) {
+        var it = std.mem.splitScalar(u8, cfg.model, ',');
+        var first_model: ?[]const u8 = null;
+        while (it.next()) |raw| {
+            const m = std.mem.trim(u8, raw, " \t\r\n");
+            if (m.len == 0) continue;
+            if (first_model == null) first_model = m;
+            const t0 = std.Io.Clock.awake.now(io);
+            state.pool.preload(m, false) catch |err| fail("preload '{s}': {s}", .{ m, @errorName(err) });
+            if (!cfg.quiet) std.debug.print("[serve] Preloaded {s} in {d:.0} ms{s}\n", .{ m, elapsedMs(t0, std.Io.Clock.awake.now(io)), eng.lastWeightCacheTag() });
+        }
+        if (first_model) |fm| state.defaults.default_model = fm;
+    }
+    if (cfg.affinity) {
+        const t0 = std.Io.Clock.awake.now(io);
+        state.pool.preload("affinity", false) catch |err| fail("preload 'affinity': {s}", .{@errorName(err)});
+        if (!cfg.quiet) std.debug.print("[serve] Preloaded affinity in {d:.0} ms{s}\n", .{ elapsedMs(t0, std.Io.Clock.awake.now(io)), eng.lastWeightCacheTag() });
+    }
+
+    if (cfg.serve_http) |bind_spec| {
+        try zfold.serve.runHttp(&state, bind_spec);
+    } else {
+        try zfold.serve.runStdio(&state);
+    }
+}
+
+fn runSetupWeights(
+    arena: std.mem.Allocator,
+    io: std.Io,
+    cfg: *const Config,
+    home: []const u8,
+    sf2_cache_env: ?[]const u8,
+) !void {
+    const sf2_root = cfg.cache_dir orelse (sf2_cache_env orelse try std.fs.path.join(arena, &.{ home, ".cache", "simplefold2" }));
+    const b2_dir = cfg.boltz2_dir orelse try std.fs.path.join(arena, &.{ home, ".cache", "zfold", "boltz2" });
+    const af3_dir = cfg.af3_dir orelse try std.fs.path.join(arena, &.{ home, ".cache", "zfold", "af3" });
+    const af2_dir = try std.fs.path.join(arena, &.{ home, ".cache", "zfold", "af2" });
+    const of_path = cfg.openfold_weights orelse try std.fs.path.join(arena, &.{ home, ".cache", "zfold", "openfold", "model.safetensors" });
+    const px2_dir = cfg.protenix2_dir orelse try std.fs.path.join(arena, &.{ home, ".cache", "zfold", "protenix2" });
+    const chai_dir = cfg.chai1_dir orelse try std.fs.path.join(arena, &.{ home, ".cache", "zfold", "chai1" });
+    const ef2_dir = cfg.esmfold2_dir orelse try std.fs.path.join(arena, &.{ home, ".cache", "zfold", "esmfold2" });
+    const be2_dir = cfg.bioemu2_dir orelse try std.fs.path.join(arena, &.{ home, ".cache", "zfold", "bioemu2" });
+
+    const WeightSpec = struct {
+        id: []const u8,
+        path: []const u8,
+        license: []const u8,
+        direct_url: ?[]const u8,
+        setup_hint: []const u8,
+    };
+
+    const specs = [_]WeightSpec{
+        .{
+            .id = "boltz2",
+            .path = try std.fs.path.join(arena, &.{ b2_dir, "model.safetensors" }),
+            .license = "MIT (boltz-community/boltz-2)",
+            .direct_url = null,
+            .setup_hint = "uv run scripts/export_boltz2_safetensors.py <boltz2_conf.ckpt> ~/.cache/zfold/boltz2/model.safetensors",
+        },
+        .{
+            .id = "affinity",
+            .path = cfg.boltz2_aff orelse try std.fs.path.join(arena, &.{ b2_dir, "affinity.safetensors" }),
+            .license = "MIT (boltz-community/boltz-2)",
+            .direct_url = null,
+            .setup_hint = "uv run scripts/export_boltz2_aff_safetensors.py <boltz2_aff.ckpt> ~/.cache/zfold/boltz2/affinity.safetensors",
+        },
+        .{
+            .id = "af3",
+            .path = try std.fs.path.join(arena, &.{ af3_dir, "model.safetensors" }),
+            .license = "AF3 Non-Commercial (DeepMind, requires approval)",
+            .direct_url = null,
+            .setup_hint = "uv run scripts/export_af3_safetensors.py ~/.cache/zfold/af3/af3.bin.zst ~/.cache/zfold/af3/model.safetensors",
+        },
+        .{
+            .id = "af2",
+            .path = cfg.af2_weights orelse try std.fs.path.join(arena, &.{ af2_dir, "model_1_ptm.safetensors" }),
+            .license = "CC BY 4.0 (DeepMind via biofold-jl/alphafold2)",
+            .direct_url = "https://huggingface.co/biofold-jl/alphafold2/resolve/main/model_1_ptm.safetensors",
+            .setup_hint = "direct download supported via --setup-weights --model af2",
+        },
+        .{
+            .id = "af2-multimer",
+            .path = try std.fs.path.join(arena, &.{ af2_dir, "model_1_multimer_v3.safetensors" }),
+            .license = "CC BY 4.0 (DeepMind via biofold-jl/alphafold2)",
+            .direct_url = "https://huggingface.co/biofold-jl/alphafold2/resolve/main/model_1_multimer_v3.safetensors",
+            .setup_hint = "direct download supported via --setup-weights --model af2-multimer",
+        },
+        .{
+            .id = "openfold",
+            .path = of_path,
+            .license = "Apache 2.0 (OpenFold)",
+            .direct_url = null,
+            .setup_hint = "uv run scripts/export_openfold_safetensors.py <finetuning_no_templ_ptm_1.pt> ~/.cache/zfold/openfold/model.safetensors",
+        },
+        .{
+            .id = "protenix2",
+            .path = try std.fs.path.join(arena, &.{ px2_dir, "model.safetensors" }),
+            .license = "Apache 2.0 (ByteDance Protenix-2)",
+            .direct_url = null,
+            .setup_hint = "uv run scripts/export_protenix2_safetensors.py <protenix_base_default_v2.0.0.pt> ~/.cache/zfold/protenix2/model.safetensors",
+        },
+        .{
+            .id = "chai1",
+            .path = try std.fs.path.join(arena, &.{ chai_dir, "model.safetensors" }),
+            .license = "Apache 2.0 (Chai Discovery Chai-1)",
+            .direct_url = null,
+            .setup_hint = "uv run scripts/export_chai1_safetensors.py <chai1_models_v2> ~/.cache/zfold/chai1/",
+        },
+        .{
+            .id = "esmfold2",
+            .path = try std.fs.path.join(arena, &.{ ef2_dir, "model.safetensors" }),
+            .license = "MIT / Upstream Biohub terms (biohub/ESMFold2-Experimental-Fast)",
+            .direct_url = "https://huggingface.co/biohub/ESMFold2-Experimental-Fast/resolve/main/model.safetensors",
+            .setup_hint = "direct download supported via --setup-weights --model esmfold2 (+ ESMC-6B)",
+        },
+        .{
+            .id = "bioemu2",
+            .path = try std.fs.path.join(arena, &.{ be2_dir, "model.safetensors" }),
+            .license = "MIT (Microsoft BioEmu2-preview)",
+            .direct_url = null,
+            .setup_hint = "uv run scripts/export_bioemu2_safetensors.py <checkpoint.ckpt> ~/.cache/zfold/bioemu2/model.safetensors",
+        },
+        .{
+            .id = "e1",
+            .path = try std.fs.path.join(arena, &.{ sf2_root, "e1-600m", "model.safetensors" }),
+            .license = "Upstream Profluent-Bio E1-600M license",
+            .direct_url = null,
+            .setup_hint = "hf download Profluent-Bio/E1-600m --local-dir ~/.cache/simplefold2/e1-600m",
+        },
+        .{
+            .id = "esmc",
+            .path = try std.fs.path.join(arena, &.{ sf2_root, "esmc-6b", "model.safetensors" }),
+            .license = "EvolutionaryScale / Biohub ESMC-6B terms",
+            .direct_url = null,
+            .setup_hint = "hf download biohub/ESMC-6B --local-dir ~/.cache/simplefold2/esmc-6b",
+        },
+        .{
+            .id = "155m",
+            .path = try std.fs.path.join(arena, &.{ sf2_root, "simplefold2_155m", "model.safetensors" }),
+            .license = "Apple SimpleFold2 license",
+            .direct_url = null,
+            .setup_hint = "hf download apple/SimpleFold2 --local-dir ~/.cache/simplefold2/simplefold2_155m",
+        },
+    };
+
+    std.debug.print("zfold {s} — weight setup (weights are never bundled; upstream licenses apply)\n\n", .{build_options.version});
+    if (!cfg.model_set) {
+        std.debug.print("  {s:<14} {s:<8} {s:<10} {s}\n", .{ "MODEL", "STATE", "DOWNLOAD", "LICENSE" });
+        for (specs) |sp| {
+            const ready = zfold.safetensors.statFingerprint(arena, io, sp.path) != null;
+            std.debug.print("  {s:<14} {s:<8} {s:<10} {s}\n", .{
+                sp.id,
+                if (ready) "READY" else "missing",
+                if (sp.direct_url != null) "direct" else "export",
+                sp.license,
+            });
+        }
+        std.debug.print("\nTip: pass --setup-weights --model <m1,m2,...> to download direct checkpoints or show export commands.\n", .{});
+        return;
+    }
+
+    var it = std.mem.splitScalar(u8, cfg.model, ',');
+    while (it.next()) |raw| {
+        const name = std.mem.trim(u8, raw, " \t\r\n");
+        if (name.len == 0) continue;
+        var matched: ?WeightSpec = null;
+        for (specs) |sp| {
+            if (std.mem.eql(u8, sp.id, name) or
+                (std.mem.eql(u8, name, "of") and std.mem.eql(u8, sp.id, "openfold")) or
+                (std.mem.eql(u8, name, "ef2") and std.mem.eql(u8, sp.id, "esmfold2")) or
+                (std.mem.eql(u8, name, "px2") and std.mem.eql(u8, sp.id, "protenix2")))
+            {
+                matched = sp;
+                break;
+            }
+        }
+        const sp = matched orelse {
+            std.debug.print("[setup-weights] {s}: unknown model id\n", .{name});
+            continue;
+        };
+        if (zfold.safetensors.statFingerprint(arena, io, sp.path) != null) {
+            std.debug.print("[setup-weights] {s}: READY ({s}) | License: {s}\n", .{ sp.id, sp.path, sp.license });
+            continue;
+        }
+        if (sp.direct_url) |url| {
+            std.debug.print("[setup-weights] {s}: downloading from {s}\n  License: {s}\n  Target:  {s}\n", .{ sp.id, url, sp.license, sp.path });
+            if (std.fs.path.dirname(sp.path)) |dir| {
+                if (dir.len > 0) try std.Io.Dir.cwd().createDirPath(io, dir);
+            }
+            const part_path = try std.fmt.allocPrint(arena, "{s}.part", .{sp.path});
+            var child = try std.process.spawn(io, .{
+                .argv = &.{ "curl", "-fL", "--retry", "3", "-o", part_path, url },
+            });
+            const term = try child.wait(io);
+            switch (term) {
+                .exited => |code| {
+                    if (code != 0) {
+                        std.Io.Dir.cwd().deleteFile(io, part_path) catch {};
+                        fail("curl failed for {s} (exit {d})", .{ sp.id, code });
+                    }
+                },
+                else => {
+                    std.Io.Dir.cwd().deleteFile(io, part_path) catch {};
+                    fail("curl terminated abnormally for {s}", .{sp.id});
+                },
+            }
+            try std.Io.Dir.cwd().rename(part_path, std.Io.Dir.cwd(), sp.path, io);
+            std.debug.print("[setup-weights] {s}: downloaded cleanly.\n", .{sp.id});
+        } else {
+            std.debug.print("[setup-weights] {s}: missing ({s})\n  License: {s}\n  Setup:   {s}\n", .{ sp.id, sp.path, sp.license, sp.setup_hint });
         }
     }
 }
