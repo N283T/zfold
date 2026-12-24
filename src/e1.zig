@@ -74,6 +74,8 @@ pub const Model = struct {
     pub fn load(allocator: Allocator, eng: *gpu.Engine, path: []const u8) !Model {
         var store = try st.Store.open(allocator, path);
         defer store.deinit();
+        eng.beginWeightCacheStore(&store, true);
+        errdefer eng.abortWeightCache();
 
         const tok_info = store.get("model.embed_tokens.weight") orelse return error.MissingTensor;
         const embed_tokens = try allocator.alloc(f32, tok_info.numel());
@@ -145,6 +147,7 @@ pub const Model = struct {
             loaded += 1;
         }
 
+        eng.endWeightCache();
         return .{
             .allocator = allocator,
             .embed_tokens = embed_tokens,

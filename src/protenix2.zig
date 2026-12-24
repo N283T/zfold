@@ -1443,6 +1443,8 @@ pub const Model = struct {
     pub fn load(allocator: Allocator, eng: *gpu.Engine, path: []const u8, bf16: bool) !Model {
         var store = try st.Store.open(allocator, path);
         defer store.deinit();
+        eng.beginWeightCacheStore(&store, bf16);
+        errdefer eng.abortWeightCache();
 
         var b: [256]u8 = undefined;
         var input_enc = try AtomEncW.load(eng, &store, "input_embedder.atom_attention_encoder", false, bf16);
@@ -1572,6 +1574,7 @@ pub const Model = struct {
         const conf_plddt_w = try eng.loadF32(&store, "confidence_head.plddt_weight");
         errdefer conf_plddt_w.deinit();
 
+        eng.endWeightCache();
         return .{
             .allocator = allocator,
             .input_enc = input_enc,

@@ -1880,6 +1880,8 @@ pub const Model = struct {
     pub fn load(allocator: Allocator, eng: *gpu.Engine, path: []const u8, bf16: bool) !Model {
         var store = try st.Store.open(allocator, path);
         defer store.deinit();
+        eng.beginWeightCacheStore(&store, bf16);
+        errdefer eng.abortWeightCache();
 
         var b: [256]u8 = undefined;
         var cond_enc = try AtomEncW.load(eng, &store, "cond_enc", false, bf16);
@@ -2060,6 +2062,7 @@ pub const Model = struct {
             }
         }
 
+        eng.endWeightCache();
         return .{
             .allocator = allocator,
             .cond_enc = cond_enc,

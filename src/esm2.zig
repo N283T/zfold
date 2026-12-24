@@ -93,6 +93,8 @@ pub const Esm2Model = struct {
     pub fn load(allocator: Allocator, eng: *gpu.Engine, path: []const u8, prefer_bf16: bool) !Esm2Model {
         var store = try st.Store.open(allocator, path);
         defer store.deinit();
+        eng.beginWeightCacheStore(&store, prefer_bf16);
+        errdefer eng.abortWeightCache();
 
         const embed_tokens = try allocator.alloc(f32, VOCAB_SIZE * HIDDEN_DIM);
         errdefer allocator.free(embed_tokens);
@@ -128,6 +130,7 @@ pub const Esm2Model = struct {
         const final_ln_b = try eng.loadF32(&store, "emb_layer_norm_after.bias");
         errdefer final_ln_b.deinit();
 
+        eng.endWeightCache();
         return .{
             .allocator = allocator,
             .embed_tokens = embed_tokens,

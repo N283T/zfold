@@ -814,9 +814,12 @@ pub const AffinityModel = struct {
     /// Load Boltz-2 affinity ensemble (`affinity_module1` + `affinity_module2`).
     /// Official Boltz-2 runs both affinity modules in FP32 (`prefer_bf16 = false`).
     pub fn load(allocator: Allocator, eng: *gpu.Engine, store: *const st.Store, prefer_bf16: bool) !AffinityModel {
+        eng.beginWeightCacheStore(store, prefer_bf16);
+        errdefer eng.abortWeightCache();
         var mod1 = try AffinityModule.load(allocator, eng, store, "affinity_module1", 8, prefer_bf16);
         errdefer mod1.deinit();
         const mod2 = try AffinityModule.load(allocator, eng, store, "affinity_module2", 4, prefer_bf16);
+        eng.endWeightCache();
         return .{
             .allocator = allocator,
             .mod1 = mod1,

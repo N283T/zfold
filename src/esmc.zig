@@ -66,6 +66,8 @@ pub const Model = struct {
     pub fn load(allocator: Allocator, eng: *gpu.Engine, path: []const u8, bf16_weights: bool) !Model {
         var store = try st.Store.open(allocator, path);
         defer store.deinit();
+        eng.beginWeightCacheStore(&store, bf16_weights);
+        errdefer eng.abortWeightCache();
 
         const embed_k = try findKey(&store, "esmc.embed.weight", "embed.weight");
         const embed_info = store.get(embed_k).?;
@@ -169,6 +171,7 @@ pub const Model = struct {
             loaded += 1;
         }
 
+        eng.endWeightCache();
         return .{
             .allocator = allocator,
             .embed = embed,

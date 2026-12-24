@@ -167,6 +167,8 @@ pub const ConfidenceHead = struct {
     pub fn load(allocator: Allocator, eng: *gpu.Engine, confidence_file: []const u8) !ConfidenceHead {
         var store = try st.Store.open(allocator, confidence_file);
         defer store.deinit();
+        eng.beginWeightCacheStore(&store, false);
+        errdefer eng.abortWeightCache();
 
         const s_trunk_ln = try LayerNormWeights.load(eng, &store, "s_trunk_ln");
         errdefer s_trunk_ln.deinit();
@@ -257,6 +259,7 @@ pub const ConfidenceHead = struct {
         const plddt_weight = try eng.loadF32(&store, "plddt_weight");
         errdefer plddt_weight.deinit();
 
+        eng.endWeightCache();
         return .{
             .allocator = allocator,
             .hidden_size = s_combine_proj.out_dim,

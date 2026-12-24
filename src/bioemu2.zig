@@ -780,6 +780,8 @@ pub const BioEmu2 = struct {
     ro_to_out_lin: gpu.Linear, // [3, 384]
 
     pub fn load(allocator: Allocator, eng: *gpu.Engine, store: *const st.Store, prefer_bf16: bool) !BioEmu2 {
+        eng.beginWeightCacheStore(store, prefer_bf16);
+        errdefer eng.abortWeightCache();
         var b: [256]u8 = undefined;
 
         // 1. InputEmbedder
@@ -862,6 +864,7 @@ pub const BioEmu2 = struct {
         const ro_to_out_norm = try pf.LayerNorm.load(eng, store, "structure_module.readout.to_out.0", true, false);
         const ro_to_out_lin = try eng.loadLinear(store, "structure_module.readout.to_out.1", false, false);
 
+        eng.endWeightCache();
         return .{
             .allocator = allocator,
             .in_atom_embed = in_atom_embed,

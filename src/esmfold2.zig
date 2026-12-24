@@ -1187,6 +1187,8 @@ pub const Model = struct {
     pub fn load(allocator: Allocator, eng: *gpu.Engine, path: []const u8, bf16: bool) !Model {
         var store = try st.Store.open(allocator, path);
         defer store.deinit();
+        eng.beginWeightCacheStore(&store, bf16);
+        errdefer eng.abortWeightCache();
 
         var m: Model = undefined;
         m.allocator = allocator;
@@ -1287,6 +1289,7 @@ pub const Model = struct {
         m.conf_plddt_w = try eng.loadF32(&store, "confidence_head.plddt_weight");
         m.conf_pae_head = try eng.loadLinear(&store, "confidence_head.pae_head", false, false);
 
+        eng.endWeightCache();
         return m;
     }
 

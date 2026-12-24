@@ -58,6 +58,9 @@ pub const TensorInfo = struct {
 
 const MappedShard = struct {
     data: []align(std.heap.page_size_min) const u8,
+    file_size: u64,
+    mtime_lo: u64,
+    mtime_hi: u64,
 
     fn open(path: []const u8) !MappedShard {
         var threaded: std.Io.Threaded = .init_single_threaded;
@@ -67,6 +70,7 @@ const MappedShard = struct {
         const stat = try file.stat(io);
         if (stat.size < 8) return error.InvalidSafetensors;
         const size: usize = @intCast(stat.size);
+        const mt_u128: u128 = @bitCast(@as(i128, stat.mtime.nanoseconds));
         const mapped = try posix.mmap(
             null,
             size,
@@ -75,7 +79,12 @@ const MappedShard = struct {
             file.handle,
             0,
         );
-        return .{ .data = mapped };
+        return .{
+            .data = mapped,
+            .file_size = @intCast(stat.size),
+            .mtime_lo = @truncate(mt_u128),
+            .mtime_hi = @truncate(mt_u128 >> 64),
+        };
     }
 
     fn deinit(self: MappedShard) void {
@@ -83,11 +92,51 @@ const MappedShard = struct {
     }
 };
 
+fn hashMixU64(h: *u64, v: u64) void {
+    for (std.mem.asBytes(&v)) |c| {
+        h.* ^= c;
+        h.* *%= 1099511628211;
+    }
+}
+
 pub const Store = struct {
     allocator: Allocator,
     arena: std.heap.ArenaAllocator,
     shards: std.ArrayList(MappedShard) = .empty,
     tensors: std.StringHashMapUnmanaged(TensorInfo) = .empty,
+    cache_base_path: []const u8 = "",
+    fingerprint_size: u64 = 0,
+    fingerprint_lo: u64 = 0,
+    fingerprint_hi: u64 = 0,
+
+    fn finalizeFingerprint(self: *Store) void {
+        if (self.shards.items.len == 0) return;
+        if (self.shards.items.len == 1) {
+            const s = self.shards.items[0];
+            self.fingerprint_size = s.file_size;
+            self.fingerprint_lo = s.mtime_lo;
+            self.fingerprint_hi = s.mtime_hi;
+            return;
+        }
+        var total_size: u64 = 0;
+        var h_lo: u64 = 14695981039346656037;
+        var h_hi: u64 = 0x9e3779b97f4a7c15;
+        for (self.shards.items, 0..) |s, idx| {
+            total_size +%= s.file_size;
+            const i64_idx: u64 = @intCast(idx);
+            hashMixU64(&h_lo, i64_idx);
+            hashMixU64(&h_lo, s.file_size);
+            hashMixU64(&h_lo, s.mtime_lo);
+            hashMixU64(&h_lo, s.mtime_hi);
+            hashMixU64(&h_hi, s.mtime_hi);
+            hashMixU64(&h_hi, s.file_size);
+            hashMixU64(&h_hi, i64_idx);
+            hashMixU64(&h_hi, s.mtime_lo);
+        }
+        self.fingerprint_size = total_size;
+        self.fingerprint_lo = h_lo;
+        self.fingerprint_hi = h_hi;
+    }
 
     /// Open a single `.safetensors` file or a directory containing either
     /// `model.safetensors` or `model.safetensors.index.json` + shards.
@@ -103,6 +152,8 @@ pub const Store = struct {
 
         if (std.mem.endsWith(u8, path, ".safetensors")) {
             try store.addShard(path);
+            store.cache_base_path = try store.arena.allocator().dupe(u8, path);
+            store.finalizeFingerprint();
             return store;
         }
 
@@ -111,6 +162,8 @@ pub const Store = struct {
         defer allocator.free(single);
         if (std.Io.Dir.cwd().access(io, single, .{})) |_| {
             try store.addShard(single);
+            store.cache_base_path = try store.arena.allocator().dupe(u8, single);
+            store.finalizeFingerprint();
             return store;
         } else |_| {}
 
@@ -139,6 +192,8 @@ pub const Store = struct {
             defer allocator.free(full);
             try store.addShard(full);
         }
+        store.cache_base_path = try std.fs.path.join(store.arena.allocator(), &.{ path, "model.safetensors" });
+        store.finalizeFingerprint();
         return store;
     }
 

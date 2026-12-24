@@ -2611,12 +2611,7 @@ fn runBoltz2(
     if (!cfg.quiet) std.debug.print("[1/4] Loading Boltz-2 ({s}, bf16={any})...\n", .{ st_path, cfg.bf16 });
     var store = zfold.safetensors.Store.open(gpa, st_path) catch |err| fail("Boltz-2 open ({s}): {s}", .{ st_path, @errorName(err) });
     defer store.deinit();
-    eng.beginWeightCache(st_path, cfg.bf16);
-    var model = zfold.boltz2.Boltz2.load(gpa, eng, &store, cfg.bf16) catch |err| {
-        eng.abortWeightCache();
-        fail("Boltz-2 load: {s}", .{@errorName(err)});
-    };
-    eng.endWeightCache();
+    var model = zfold.boltz2.Boltz2.load(gpa, eng, &store, cfg.bf16) catch |err| fail("Boltz-2 load: {s}", .{@errorName(err)});
     defer model.deinit();
     const t1 = std.Io.Clock.awake.now(io);
     if (!cfg.quiet) std.debug.print("      Boltz-2 loaded in {d:.0} ms\n", .{elapsedMs(t0, t1)});

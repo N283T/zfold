@@ -219,6 +219,8 @@ pub const Model = struct {
     pub fn load(allocator: Allocator, eng: *gpu.Engine, path: []const u8, bf16_weights: bool) !Model {
         var store = try st.Store.open(allocator, path);
         defer store.deinit();
+        eng.beginWeightCacheStore(&store, bf16_weights);
+        errdefer eng.abortWeightCache();
 
         const e1_info = store.get("esm_combine.0") orelse return error.MissingTensor;
         const esm_combine_e1 = try allocator.alloc(f32, e1_info.numel());
@@ -295,6 +297,7 @@ pub const Model = struct {
         const vel_linear = try eng.loadLinear(&store, "velocity_module.linear", true, false);
         errdefer vel_linear.deinit();
 
+        eng.endWeightCache();
         return .{
             .allocator = allocator,
             .hidden_size = residue_input_proj.proj.out_dim,

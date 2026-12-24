@@ -2353,6 +2353,8 @@ pub const Boltz2 = struct {
     conf_pde_inter: gpu.Linear, // [64, 128]
 
     pub fn load(allocator: Allocator, eng: *gpu.Engine, store: *const st.Store, prefer_bf16: bool) !Boltz2 {
+        eng.beginWeightCacheStore(store, prefer_bf16);
+        errdefer eng.abortWeightCache();
         var b: [256]u8 = undefined;
 
         const in_atom_encoder = try AtomEncoder.load(eng, store, "input_embedder.atom_encoder", false, prefer_bf16);
@@ -2556,6 +2558,7 @@ pub const Boltz2 = struct {
         const conf_pde_intra = try eng.loadLinear(store, "confidence_module.confidence_heads.to_pde_intra_logits", false, false);
         const conf_pde_inter = try eng.loadLinear(store, "confidence_module.confidence_heads.to_pde_inter_logits", false, false);
 
+        eng.endWeightCache();
         return .{
             .allocator = allocator,
             .in_atom_encoder = in_atom_encoder,

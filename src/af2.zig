@@ -1728,6 +1728,8 @@ pub const AlphaFold2 = struct {
     tm_linear: ?gpu.Linear,
 
     pub fn load(allocator: Allocator, eng: *gpu.Engine, store: *const st.Store, prefer_bf16: bool) !AlphaFold2 {
+        eng.beginWeightCacheStore(store, prefer_bf16);
+        errdefer eng.abortWeightCache();
         const is_multimer = store.get("structure_module.fold.ipa.linear_k.weight") != null;
         const has_tm = store.get("aux_heads.tm.linear.weight") != null;
 
@@ -1804,6 +1806,7 @@ pub const AlphaFold2 = struct {
         const template_embedder = try TemplateEmbedder.load(allocator, eng, store, is_multimer, prefer_bf16);
         errdefer if (template_embedder) |te| te.deinit();
 
+        eng.endWeightCache();
         return .{
             .allocator = allocator,
             .eng = eng,

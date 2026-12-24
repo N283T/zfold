@@ -1739,6 +1739,8 @@ pub const Model = struct {
     pub fn load(allocator: Allocator, eng: *gpu.Engine, path: []const u8, bf16: bool) !Model {
         var store = try st.Store.open(allocator, path);
         defer store.deinit();
+        eng.beginWeightCacheStore(&store, bf16);
+        errdefer eng.abortWeightCache();
 
         // Feature embedding
         var fe_atom = try eng.loadLinear(&store, "fe.input_projs.ATOM.0", true, bf16);
@@ -1915,6 +1917,7 @@ pub const Model = struct {
         var conf_plddt = try eng.loadLinear(&store, "conf.plddt_projection", false, bf16);
         errdefer conf_plddt.deinit();
 
+        eng.endWeightCache();
         return .{
             .allocator = allocator,
             .fe_atom = fe_atom,
