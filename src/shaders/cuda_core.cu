@@ -1868,3 +1868,329 @@ extern "C" __global__ void gather_add_masked(
         dst[(u64)i * p.dim + d] += src[(u64)idx[i] * p.dim + d];
     }
 }
+
+// ============================================================================
+// LoRA Fine-Tuning FP32 Forward/Backward Kernels (mirroring ops.metal)
+// ============================================================================
+
+__device__ __forceinline__ void train_win_bounds_cu(u32 li, u32 L, u32 n_queries, u32 n_keys, u32 &lo, u32 &hi) {
+    if (n_queries == 0u) {
+        lo = 0u;
+        hi = L;
+        return;
+    }
+    const int nq = (int)n_queries;
+    const int nk = (int)n_keys;
+    const int block_start = ((int)li / nq) * nq;
+    const int off_lo = (nk - nq) / 2;
+    const int off_hi = (nq + nk) / 2;
+    lo = (u32)max(0, block_start - off_lo);
+    hi = (u32)min((int)L, block_start + off_hi);
+}
+
+extern "C" __global__ void sdpa_train_fwd(
+    const float * __restrict__ Q,
+    const float * __restrict__ K,
+    const float * __restrict__ V,
+    float * __restrict__ O,
+    float * __restrict__ lse,
+    SdpaTrainParams p
+) {
+    const u32 qi = blockIdx.x;
+    const u32 hi = blockIdx.y;
+    const u32 lane = threadIdx.x;
+    if (qi >= p.L || hi >= p.H) return;
+    u32 lo, hi_b;
+    train_win_bounds_cu(qi, p.L, p.n_queries, p.n_keys, lo, hi_b);
+    const u64 q_off = ((u64)qi * p.H + hi) * p.D;
+    float q_reg[8], o_acc[8];
+    u32 c = 0u;
+    for (u32 d = lane; d < p.D; d += 32u, c++) { q_reg[c] = Q[q_off + d]; o_acc[c] = 0.0f; }
+    float m_max = -INFINITY_F, s_sum = 0.0f;
+    for (u32 kj = lo; kj < hi_b; kj++) {
+        const u64 kv_off = ((u64)kj * p.H + hi) * p.D;
+        float dot = 0.0f;
+        u32 ci = 0u;
+        for (u32 d = lane; d < p.D; d += 32u, ci++) dot += q_reg[ci] * K[kv_off + d];
+        const float score = warp_sum(dot) * p.scale;
+        const float m_new = fmaxf(m_max, score);
+        const float alpha = (m_max == -INFINITY_F) ? 0.0f : expf(m_max - m_new);
+        const float p_v = expf(score - m_new);
+        s_sum = s_sum * alpha + p_v;
+        m_max = m_new;
+        ci = 0u;
+        for (u32 d = lane; d < p.D; d += 32u, ci++) o_acc[ci] = o_acc[ci] * alpha + p_v * V[kv_off + d];
+    }
+    const float inv_s = (s_sum > 0.0f) ? (1.0f / s_sum) : 0.0f;
+    u32 ci = 0u;
+    for (u32 d = lane; d < p.D; d += 32u, ci++) O[q_off + d] = o_acc[ci] * inv_s;
+    if (lane == 0u) lse[(u64)hi * p.L + qi] = (s_sum > 0.0f) ? (m_max + logf(s_sum)) : -INFINITY_F;
+}
+
+extern "C" __global__ void sdpa_train_bwd_q(
+    const float * __restrict__ Q,
+    const float * __restrict__ K,
+    const float * __restrict__ V,
+    const float * __restrict__ O,
+    const float * __restrict__ dO,
+    const float * __restrict__ lse,
+    float * __restrict__ dQ,
+    float * __restrict__ delta,
+    SdpaTrainParams p
+) {
+    const u32 qi = blockIdx.x;
+    const u32 hi = blockIdx.y;
+    const u32 lane = threadIdx.x;
+    if (qi >= p.L || hi >= p.H) return;
+    u32 lo, hi_b;
+    train_win_bounds_cu(qi, p.L, p.n_queries, p.n_keys, lo, hi_b);
+    const u64 q_off = ((u64)qi * p.H + hi) * p.D;
+    float q_reg[8], do_reg[8], dq_acc[8];
+    float d_dot = 0.0f;
+    u32 c = 0u;
+    for (u32 d = lane; d < p.D; d += 32u, c++) {
+        q_reg[c] = Q[q_off + d];
+        const float dov = dO[q_off + d];
+        do_reg[c] = dov;
+        dq_acc[c] = 0.0f;
+        d_dot += dov * O[q_off + d];
+    }
+    const float del = warp_sum(d_dot);
+    if (lane == 0u) delta[(u64)hi * p.L + qi] = del;
+    const float lse_q = lse[(u64)hi * p.L + qi];
+    for (u32 kj = lo; kj < hi_b; kj++) {
+        const u64 kv_off = ((u64)kj * p.H + hi) * p.D;
+        float qk = 0.0f, dp = 0.0f;
+        u32 ci = 0u;
+        for (u32 d = lane; d < p.D; d += 32u, ci++) { qk += q_reg[ci] * K[kv_off + d]; dp += do_reg[ci] * V[kv_off + d]; }
+        const float score = warp_sum(qk) * p.scale;
+        const float dp_s = warp_sum(dp);
+        const float ds = p.scale * expf(score - lse_q) * (dp_s - del);
+        ci = 0u;
+        for (u32 d = lane; d < p.D; d += 32u, ci++) dq_acc[ci] += ds * K[kv_off + d];
+    }
+    u32 ci = 0u;
+    for (u32 d = lane; d < p.D; d += 32u, ci++) dQ[q_off + d] = dq_acc[ci];
+}
+
+extern "C" __global__ void sdpa_train_bwd_kv(
+    const float * __restrict__ Q,
+    const float * __restrict__ K,
+    const float * __restrict__ V,
+    const float * __restrict__ dO,
+    const float * __restrict__ lse,
+    const float * __restrict__ delta,
+    float * __restrict__ dK,
+    float * __restrict__ dV,
+    SdpaTrainParams p
+) {
+    const u32 kj = blockIdx.x;
+    const u32 hi = blockIdx.y;
+    const u32 lane = threadIdx.x;
+    if (kj >= p.L || hi >= p.H) return;
+    u32 q_lo = 0u, q_hi = p.L;
+    if (p.n_queries > 0u) {
+        const int nq = (int)p.n_queries, nk = (int)p.n_keys;
+        q_lo = (u32)max(0, (int)kj - (nq + nk) / 2);
+        q_hi = (u32)min((int)p.L, (int)kj + (nk - nq) / 2 + nq);
+    }
+    const u64 kv_off = ((u64)kj * p.H + hi) * p.D;
+    float k_reg[8], v_reg[8], dk_acc[8], dv_acc[8];
+    u32 c = 0u;
+    for (u32 d = lane; d < p.D; d += 32u, c++) { k_reg[c] = K[kv_off + d]; v_reg[c] = V[kv_off + d]; dk_acc[c] = 0.0f; dv_acc[c] = 0.0f; }
+    for (u32 qi = q_lo; qi < q_hi; qi++) {
+        if (p.n_queries > 0u) {
+            u32 wlo, whi;
+            train_win_bounds_cu(qi, p.L, p.n_queries, p.n_keys, wlo, whi);
+            if (kj < wlo || kj >= whi) continue;
+        }
+        const u64 q_off = ((u64)qi * p.H + hi) * p.D;
+        float qk = 0.0f, dp = 0.0f;
+        u32 ci = 0u;
+        for (u32 d = lane; d < p.D; d += 32u, ci++) { qk += Q[q_off + d] * k_reg[ci]; dp += dO[q_off + d] * v_reg[ci]; }
+        const float score = warp_sum(qk) * p.scale;
+        const float dp_s = warp_sum(dp);
+        const float p_ij = expf(score - lse[(u64)hi * p.L + qi]);
+        const float ds = p.scale * p_ij * (dp_s - delta[(u64)hi * p.L + qi]);
+        ci = 0u;
+        for (u32 d = lane; d < p.D; d += 32u, ci++) { dk_acc[ci] += ds * Q[q_off + d]; dv_acc[ci] += p_ij * dO[q_off + d]; }
+    }
+    u32 ci = 0u;
+    for (u32 d = lane; d < p.D; d += 32u, ci++) { dK[kv_off + d] = dk_acc[ci]; dV[kv_off + d] = dv_acc[ci]; }
+}
+
+extern "C" __global__ void rms_norm_bwd_dx(
+    const float * __restrict__ X,
+    const float * __restrict__ W,
+    const float * __restrict__ dY,
+    float * __restrict__ dX,
+    RmsNormBwdParams p
+) {
+    const u32 row = blockIdx.x, lane = threadIdx.x;
+    if (row >= p.rows) return;
+    const u64 off = (u64)row * p.dim;
+    const bool eps_out = (p.flags & 1u) != 0u;
+    const bool accum = (p.flags & 2u) != 0u;
+    float sq = 0.0f, dot = 0.0f;
+    for (u32 j = lane; j < p.dim; j += 32u) { const float xv = X[off + j]; sq += xv * xv; dot += dY[off + j] * W[j] * xv; }
+    sq = warp_sum(sq); dot = warp_sum(dot);
+    const float inv_d = 1.0f / (float)p.dim;
+    const float ms = sq * inv_d, rms_raw = sqrtf(ms);
+    const float denom = eps_out ? (rms_raw + p.eps) : sqrtf(ms + p.eps);
+    const float inv_r = 1.0f / denom;
+    const float coef = eps_out ? ((rms_raw > 0.0f) ? (dot * inv_d * inv_r / (denom * rms_raw)) : 0.0f) : (dot * inv_d * inv_r * inv_r * inv_r);
+    for (u32 j = lane; j < p.dim; j += 32u) {
+        const float gv = dY[off + j] * W[j] * inv_r - X[off + j] * coef;
+        dX[off + j] = accum ? (dX[off + j] + gv) : gv;
+    }
+}
+
+extern "C" __global__ void rope_nd_bwd(
+    float * __restrict__ dX,
+    const float * __restrict__ cos_tab,
+    const float * __restrict__ sin_tab,
+    RopeNDParams p
+) {
+    const u32 half_d = p.D >> 1;
+    const u32 pair = blockIdx.x * blockDim.x + threadIdx.x;
+    const u32 hi = blockIdx.y;
+    const u32 li = blockIdx.z;
+    if (pair >= half_d || hi >= p.H || li >= p.L) return;
+    const u64 off = ((u64)li * p.H + hi) * p.D + pair * 2u;
+    const float dy0 = dX[off], dy1 = dX[off + 1u];
+    const float c = cos_tab[(u64)li * half_d + pair], s = sin_tab[(u64)li * half_d + pair];
+    dX[off] = dy0 * c + dy1 * s;
+    dX[off + 1u] = -dy0 * s + dy1 * c;
+}
+
+extern "C" __global__ void pack_dqkv(
+    const float * __restrict__ dQ,
+    const float * __restrict__ dK,
+    const float * __restrict__ dV,
+    float * __restrict__ dQKV,
+    SplitQkvParams p
+) {
+    const u32 c = blockIdx.x * blockDim.x + threadIdx.x;
+    const u32 li = blockIdx.y;
+    if (c >= p.C || li >= p.L) return;
+    const u64 src = (u64)li * p.C + c;
+    const u64 dst = (u64)li * (3u * p.C) + c;
+    dQKV[dst] = dQ[src]; dQKV[dst + p.C] = dK[src]; dQKV[dst + 2u * p.C] = dV[src];
+}
+
+extern "C" __global__ void silu_mul_bwd(
+    const float * __restrict__ u,
+    const float * __restrict__ v,
+    const float * __restrict__ dz,
+    float * __restrict__ du,
+    float * __restrict__ dv,
+    u32 n
+) {
+    const u32 i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    const float xv = u[i], s = 1.0f / (1.0f + expf(-xv)), dzv = dz[i];
+    dv[i] = dzv * (xv * s);
+    du[i] = dzv * v[i] * s * (1.0f + xv * (1.0f - s));
+}
+
+extern "C" __global__ void gated_add_bwd_mul(
+    const float * __restrict__ dy,
+    const float * __restrict__ mod6,
+    float * __restrict__ dproj,
+    GateParams p
+) {
+    const u32 c = blockIdx.x * blockDim.x + threadIdx.x;
+    const u32 r = blockIdx.y;
+    if (c >= p.dim || r >= p.rows) return;
+    const u64 idx = (u64)r * p.dim + c;
+    dproj[idx] = dy[idx] * mod6[p.gate_off + c];
+}
+
+extern "C" __global__ void modulate_ln_bwd_dx(
+    const float * __restrict__ X,
+    const float * __restrict__ mod6,
+    const float * __restrict__ dY,
+    float * __restrict__ dX,
+    ModBwdParams p
+) {
+    const u32 row = blockIdx.x, tid = threadIdx.x, tg_size = blockDim.x;
+    if (row >= p.rows) return;
+    __shared__ float sbuf[32];
+    const u64 off = (u64)row * p.dim;
+    const float inv_d = 1.0f / (float)p.dim;
+    float sum = 0.0f;
+    for (u32 j = tid; j < p.dim; j += tg_size) sum += X[off + j];
+    const float mean = block_sum(sum, sbuf, tid, tg_size) * inv_d;
+    float vsum = 0.0f;
+    for (u32 j = tid; j < p.dim; j += tg_size) { const float d = X[off + j] - mean; vsum += d * d; }
+    const float inv_std = rsqrtf(block_sum(vsum, sbuf, tid, tg_size) * inv_d + p.eps);
+    float c1 = 0.0f, c2 = 0.0f;
+    for (u32 j = tid; j < p.dim; j += tg_size) {
+        const float xh = (X[off + j] - mean) * inv_std;
+        const float dxh = dY[off + j] * (1.0f + mod6[p.scale_off + j]);
+        c1 += dxh; c2 += dxh * xh;
+    }
+    const float m1 = block_sum(c1, sbuf, tid, tg_size) * inv_d;
+    const float m2 = block_sum(c2, sbuf, tid, tg_size) * inv_d;
+    const bool accum = (p.dx_accum != 0u);
+    for (u32 j = tid; j < p.dim; j += tg_size) {
+        const float xh = (X[off + j] - mean) * inv_std;
+        const float dxh = dY[off + j] * (1.0f + mod6[p.scale_off + j]);
+        const float gv = inv_std * (dxh - m1 - xh * m2);
+        dX[off + j] = accum ? (dX[off + j] + gv) : gv;
+    }
+}
+
+extern "C" __global__ void layer_norm_bwd_dx(
+    const float * __restrict__ X,
+    const float * __restrict__ gamma,
+    const float * __restrict__ dY,
+    float * __restrict__ dX,
+    NormParams p
+) {
+    const u32 row = blockIdx.x, tid = threadIdx.x, tg_size = blockDim.x;
+    if (row >= p.rows) return;
+    __shared__ float sbuf[32];
+    const u64 off = (u64)row * p.dim;
+    const float inv_d = 1.0f / (float)p.dim;
+    const bool has_gamma = (p.flags & 1u) != 0u;
+    const bool accum = (p.flags & 2u) != 0u;
+    float sum = 0.0f;
+    for (u32 j = tid; j < p.dim; j += tg_size) sum += X[off + j];
+    const float mean = block_sum(sum, sbuf, tid, tg_size) * inv_d;
+    float vsum = 0.0f;
+    for (u32 j = tid; j < p.dim; j += tg_size) { const float d = X[off + j] - mean; vsum += d * d; }
+    const float inv_std = rsqrtf(block_sum(vsum, sbuf, tid, tg_size) * inv_d + p.eps);
+    float c1 = 0.0f, c2 = 0.0f;
+    for (u32 j = tid; j < p.dim; j += tg_size) {
+        const float xh = (X[off + j] - mean) * inv_std;
+        const float g = has_gamma ? gamma[j] : 1.0f;
+        const float dxh = dY[off + j] * g;
+        c1 += dxh; c2 += dxh * xh;
+    }
+    const float m1 = block_sum(c1, sbuf, tid, tg_size) * inv_d;
+    const float m2 = block_sum(c2, sbuf, tid, tg_size) * inv_d;
+    for (u32 j = tid; j < p.dim; j += tg_size) {
+        const float xh = (X[off + j] - mean) * inv_std;
+        const float g = has_gamma ? gamma[j] : 1.0f;
+        const float dxh = dY[off + j] * g;
+        const float gv = inv_std * (dxh - m1 - xh * m2);
+        dX[off + j] = accum ? (dX[off + j] + gv) : gv;
+    }
+}
+
+extern "C" __global__ void scatter_add_by_range(
+    const float * __restrict__ d_atom,
+    const u32 * __restrict__ tok_start,
+    const u32 * __restrict__ tok_end,
+    float * __restrict__ d_tok,
+    ScatterRangeParams p
+) {
+    const u32 c = blockIdx.x * blockDim.x + threadIdx.x;
+    const u32 t = blockIdx.y;
+    if (c >= p.dim || t >= p.n_tokens) return;
+    const u32 s = tok_start[t], e = tok_end[t];
+    float acc = 0.0f;
+    for (u32 ai = s; ai < e; ai++) acc += d_atom[(u64)ai * p.dim + c];
+    d_tok[(u64)t * p.dim + c] = acc;
+}
