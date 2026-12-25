@@ -46,6 +46,8 @@ const CUcontext = *anyopaque;
 const CUmodule = *anyopaque;
 pub const CUfunction = *anyopaque;
 pub const CUstream = *anyopaque;
+pub const CUgraph = *anyopaque;
+pub const CUgraphExec = *anyopaque;
 pub const CUdeviceptr = u64;
 const nvrtcProgram = *anyopaque;
 const nvrtcResult = c_int;
@@ -56,6 +58,8 @@ const CU_SUCCESS: CUresult = 0;
 const NVRTC_SUCCESS: nvrtcResult = 0;
 const CUBLAS_STATUS_SUCCESS: cublasStatus_t = 0;
 const CU_STREAM_NON_BLOCKING: c_uint = 1;
+const CU_STREAM_CAPTURE_MODE_THREAD_LOCAL: c_int = 1;
+const CU_MEMHOSTREGISTER_READ_ONLY: c_uint = 8;
 const CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT: c_int = 16;
 const CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR: c_int = 75;
 const CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR: c_int = 76;
@@ -161,9 +165,18 @@ const Runtime = struct {
     cuMemcpyHtoD: *const fn (CUdeviceptr, *const anyopaque, usize) callconv(.c) CUresult,
     cuMemcpyHtoDAsync: *const fn (CUdeviceptr, *const anyopaque, usize, CUstream) callconv(.c) CUresult,
     cuMemcpyDtoH: *const fn (*anyopaque, CUdeviceptr, usize) callconv(.c) CUresult,
+    cuMemcpyDtoDAsync: ?*const fn (CUdeviceptr, CUdeviceptr, usize, CUstream) callconv(.c) CUresult,
+    cuMemHostRegister: ?*const fn (*anyopaque, usize, c_uint) callconv(.c) CUresult,
+    cuMemHostUnregister: ?*const fn (*anyopaque) callconv(.c) CUresult,
     cuStreamCreate: *const fn (*?CUstream, c_uint) callconv(.c) CUresult,
     cuStreamDestroy: *const fn (CUstream) callconv(.c) CUresult,
     cuStreamSynchronize: *const fn (CUstream) callconv(.c) CUresult,
+    cuStreamBeginCapture: ?*const fn (CUstream, c_int) callconv(.c) CUresult,
+    cuStreamEndCapture: ?*const fn (CUstream, *?CUgraph) callconv(.c) CUresult,
+    cuGraphInstantiateWithFlags: ?*const fn (*?CUgraphExec, CUgraph, u64) callconv(.c) CUresult,
+    cuGraphLaunch: ?*const fn (CUgraphExec, CUstream) callconv(.c) CUresult,
+    cuGraphDestroy: ?*const fn (CUgraph) callconv(.c) CUresult,
+    cuGraphExecDestroy: ?*const fn (CUgraphExec) callconv(.c) CUresult,
     cuLaunchKernel: *const fn (CUfunction, c_uint, c_uint, c_uint, c_uint, c_uint, c_uint, c_uint, CUstream, [*]?*anyopaque, ?[*]?*anyopaque) callconv(.c) CUresult,
     cuGetErrorString: *const fn (CUresult, *[*:0]const u8) callconv(.c) CUresult,
     // NVRTC
@@ -284,9 +297,19 @@ fn loadNow() ?Runtime {
         .cuMemcpyHtoD = sym(@FieldType(Runtime, "cuMemcpyHtoD"), cu, "cuMemcpyHtoD_v2") orelse return null,
         .cuMemcpyHtoDAsync = sym(@FieldType(Runtime, "cuMemcpyHtoDAsync"), cu, "cuMemcpyHtoDAsync_v2") orelse return null,
         .cuMemcpyDtoH = sym(@FieldType(Runtime, "cuMemcpyDtoH"), cu, "cuMemcpyDtoH_v2") orelse return null,
+        .cuMemcpyDtoDAsync = sym(@typeInfo(@FieldType(Runtime, "cuMemcpyDtoDAsync")).optional.child, cu, "cuMemcpyDtoDAsync_v2"),
+        .cuMemHostRegister = sym(@typeInfo(@FieldType(Runtime, "cuMemHostRegister")).optional.child, cu, "cuMemHostRegister_v2"),
+        .cuMemHostUnregister = sym(@typeInfo(@FieldType(Runtime, "cuMemHostUnregister")).optional.child, cu, "cuMemHostUnregister"),
         .cuStreamCreate = sym(@FieldType(Runtime, "cuStreamCreate"), cu, "cuStreamCreate") orelse return null,
         .cuStreamDestroy = sym(@FieldType(Runtime, "cuStreamDestroy"), cu, "cuStreamDestroy_v2") orelse return null,
         .cuStreamSynchronize = sym(@FieldType(Runtime, "cuStreamSynchronize"), cu, "cuStreamSynchronize") orelse return null,
+        .cuStreamBeginCapture = sym(@typeInfo(@FieldType(Runtime, "cuStreamBeginCapture")).optional.child, cu, "cuStreamBeginCapture_v2") orelse
+            sym(@typeInfo(@FieldType(Runtime, "cuStreamBeginCapture")).optional.child, cu, "cuStreamBeginCapture"),
+        .cuStreamEndCapture = sym(@typeInfo(@FieldType(Runtime, "cuStreamEndCapture")).optional.child, cu, "cuStreamEndCapture"),
+        .cuGraphInstantiateWithFlags = sym(@typeInfo(@FieldType(Runtime, "cuGraphInstantiateWithFlags")).optional.child, cu, "cuGraphInstantiateWithFlags"),
+        .cuGraphLaunch = sym(@typeInfo(@FieldType(Runtime, "cuGraphLaunch")).optional.child, cu, "cuGraphLaunch"),
+        .cuGraphDestroy = sym(@typeInfo(@FieldType(Runtime, "cuGraphDestroy")).optional.child, cu, "cuGraphDestroy"),
+        .cuGraphExecDestroy = sym(@typeInfo(@FieldType(Runtime, "cuGraphExecDestroy")).optional.child, cu, "cuGraphExecDestroy"),
         .cuLaunchKernel = sym(@FieldType(Runtime, "cuLaunchKernel"), cu, "cuLaunchKernel") orelse return null,
         .cuGetErrorString = sym(@FieldType(Runtime, "cuGetErrorString"), cu, "cuGetErrorString") orelse return null,
         .nvrtcVersion = sym(*const fn (*c_int, *c_int) callconv(.c) nvrtcResult, nvrtc, "nvrtcVersion"),
@@ -313,7 +336,7 @@ fn cuErrText(res: CUresult) []const u8 {
 }
 
 pub const EncoderState = struct {
-    pub const max_args = 16;
+    pub const max_args = 24;
     pub const slot_bytes = 128;
 
     pipe: ?CUfunction = null,
@@ -347,6 +370,7 @@ pub const Device = struct {
     cc_minor: c_int = 0,
     max_buffer: usize,
     working_set: usize,
+    is_capturing: bool = false,
     enc: EncoderState = .{},
 
     pub fn open(gpa: Allocator, source: [:0]const u8, diag: *Diag) Error!*Device {
@@ -563,9 +587,107 @@ pub const Device = struct {
         self.alloc_bytes -|= @max(len, 16);
     }
 
+    pub fn hasGraphs(self: *const Device) bool {
+        _ = self;
+        if (comptime !enabled) return false;
+        const r = rt();
+        return r.cuStreamBeginCapture != null and
+            r.cuStreamEndCapture != null and
+            r.cuGraphInstantiateWithFlags != null and
+            r.cuGraphLaunch != null and
+            r.cuGraphDestroy != null and
+            r.cuGraphExecDestroy != null;
+    }
+
+    pub fn beginCapture(self: *Device, diag: *Diag) Error!void {
+        if (comptime !enabled) return error.CudaUnavailable;
+        const begin_fn = rt().cuStreamBeginCapture orelse return error.CudaUnavailable;
+        self.invalidateScratchBf16();
+        const res = begin_fn(self.stream, CU_STREAM_CAPTURE_MODE_THREAD_LOCAL);
+        if (res != CU_SUCCESS) {
+            diag.set("cuStreamBeginCapture failed: {s}", .{cuErrText(res)});
+            return error.GpuCommandFailed;
+        }
+        self.is_capturing = true;
+    }
+
+    pub fn endCapture(self: *Device, diag: *Diag) Error!CUgraphExec {
+        if (comptime !enabled) return error.CudaUnavailable;
+        const r = rt();
+        const end_fn = r.cuStreamEndCapture orelse return error.CudaUnavailable;
+        const inst_fn = r.cuGraphInstantiateWithFlags orelse return error.CudaUnavailable;
+        const destroy_graph_fn = r.cuGraphDestroy orelse return error.CudaUnavailable;
+        self.is_capturing = false;
+        var graph: ?CUgraph = null;
+        const eres = end_fn(self.stream, &graph);
+        if (eres != CU_SUCCESS or graph == null) {
+            diag.set("cuStreamEndCapture failed: {s}", .{cuErrText(eres)});
+            return error.GpuCommandFailed;
+        }
+        defer _ = destroy_graph_fn(graph.?);
+        if (self.enc.failed) |err| {
+            self.enc.failed = null;
+            return err;
+        }
+        var exec: ?CUgraphExec = null;
+        const ires = inst_fn(&exec, graph.?, 0);
+        if (ires != CU_SUCCESS or exec == null) {
+            diag.set("cuGraphInstantiateWithFlags failed: {s}", .{cuErrText(ires)});
+            return error.GpuCommandFailed;
+        }
+        self.invalidateScratchBf16();
+        return exec.?;
+    }
+
+    pub fn launchGraph(self: *Device, exec: CUgraphExec, diag: *Diag) Error!void {
+        if (comptime !enabled) return error.CudaUnavailable;
+        const launch_fn = rt().cuGraphLaunch orelse return error.CudaUnavailable;
+        self.invalidateScratchBf16();
+        const res = launch_fn(exec, self.stream);
+        if (res != CU_SUCCESS) {
+            diag.set("cuGraphLaunch failed: {s}", .{cuErrText(res)});
+            return error.GpuCommandFailed;
+        }
+    }
+
+    pub fn destroyGraph(self: *Device, exec: CUgraphExec) void {
+        _ = self;
+        if (comptime !enabled) return;
+        if (rt().cuGraphExecDestroy) |destroy_fn| {
+            _ = destroy_fn(exec);
+        }
+    }
+
+    pub fn copyDtoDAsync(self: *Device, dst: CUdeviceptr, src: CUdeviceptr, len: usize, diag: *Diag) Error!void {
+        if (comptime !enabled) return error.CudaUnavailable;
+        if (len == 0) return;
+        const f = rt().cuMemcpyDtoDAsync orelse return error.CudaUnavailable;
+        const res = f(dst, src, len, self.stream);
+        if (res != CU_SUCCESS) {
+            diag.set("cuMemcpyDtoDAsync({d} bytes) failed: {s}", .{ len, cuErrText(res) });
+            return error.GpuCommandFailed;
+        }
+    }
+
+    pub fn pinHostMemory(self: *Device, ptr: *anyopaque, len: usize) bool {
+        _ = self;
+        if (comptime !enabled) return false;
+        const f = rt().cuMemHostRegister orelse return false;
+        return f(ptr, len, CU_MEMHOSTREGISTER_READ_ONLY) == CU_SUCCESS;
+    }
+
+    pub fn unpinHostMemory(self: *Device, ptr: *anyopaque) void {
+        _ = self;
+        if (comptime !enabled) return;
+        if (rt().cuMemHostUnregister) |f| {
+            _ = f(ptr);
+        }
+    }
+
     pub fn ensureScratchBf16(self: *Device, n_elems: usize, diag: *Diag) Error!CUdeviceptr {
         const need = @max(n_elems * @sizeOf(u16), 16);
         if (need <= self.scratch_bf16_bytes and self.scratch_bf16_ptr != 0) return self.scratch_bf16_ptr;
+        if (self.is_capturing) return error.GpuOutOfMemory;
         const alloc_sz = std.mem.alignForward(usize, need, 1024 * 1024);
         if (self.scratch_bf16_ptr != 0) {
             _ = rt().cuStreamSynchronize(self.stream);
@@ -584,6 +706,7 @@ pub const Device = struct {
     pub fn ensureScratchWBf16(self: *Device, n_elems: usize, diag: *Diag) Error!CUdeviceptr {
         const need = @max(n_elems * @sizeOf(u16), 16);
         if (need <= self.scratch_w_bf16_bytes and self.scratch_w_bf16_ptr != 0) return self.scratch_w_bf16_ptr;
+        if (self.is_capturing) return error.GpuOutOfMemory;
         const alloc_sz = std.mem.alignForward(usize, need, 1024 * 1024);
         if (self.scratch_w_bf16_ptr != 0) {
             _ = rt().cuStreamSynchronize(self.stream);
@@ -601,6 +724,7 @@ pub const Device = struct {
     pub fn ensureScratchTri(self: *Device, bytes: usize, diag: *Diag) Error!CUdeviceptr {
         const need = @max(bytes, 16);
         if (need <= self.scratch_tri_bytes and self.scratch_tri_ptr != 0) return self.scratch_tri_ptr;
+        if (self.is_capturing) return error.GpuOutOfMemory;
         const alloc_sz = std.mem.alignForward(usize, need, 1024 * 1024);
         if (self.scratch_tri_ptr != 0) {
             _ = rt().cuStreamSynchronize(self.stream);
@@ -840,7 +964,59 @@ pub const Device = struct {
         return res == CUBLAS_STATUS_SUCCESS;
     }
 
-    /// Column-major batched C_f32[m, n] = op(A_bf16) @ op(B_bf16) via cuBLAS GemmStridedBatchedEx (FP32 accum).
+    /// Row-major Y_bf16[M, N] = X_bf16[M, K] @ W_bf16[N, K]^T (+ Y_bf16 if accumulate) via cuBLAS GemmEx (FP32 accum, BF16 output).
+    pub fn gemmBf16OutBf16(self: *Device, m: u32, n: u32, k: u32, w_bf16_ptr: CUdeviceptr, x_bf16_ptr: CUdeviceptr, y_bf16_ptr: CUdeviceptr, accumulate: bool) bool {
+        if (comptime !enabled) return false;
+        const h = self.cublas_handle orelse return false;
+        const cb = rt().cublas orelse return false;
+        const alpha: f32 = 1.0;
+        const beta: f32 = if (accumulate) 1.0 else 0.0;
+        var res = cb.gemmEx(
+            h,
+            CUBLAS_OP_T,
+            CUBLAS_OP_N,
+            @intCast(n),
+            @intCast(m),
+            @intCast(k),
+            &alpha,
+            w_bf16_ptr,
+            CUDA_R_16BF,
+            @intCast(k),
+            x_bf16_ptr,
+            CUDA_R_16BF,
+            @intCast(k),
+            &beta,
+            y_bf16_ptr,
+            CUDA_R_16BF,
+            @intCast(n),
+            CUBLAS_COMPUTE_32F,
+            CUBLAS_GEMM_DEFAULT_TENSOR_OP,
+        );
+        if (res != CUBLAS_STATUS_SUCCESS) {
+            res = cb.gemmEx(
+                h,
+                CUBLAS_OP_T,
+                CUBLAS_OP_N,
+                @intCast(n),
+                @intCast(m),
+                @intCast(k),
+                &alpha,
+                w_bf16_ptr,
+                CUDA_R_16BF,
+                @intCast(k),
+                x_bf16_ptr,
+                CUDA_R_16BF,
+                @intCast(k),
+                &beta,
+                y_bf16_ptr,
+                CUDA_R_16BF,
+                @intCast(n),
+                CUBLAS_COMPUTE_32F,
+                CUBLAS_GEMM_DEFAULT,
+            );
+        }
+        return res == CUBLAS_STATUS_SUCCESS;
+    }
     pub fn gemmBf16StridedBatched(
         self: *Device,
         trans_a: bool,
@@ -886,6 +1062,61 @@ pub const Device = struct {
             &beta,
             c_ptr,
             CUDA_R_32F,
+            ldc,
+            stride_c,
+            @intCast(batch),
+            CUBLAS_COMPUTE_32F,
+            CUBLAS_GEMM_DEFAULT_TENSOR_OP,
+        );
+        return res == CUBLAS_STATUS_SUCCESS;
+    }
+
+    /// Column-major batched C_bf16[m, n] = op(A_bf16) @ op(B_bf16) via cuBLAS GemmStridedBatchedEx (FP32 accum, BF16 out).
+    pub fn gemmBf16StridedBatchedOutBf16(
+        self: *Device,
+        trans_a: bool,
+        trans_b: bool,
+        m: u32,
+        n: u32,
+        k: u32,
+        a_ptr: CUdeviceptr,
+        stride_a: i64,
+        b_ptr: CUdeviceptr,
+        stride_b: i64,
+        c_ptr: CUdeviceptr,
+        stride_c: i64,
+        batch: u32,
+    ) bool {
+        if (comptime !enabled) return false;
+        const h = self.cublas_handle orelse return false;
+        const cb = rt().cublas orelse return false;
+        const batched = cb.gemmStridedBatchedEx orelse return false;
+        const alpha: f32 = 1.0;
+        const beta: f32 = 0.0;
+        const ta: c_int = if (trans_a) CUBLAS_OP_T else CUBLAS_OP_N;
+        const tb: c_int = if (trans_b) CUBLAS_OP_T else CUBLAS_OP_N;
+        const lda: c_int = @intCast(if (trans_a) k else m);
+        const ldb: c_int = @intCast(if (trans_b) n else k);
+        const ldc: c_int = @intCast(m);
+        const res = batched(
+            h,
+            ta,
+            tb,
+            @intCast(m),
+            @intCast(n),
+            @intCast(k),
+            &alpha,
+            a_ptr,
+            CUDA_R_16BF,
+            lda,
+            stride_a,
+            b_ptr,
+            CUDA_R_16BF,
+            ldb,
+            stride_b,
+            &beta,
+            c_ptr,
+            CUDA_R_16BF,
             ldc,
             stride_c,
             @intCast(batch),
@@ -1087,5 +1318,34 @@ test "CUDA driver and NVRTC loader smoke test" {
     try dev.downloadSync(@ptrCast(&out), dptr, out.len * @sizeOf(f32), &diag);
     for (out, 0..) |v, i| {
         try std.testing.expectEqual(@as(f32, @floatFromInt(2 * i + 1)), v);
+    }
+
+    // Verify CUDA Graph capture + replay when available
+    if (dev.hasGraphs()) {
+        try dev.beginCapture(&diag);
+        dev.enc.diag = &diag;
+        dev.enc.failed = null;
+        dev.enc.pipe = p.func;
+        @memcpy(dev.enc.slots[0][0..@sizeOf(u64)], std.mem.asBytes(&dptr));
+        dev.launch(p.func, .{ .width = 2 }, .{ .width = 32 });
+        const exec = try dev.endCapture(&diag);
+        defer dev.destroyGraph(exec);
+
+        for (&host, 0..) |*v, i| v.* = @floatFromInt(i + 10);
+        try dev.uploadAsync(dptr, @ptrCast(&host), host.len * @sizeOf(f32), &diag);
+        try dev.launchGraph(exec, &diag);
+        try dev.downloadSync(@ptrCast(&out), dptr, out.len * @sizeOf(f32), &diag);
+        for (out, 0..) |v, i| {
+            try std.testing.expectEqual(@as(f32, @floatFromInt(2 * (i + 10) + 1)), v);
+        }
+
+        // Second replay with different input data
+        for (&host, 0..) |*v, i| v.* = @floatFromInt(i + 100);
+        try dev.uploadAsync(dptr, @ptrCast(&host), host.len * @sizeOf(f32), &diag);
+        try dev.launchGraph(exec, &diag);
+        try dev.downloadSync(@ptrCast(&out), dptr, out.len * @sizeOf(f32), &diag);
+        for (out, 0..) |v, i| {
+            try std.testing.expectEqual(@as(f32, @floatFromInt(2 * (i + 100) + 1)), v);
+        }
     }
 }

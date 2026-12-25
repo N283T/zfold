@@ -1704,3 +1704,124 @@ extern "C" __global__ void af3_atom_window_sdpa(
         }
     }
 }
+
+// ============================================================================
+// CUDA Diffusion v5 fused kernels: preconditioned AdaLN, fused AdaLN,
+// pre-sigmoided gated residual add, and batched gate bias+sigmoid+split.
+// ============================================================================
+
+extern "C" __global__ void adaln_presig_f32(
+    const float * __restrict__ a,
+    const float * __restrict__ scale_sig,
+    const float * __restrict__ bias,
+    float * __restrict__ out,
+    u32 rows,
+    u32 dim,
+    float eps
+) {
+    const u32 row = blockIdx.x;
+    if (row >= rows) return;
+    const u32 tid = threadIdx.x;
+    const u32 nt = blockDim.x;
+    const u64 base = (u64)row * dim;
+    __shared__ float s_buf[32];
+
+    float sum = 0.0f;
+    for (u32 c = tid; c < dim; c += nt) sum += a[base + c];
+    sum = block_sum(sum, s_buf, tid, nt);
+    const float mean = sum / (float)dim;
+
+    float var = 0.0f;
+    for (u32 c = tid; c < dim; c += nt) {
+        const float d = a[base + c] - mean;
+        var += d * d;
+    }
+    var = block_sum(var, s_buf, tid, nt);
+    const float inv_std = rsqrtf(var / (float)dim + eps);
+
+    for (u32 c = tid; c < dim; c += nt) {
+        const float xn = (a[base + c] - mean) * inv_std;
+        out[base + c] = scale_sig[base + c] * xn + bias[base + c];
+    }
+}
+
+extern "C" __global__ void adaln_apply_f32(
+    const float * __restrict__ a,
+    const float * __restrict__ sb,
+    float * __restrict__ out,
+    u32 rows,
+    u32 dim,
+    float eps
+) {
+    const u32 row = blockIdx.x;
+    if (row >= rows) return;
+    const u32 tid = threadIdx.x;
+    const u32 nt = blockDim.x;
+    const u64 base = (u64)row * dim;
+    const u64 sb_base = (u64)row * (2u * dim);
+    __shared__ float s_buf[32];
+
+    float sum = 0.0f;
+    for (u32 c = tid; c < dim; c += nt) sum += a[base + c];
+    sum = block_sum(sum, s_buf, tid, nt);
+    const float mean = sum / (float)dim;
+
+    float var = 0.0f;
+    for (u32 c = tid; c < dim; c += nt) {
+        const float d = a[base + c] - mean;
+        var += d * d;
+    }
+    var = block_sum(var, s_buf, tid, nt);
+    const float inv_std = rsqrtf(var / (float)dim + eps);
+
+    for (u32 c = tid; c < dim; c += nt) {
+        const float xn = (a[base + c] - mean) * inv_std;
+        const float sc = sigmoid_f(sb[sb_base + c]);
+        const float bi = sb[sb_base + dim + c];
+        out[base + c] = sc * xn + bi;
+    }
+}
+
+extern "C" __global__ void gated_add_f32(
+    float * __restrict__ dst,
+    const float * __restrict__ gate_sig,
+    const float * __restrict__ delta,
+    u32 n
+) {
+    const u32 idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if ((n & 3u) == 0u && ((((u64)dst | (u64)gate_sig | (u64)delta) & 15u) == 0u)) {
+        const u32 n4 = n >> 2;
+        if (idx < n4) {
+            float4 d = reinterpret_cast<const float4 *>(dst)[idx];
+            const float4 g = __ldg(reinterpret_cast<const float4 *>(gate_sig) + idx);
+            const float4 x = __ldg(reinterpret_cast<const float4 *>(delta) + idx);
+            d.x += g.x * x.x;
+            d.y += g.y * x.y;
+            d.z += g.z * x.z;
+            d.w += g.w * x.w;
+            reinterpret_cast<float4 *>(dst)[idx] = d;
+        }
+        return;
+    }
+    if (idx < n) dst[idx] += gate_sig[idx] * delta[idx];
+}
+
+extern "C" __global__ void bias_sigmoid_split_f32(
+    const float * __restrict__ raw,
+    const float * __restrict__ bias,
+    float * __restrict__ out_sig,
+    u32 T,
+    u32 n_blocks,
+    u32 dim
+) {
+    const u64 idx = (u64)blockIdx.x * blockDim.x + threadIdx.x;
+    const u64 row_stride = (u64)n_blocks * dim;
+    const u64 total = (u64)T * row_stride;
+    if (idx >= total) return;
+    const u32 t = (u32)(idx / row_stride);
+    const u32 rem = (u32)(idx - (u64)t * row_stride);
+    const u32 b = rem / dim;
+    const u32 d = rem - b * dim;
+    const float v = __ldg(raw + idx) + __ldg(bias + rem);
+    out_sig[((u64)b * T + t) * dim + d] = sigmoid_f(v);
+}

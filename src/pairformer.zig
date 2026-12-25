@@ -59,6 +59,8 @@ pub const Transition = struct {
     fc3: gpu.Linear,
     fc12_bf16: ?gpu.WeightBuf = null,
     fc12_swiglu_bf16: ?gpu.WeightBuf = null,
+    fc1_fp8: ?gpu.Fp8Weight = null,
+    fc2_fp8: ?gpu.Fp8Weight = null,
 
     pub fn load(eng: *gpu.Engine, store: *const st.Store, prefix: []const u8, prefer_bf16: bool) !Transition {
         var b: [256]u8 = undefined;
@@ -79,6 +81,16 @@ pub const Transition = struct {
             try eng.concatBf16Weights(&.{ fc1.w, fc2.w })
         else
             null;
+        errdefer if (fc12_bf16) |w| w.deinit();
+        const fc1_fp8: ?gpu.Fp8Weight = if (fc1.in_dim == 128 and fc3.out_dim == 128 and (fc1.out_dim & 15) == 0)
+            try eng.quantizeBf16ToFp8(fc1.w)
+        else
+            null;
+        errdefer if (fc1_fp8) |w| w.deinit();
+        const fc2_fp8: ?gpu.Fp8Weight = if (fc1_fp8 != null)
+            try eng.quantizeBf16ToFp8(fc2.w)
+        else
+            null;
         return .{
             .norm = norm,
             .fc1 = fc1,
@@ -86,6 +98,8 @@ pub const Transition = struct {
             .fc3 = fc3,
             .fc12_bf16 = fc12_bf16,
             .fc12_swiglu_bf16 = fc12_swiglu_bf16,
+            .fc1_fp8 = fc1_fp8,
+            .fc2_fp8 = fc2_fp8,
         };
     }
 
@@ -96,6 +110,8 @@ pub const Transition = struct {
         self.fc3.deinit();
         if (self.fc12_bf16) |w| w.deinit();
         if (self.fc12_swiglu_bf16) |w| w.deinit();
+        if (self.fc1_fp8) |w| w.deinit();
+        if (self.fc2_fp8) |w| w.deinit();
     }
 
     /// Residual update: `x += fc3(silu(fc1(LN(x))) * fc2(LN(x)))`
@@ -145,6 +161,22 @@ pub const Transition = struct {
     ) bool {
         const dim = self.fc1.in_dim;
         const hidden = self.fc1.out_dim;
+        if (eng.isCudaFp8() and !x_is_half and
+            dim == 128 and self.fc3.out_dim == 128 and
+            hidden >= 16 and (hidden & 15) == 0 and
+            self.fc1_fp8 != null and self.fc2_fp8 != null and self.fc3.w.kind == .bf16)
+        {
+            eng.fusedPairTransitionFp8HybridCuda(enc, x, self.norm.w, self.norm.b, self.fc1_fp8.?, self.fc2_fp8.?, self.fc3.w, rows, hidden, ln_eps, x_is_half);
+            return false;
+        }
+        if (eng.isCudaAmperePlusBf16() and
+            dim == 128 and self.fc3.out_dim == 128 and
+            hidden >= 16 and (hidden & 15) == 0 and
+            self.fc1.w.kind == .bf16 and self.fc2.w.kind == .bf16 and self.fc3.w.kind == .bf16)
+        {
+            eng.fusedPairTransitionCuda(enc, x, self.norm.w, self.norm.b, self.fc1.w, self.fc2.w, self.fc3.w, rows, hidden, ln_eps, x_is_half);
+            return false;
+        }
         if (eng.isMetalMppBf16() and self.fc12_swiglu_bf16 != null and self.fc3.w.kind == .bf16 and
             rows >= 64 and dim >= 64 and hidden >= 64 and (hidden & 7) == 0 and
             x_norm.len >= @as(usize, rows) * dim * 2 and
@@ -235,6 +267,9 @@ pub const TriMul = struct {
     outgoing: bool,
     pg_in_bf16: ?gpu.WeightBuf = null,
     pg_gate_q_bf16: ?gpu.WeightBuf = null,
+    p_in_fp8: ?gpu.Fp8Weight = null,
+    g_in_fp8: ?gpu.Fp8Weight = null,
+    g_out_fp8: ?gpu.Fp8Weight = null,
 
     pub fn load(eng: *gpu.Engine, store: *const st.Store, prefix: []const u8, outgoing: bool, prefer_bf16: bool) !TriMul {
         var b: [256]u8 = undefined;
@@ -259,6 +294,15 @@ pub const TriMul = struct {
             try eng.concatBf16Weights(&.{ p_in.w, g_in.w })
         else
             null;
+        errdefer if (pg_in_bf16) |w| w.deinit();
+        const p_in_fp8: ?gpu.Fp8Weight = if (p_in.in_dim == 128 and p_in.out_dim == 256 and g_in.out_dim == 256 and g_out.out_dim == 128)
+            try eng.quantizeBf16ToFp8(p_in.w)
+        else
+            null;
+        errdefer if (p_in_fp8) |w| w.deinit();
+        const g_in_fp8: ?gpu.Fp8Weight = if (p_in_fp8 != null) try eng.quantizeBf16ToFp8(g_in.w) else null;
+        errdefer if (g_in_fp8) |w| w.deinit();
+        const g_out_fp8: ?gpu.Fp8Weight = if (g_in_fp8 != null) try eng.quantizeBf16ToFp8(g_out.w) else null;
         return .{
             .norm_in = norm_in,
             .p_in = p_in,
@@ -269,6 +313,9 @@ pub const TriMul = struct {
             .outgoing = outgoing,
             .pg_in_bf16 = pg_in_bf16,
             .pg_gate_q_bf16 = pg_gate_q_bf16,
+            .p_in_fp8 = p_in_fp8,
+            .g_in_fp8 = g_in_fp8,
+            .g_out_fp8 = g_out_fp8,
         };
     }
 
@@ -281,6 +328,9 @@ pub const TriMul = struct {
         self.g_out.deinit();
         if (self.pg_in_bf16) |w| w.deinit();
         if (self.pg_gate_q_bf16) |w| w.deinit();
+        if (self.p_in_fp8) |w| w.deinit();
+        if (self.g_in_fp8) |w| w.deinit();
+        if (self.g_out_fp8) |w| w.deinit();
     }
 
     /// Residual update: `z += p_out(norm_out(contract(p_in(x) * sigmoid(g_in(x))))) * sigmoid(g_out(x))`
@@ -338,6 +388,57 @@ pub const TriMul = struct {
     ) bool {
         const C = self.p_in.in_dim;
         const TT = T * T;
+        if (eng.isCudaFp8() and !z_is_half and C == 128 and
+            self.p_in_fp8 != null and self.g_in_fp8 != null and self.g_out_fp8 != null and
+            self.p_out.w.kind == .bf16 and sc.z_tmp1.len >= @as(usize, TT) * C)
+        {
+            if (eng.fusedTriMulFp8Cuda(
+                enc,
+                z,
+                pair_mask,
+                self.norm_in.w,
+                self.norm_in.b,
+                self.p_in_fp8.?,
+                self.g_in_fp8.?,
+                self.g_out_fp8.?,
+                self.norm_out.w,
+                self.norm_out.b,
+                self.p_out.w,
+                sc.z_tmp1,
+                T,
+                self.outgoing,
+                ln_eps,
+                z_is_half,
+            )) {
+                return false;
+            }
+        }
+        if (eng.isCudaAmperePlusBf16() and C == 128 and
+            self.p_in.w.kind == .bf16 and self.g_in.w.kind == .bf16 and
+            self.p_out.w.kind == .bf16 and self.g_out.w.kind == .bf16 and
+            sc.z_tmp1.len >= @as(usize, TT) * C * 2)
+        {
+            if (eng.fusedTriMulCuda(
+                enc,
+                z,
+                pair_mask,
+                self.norm_in.w,
+                self.norm_in.b,
+                self.p_in.w,
+                self.g_in.w,
+                self.g_out.w,
+                self.norm_out.w,
+                self.norm_out.b,
+                self.p_out.w,
+                sc.z_tmp1,
+                T,
+                self.outgoing,
+                ln_eps,
+                z_is_half,
+            )) {
+                return false;
+            }
+        }
         if (eng.isMetalMppBf16() and self.pg_gate_q_bf16 != null and
             self.p_out.w.kind == .bf16 and self.g_out.w.kind == .bf16 and
             eng.canTriMulFusedV4Bf16(T, C) and
@@ -545,6 +646,36 @@ pub const TriAttn = struct {
         const TT = T * T;
         const HD = self.num_heads * self.head_dim;
         const stride = std.mem.alignForward(u32, T, 64);
+        if (eng.isCudaAmperePlusBf16() and self.qkvg_bf16 != null and
+            self.linear_b.w.kind == .bf16 and self.o.w.kind == .bf16 and
+            self.head_dim <= 64 and
+            sc.z_norm.len >= @as(usize, TT) * C * 2 and
+            sc.tri_bias.len >= @as(usize, self.num_heads) * T * stride * 2 and
+            sc.z_trans_h1.len >= @as(usize, TT) * 4 * HD * 2 and
+            sc.tri_o.len >= @as(usize, TT) * HD * 2)
+        {
+            if (C == 128 and self.num_heads == 4 and self.head_dim == 32) {
+                eng.fusedGridInCudaH4D32(enc, z, self.norm.w, self.norm.b, self.qkvg_bf16.?, self.linear_b.w, sc.z_trans_h1, sc.tri_bias, T, stride, self.starting, ln_eps, z_is_half);
+                eng.triAttnHeadBf16D32Cuda(enc, sc.z_trans_h1, sc.tri_bias, pair_mask, sc.tri_o, T, 4, stride, self.starting);
+                if (z_is_half and self.o.out_dim == 128 and self.o.in_dim == 128) {
+                    eng.gemmBf16AccumF16C128Cuda(enc, sc.tri_o, self.o.w, z, TT);
+                    return false;
+                }
+                if (eng.gemmBf16InCuda(sc.tri_o, self.o.w, z, TT, self.o.out_dim, self.o.in_dim, z_is_half, true)) {
+                    return false;
+                }
+            }
+            if (!z_is_half) {
+                eng.layerNormToBf16Cuda(enc, z, self.norm.w, self.norm.b, sc.z_norm, TT, C, ln_eps);
+                eng.pairBiasBf16Cuda(enc, sc.z_norm, self.linear_b.w, sc.tri_bias, T, C, self.num_heads, stride, !self.starting);
+                if (eng.gemmBf16InCuda(sc.z_norm, self.qkvg_bf16.?, sc.z_trans_h1, TT, 4 * HD, C, true, false) and
+                    eng.triAttnQkvgBf16Cuda(enc, sc.z_trans_h1, sc.tri_bias, pair_mask, sc.tri_o, T, self.num_heads, self.head_dim, stride, self.starting) and
+                    eng.gemmBf16InCuda(sc.tri_o, self.o.w, z, TT, self.o.out_dim, self.o.in_dim, false, true))
+                {
+                    return false;
+                }
+            }
+        }
         if (eng.isMetalMppBf16() and self.qkvg_bf16 != null and
             self.linear_b.w.kind == .bf16 and self.o.w.kind == .bf16 and
             T >= 48 and (self.head_dim == 32 or self.head_dim == 64) and
@@ -701,9 +832,27 @@ pub const AttentionPairBias = struct {
         sc: *const Scratch,
         z_norm_bf16: ?metal.Buffer,
     ) void {
+        self.forwardFromZAddExMode(eng, enc, s_normed, z, s_dst, T, sc, z_norm_bf16, false);
+    }
+
+    pub fn forwardFromZAddExMode(
+        self: AttentionPairBias,
+        eng: *const gpu.Engine,
+        enc: *const metal.Encoder,
+        s_normed: metal.Buffer,
+        z: metal.Buffer,
+        s_dst: metal.Buffer,
+        T: u32,
+        sc: *const Scratch,
+        z_norm_bf16: ?metal.Buffer,
+        z_is_bf16: bool,
+    ) void {
         const TT = T * T;
         const pzl = self.proj_z_lin.?;
-        if (z_norm_bf16 != null and eng.isMetalMppBf16() and pzl.w.kind == .bf16 and pzl.in_dim >= 32) {
+        if (eng.isCudaAmperePlusBf16() and pzl.in_dim == 128 and pzl.out_dim == 16 and pzl.w.kind == .bf16) {
+            const pzn = self.proj_z_norm.?;
+            eng.fusedPairBiasCudaH16(enc, z, pzn.w, pzn.b, pzl.w, pzl.b, sc.s_bias, TT, ln_eps, z_is_bf16);
+        } else if (z_norm_bf16 != null and eng.isMetalMppBf16() and pzl.w.kind == .bf16 and pzl.in_dim >= 32) {
             eng.gemmBf16X16(enc, z_norm_bf16.?, pzl.w, null, sc.s_bias, TT, pzl.out_dim, pzl.in_dim, false, false);
         } else {
             self.proj_z_norm.?.forward(eng, enc, z, sc.z_norm, TT, pzl.in_dim);
@@ -809,11 +958,11 @@ pub const PairformerNoSeqLayer = struct {
     ) bool {
         const use_chain = eng.isMetalMppBf16() and sc.z_2c_b.len >= @as(usize, T) * T * self.tri_mul_out.p_in.in_dim * 2;
         if (!use_chain) {
-            self.tri_mul_out.forwardAddMasked(eng, enc, z, T, pair_mask, sc);
-            self.tri_mul_in.forwardAddMasked(eng, enc, z, T, pair_mask, sc);
-            self.tri_att_start.forwardAddMasked(eng, enc, z, T, pair_mask, sc);
-            self.tri_att_end.forwardAddMasked(eng, enc, z, T, pair_mask, sc);
-            self.transition_z.forwardAdd(eng, enc, z, T * T, sc.z_norm, sc.z_trans_h1, sc.z_trans_h2);
+            _ = self.tri_mul_out.forwardAddMaskedExMode(eng, enc, z, T, pair_mask, sc, sc.z_norm, false, null, z_is_half);
+            _ = self.tri_mul_in.forwardAddMaskedExMode(eng, enc, z, T, pair_mask, sc, sc.z_norm, false, null, z_is_half);
+            _ = self.tri_att_start.forwardAddMaskedExMode(eng, enc, z, T, pair_mask, sc, sc.z_norm, false, null, z_is_half);
+            _ = self.tri_att_end.forwardAddMaskedExMode(eng, enc, z, T, pair_mask, sc, sc.z_norm, false, null, z_is_half);
+            _ = self.transition_z.forwardAddExMode(eng, enc, z, T * T, sc.z_norm, sc.z_trans_h1, sc.z_trans_h2, false, null, null, z_is_half);
             return false;
         }
         const buf_a = sc.z_norm;
@@ -943,7 +1092,9 @@ pub const PairformerLayer = struct {
         self.pre_norm_s.forward(eng, enc, s, sc.s_norm, T, token_s);
         const pzl = self.attention.proj_z_lin.?;
         const can_reuse_z = emitted and eng.isMetalMppBf16() and pzl.w.kind == .bf16 and pzl.in_dim >= 32;
-        if (can_reuse_z) {
+        if (eng.isCudaAmperePlusBf16()) {
+            self.attention.forwardFromZAddExMode(eng, enc, sc.s_norm, z_half, s, T, sc, null, true);
+        } else if (can_reuse_z) {
             self.attention.forwardFromZAddEx(eng, enc, sc.s_norm, z_half, s, T, sc, sc.z_2c_b);
         } else {
             // Safe fallback if v4/v5 chained path did not emit BF16 norm

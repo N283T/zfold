@@ -2757,6 +2757,7 @@ pub const Model = struct {
         tok_sw: metal.Buffer, // [T, 1536]
         dec_t2a: metal.Buffer, // [T, 128]
         r_upd: metal.Buffer, // [N_pad, 3]
+        cuda_graph: metal.CudaGraphSlot = .{},
 
         fn init(eng: *gpu.Engine, T: u32, N_pad: u32) !DiffScratch {
             return .{
@@ -2838,8 +2839,75 @@ pub const Model = struct {
             self.tok_sw.deinit();
             self.dec_t2a.deinit();
             self.r_upd.deinit();
+            self.cuda_graph.deinit();
         }
     };
+
+    fn encodeDenoiseStep(
+        self: *const Model,
+        eng: *gpu.Engine,
+        enc: *const metal.Encoder,
+        inp: *const ChaiInput,
+        prep: *const DiffPrep,
+        sc: *const DiffScratch,
+    ) void {
+        const T = inp.n_tokens;
+        const N_pad = inp.n_atoms_pad;
+
+        // Single conditioning
+        eng.layerNorm(enc, sc.f_cos, self.dc_fourier_ln.w, self.dc_fourier_ln.b, sc.f_n, 1, 256, eps_ln);
+        eng.linear(enc, sc.f_n, self.dc_fourier_lin, sc.f_proj, 1);
+        eng.copyCols(enc, prep.s_base, sc.s0, T, c_s, c_s, 0, c_s, 0);
+        eng.addBroadcastRows(enc, sc.s0, sc.f_proj, T, c_s, 1);
+        encodeTransition(eng, enc, sc.s0, sc.s0, &self.dc_single_tr1, T, c_s, sc.sn, sc.s_ab, sc.s_sw, sc.s_tmp);
+        encodeTransition(eng, enc, sc.s0, sc.s0, &self.dc_single_tr2, T, c_s, sc.sn, sc.s_ab, sc.s_sw, sc.s_tmp);
+        eng.layerNorm(enc, sc.s0, self.dc_single_ln.w, self.dc_single_ln.b, sc.single_s, T, c_s, eps_ln);
+
+        // AtomAttentionEncoder
+        eng.linear(enc, sc.r_noisy, self.diff_enc_prev_pos, sc.q_enc, N_pad);
+        eng.addScaled(enc, sc.q_enc, prep.a_base, N_pad * c_atom, 1.0);
+        encodeAtomTransformer(eng, enc, sc.q_enc, prep.cond_enc, prep.enc_bias, inp, &self.diff_enc_atom_tr, sc.a_ss, sc.a_n, sc.a_q, sc.a_k, sc.a_v, sc.a_g, sc.a_o, sc.a_ab, sc.a_sw, sc.a_tr);
+        eng.linear(enc, sc.q_enc, self.diff_enc_to_tok, sc.a_tok, N_pad);
+        eng.reluInplace(enc, sc.a_tok, N_pad * c_a);
+        eng.poolTokens(enc, sc.a_tok, inp.pool_idx, inp.pool_w, sc.tok_a, T, max_tokatoms, c_a);
+        eng.linear(enc, sc.single_s, self.diff_cond_to_tok, sc.tok_tmp, T);
+        eng.addScaled(enc, sc.tok_a, sc.tok_tmp, T * c_a, 1.0);
+
+        // 16-block DiffusionTransformer
+        for (0..n_diff_blocks) |b| {
+            const blk = &self.diff_blocks[b];
+            eng.copyCols(enc, sc.tok_a, sc.tok_a_old, T, c_a, c_a, 0, c_a, 0);
+
+            // Attention branch
+            eng.linear(enc, sc.single_s, blk.norm_in, sc.tok_ss, T);
+            eng.chaiAdalnRaw(enc, sc.tok_a_old, sc.tok_ss, sc.tok_an, T, c_a, eps_adaln);
+            eng.linear(enc, sc.tok_an, blk.w_q, sc.tok_q, T);
+            eng.linear(enc, sc.tok_an, blk.w_k, sc.tok_k, T);
+            eng.linear(enc, sc.tok_an, blk.w_v, sc.tok_v, T);
+            eng.sdpaEx(enc, sc.tok_q, sc.tok_k, sc.tok_v, .f32_bias, prep.diff_pb[b], sc.tok_o, T, h_apb_diff, h_apb_diff, d_apb_diff, T, T);
+            eng.linear(enc, sc.tok_o, blk.to_out, sc.tok_tmp, T);
+            eng.linear(enc, sc.single_s, blk.gate_proj, sc.tok_g, T);
+            eng.sigmoidMulAdd(enc, sc.tok_a, sc.tok_g, sc.tok_tmp, T * c_a);
+
+            // Transition branch (parallel on tok_a_old!)
+            eng.linear(enc, sc.single_s, blk.tr_adaln, sc.tok_ss, T);
+            eng.chaiAdalnRaw(enc, sc.tok_a_old, sc.tok_ss, sc.tok_an, T, c_a, eps_adaln);
+            eng.linear(enc, sc.tok_an, blk.tr_ab, sc.tok_ab, T);
+            eng.swigluSplit(enc, sc.tok_ab, sc.tok_sw, T, 1536);
+            eng.linear(enc, sc.tok_sw, blk.tr_b, sc.tok_tmp, T);
+            eng.linear(enc, sc.single_s, blk.tr_gate, sc.tok_g, T);
+            eng.sigmoidMulAdd(enc, sc.tok_a, sc.tok_g, sc.tok_tmp, T * c_a);
+        }
+
+        // Post-LN + AtomAttentionDecoder
+        eng.layerNorm(enc, sc.tok_a, self.diff_post_attn_ln.w, self.diff_post_attn_ln.b, sc.tok_an, T, c_a, eps_ln);
+        eng.linear(enc, sc.tok_an, self.diff_dec_tok2atom, sc.dec_t2a, T);
+        eng.gatherRows(enc, sc.dec_t2a, inp.atom_to_token, sc.q_dec, N_pad, c_atom);
+        eng.addScaled(enc, sc.q_dec, sc.q_enc, N_pad * c_atom, 1.0);
+        encodeAtomTransformer(eng, enc, sc.q_dec, prep.cond_dec, prep.dec_bias, inp, &self.diff_dec_atom_tr, sc.a_ss, sc.a_n, sc.a_q, sc.a_k, sc.a_v, sc.a_g, sc.a_o, sc.a_ab, sc.a_sw, sc.a_tr);
+        eng.layerNorm(enc, sc.q_dec, self.diff_dec_pos_ln.w, self.diff_dec_pos_ln.b, sc.a_n, N_pad, c_atom, eps_ln);
+        eng.linear(enc, sc.a_n, self.diff_dec_pos_lin, sc.r_upd, N_pad);
+    }
 
     fn denoiseStep(
         self: *const Model,
@@ -2851,7 +2919,6 @@ pub const Model = struct {
         sigma: f32,
         x_den_out: []f32, // [N_pad * 3]
     ) !void {
-        const T = inp.n_tokens;
         const N_pad = inp.n_atoms_pad;
 
         // 1. Fourier time embedding on CPU: cos(2*pi*(0.25*ln(max(sigma, eps)) * w + b))
@@ -2868,68 +2935,48 @@ pub const Model = struct {
         const rn = sc.r_noisy.slice(f32);
         for (0..@as(usize, N_pad) * 3) |i| rn[i] = x_noisy_host[i] * inv_norm;
 
-        var cb = try eng.dev.commandBuffer(&eng.diag);
-        {
-            var enc = try cb.encoder(&eng.diag);
-
-            // Single conditioning
-            eng.layerNorm(&enc, sc.f_cos, self.dc_fourier_ln.w, self.dc_fourier_ln.b, sc.f_n, 1, 256, eps_ln);
-            eng.linear(&enc, sc.f_n, self.dc_fourier_lin, sc.f_proj, 1);
-            eng.copyCols(&enc, prep.s_base, sc.s0, T, c_s, c_s, 0, c_s, 0);
-            eng.addBroadcastRows(&enc, sc.s0, sc.f_proj, T, c_s, 1);
-            encodeTransition(eng, &enc, sc.s0, sc.s0, &self.dc_single_tr1, T, c_s, sc.sn, sc.s_ab, sc.s_sw, sc.s_tmp);
-            encodeTransition(eng, &enc, sc.s0, sc.s0, &self.dc_single_tr2, T, c_s, sc.sn, sc.s_ab, sc.s_sw, sc.s_tmp);
-            eng.layerNorm(&enc, sc.s0, self.dc_single_ln.w, self.dc_single_ln.b, sc.single_s, T, c_s, eps_ln);
-
-            // AtomAttentionEncoder
-            eng.linear(&enc, sc.r_noisy, self.diff_enc_prev_pos, sc.q_enc, N_pad);
-            eng.addScaled(&enc, sc.q_enc, prep.a_base, N_pad * c_atom, 1.0);
-            encodeAtomTransformer(eng, &enc, sc.q_enc, prep.cond_enc, prep.enc_bias, inp, &self.diff_enc_atom_tr, sc.a_ss, sc.a_n, sc.a_q, sc.a_k, sc.a_v, sc.a_g, sc.a_o, sc.a_ab, sc.a_sw, sc.a_tr);
-            eng.linear(&enc, sc.q_enc, self.diff_enc_to_tok, sc.a_tok, N_pad);
-            eng.reluInplace(&enc, sc.a_tok, N_pad * c_a);
-            eng.poolTokens(&enc, sc.a_tok, inp.pool_idx, inp.pool_w, sc.tok_a, T, max_tokatoms, c_a);
-            eng.linear(&enc, sc.single_s, self.diff_cond_to_tok, sc.tok_tmp, T);
-            eng.addScaled(&enc, sc.tok_a, sc.tok_tmp, T * c_a, 1.0);
-
-            // 16-block DiffusionTransformer
-            for (0..n_diff_blocks) |b| {
-                const blk = &self.diff_blocks[b];
-                eng.copyCols(&enc, sc.tok_a, sc.tok_a_old, T, c_a, c_a, 0, c_a, 0);
-
-                // Attention branch
-                eng.linear(&enc, sc.single_s, blk.norm_in, sc.tok_ss, T);
-                eng.chaiAdalnRaw(&enc, sc.tok_a_old, sc.tok_ss, sc.tok_an, T, c_a, eps_adaln);
-                eng.linear(&enc, sc.tok_an, blk.w_q, sc.tok_q, T);
-                eng.linear(&enc, sc.tok_an, blk.w_k, sc.tok_k, T);
-                eng.linear(&enc, sc.tok_an, blk.w_v, sc.tok_v, T);
-                eng.sdpaEx(&enc, sc.tok_q, sc.tok_k, sc.tok_v, .f32_bias, prep.diff_pb[b], sc.tok_o, T, h_apb_diff, h_apb_diff, d_apb_diff, T, T);
-                eng.linear(&enc, sc.tok_o, blk.to_out, sc.tok_tmp, T);
-                eng.linear(&enc, sc.single_s, blk.gate_proj, sc.tok_g, T);
-                eng.sigmoidMulAdd(&enc, sc.tok_a, sc.tok_g, sc.tok_tmp, T * c_a);
-
-                // Transition branch (parallel on tok_a_old!)
-                eng.linear(&enc, sc.single_s, blk.tr_adaln, sc.tok_ss, T);
-                eng.chaiAdalnRaw(&enc, sc.tok_a_old, sc.tok_ss, sc.tok_an, T, c_a, eps_adaln);
-                eng.linear(&enc, sc.tok_an, blk.tr_ab, sc.tok_ab, T);
-                eng.swigluSplit(&enc, sc.tok_ab, sc.tok_sw, T, 1536);
-                eng.linear(&enc, sc.tok_sw, blk.tr_b, sc.tok_tmp, T);
-                eng.linear(&enc, sc.single_s, blk.tr_gate, sc.tok_g, T);
-                eng.sigmoidMulAdd(&enc, sc.tok_a, sc.tok_g, sc.tok_tmp, T * c_a);
+        if (sc.cuda_graph.graph) |g| {
+            sc.f_cos.flushHostToDevice();
+            sc.r_noisy.flushHostToDevice();
+            try g.launch(&eng.diag);
+            sc.r_upd.markDeviceDirty();
+            try eng.dev.syncCuda(&eng.diag);
+        } else {
+            const do_capture = eng.dev.hasCudaGraphs() and !sc.cuda_graph.failed and sc.cuda_graph.steps == 1;
+            if (do_capture) {
+                sc.f_cos.flushHostToDevice();
+                sc.r_noisy.flushHostToDevice();
             }
-
-            // Post-LN + AtomAttentionDecoder
-            eng.layerNorm(&enc, sc.tok_a, self.diff_post_attn_ln.w, self.diff_post_attn_ln.b, sc.tok_an, T, c_a, eps_ln);
-            eng.linear(&enc, sc.tok_an, self.diff_dec_tok2atom, sc.dec_t2a, T);
-            eng.gatherRows(&enc, sc.dec_t2a, inp.atom_to_token, sc.q_dec, N_pad, c_atom);
-            eng.addScaled(&enc, sc.q_dec, sc.q_enc, N_pad * c_atom, 1.0);
-            encodeAtomTransformer(eng, &enc, sc.q_dec, prep.cond_dec, prep.dec_bias, inp, &self.diff_dec_atom_tr, sc.a_ss, sc.a_n, sc.a_q, sc.a_k, sc.a_v, sc.a_g, sc.a_o, sc.a_ab, sc.a_sw, sc.a_tr);
-            eng.layerNorm(&enc, sc.q_dec, self.diff_dec_pos_ln.w, self.diff_dec_pos_ln.b, sc.a_n, N_pad, c_atom, eps_ln);
-            eng.linear(&enc, sc.a_n, self.diff_dec_pos_lin, sc.r_upd, N_pad);
-
-            enc.end();
+            const capturing = if (do_capture) eng.dev.beginCudaGraphCapture(&eng.diag) else false;
+            var cb = try eng.dev.commandBuffer(&eng.diag);
+            {
+                var enc = try cb.encoder(&eng.diag);
+                self.encodeDenoiseStep(eng, &enc, inp, prep, sc);
+                enc.end();
+            }
+            cb.commit();
+            if (capturing) {
+                if (eng.dev.endCudaGraphCapture(&eng.diag)) |g| {
+                    sc.cuda_graph.graph = g;
+                    try g.launch(&eng.diag);
+                    sc.r_upd.markDeviceDirty();
+                    try eng.dev.syncCuda(&eng.diag);
+                } else |_| {
+                    sc.cuda_graph.failed = true;
+                    var cb2 = try eng.dev.commandBuffer(&eng.diag);
+                    {
+                        var enc2 = try cb2.encoder(&eng.diag);
+                        self.encodeDenoiseStep(eng, &enc2, inp, prep, sc);
+                        enc2.end();
+                    }
+                    cb2.commit();
+                    try cb2.wait(&eng.diag);
+                }
+            } else {
+                try cb.wait(&eng.diag);
+            }
+            sc.cuda_graph.steps +|= 1;
         }
-        cb.commit();
-        try cb.wait(&eng.diag);
 
         // EDM skip + out combine
         const c_skip: f32 = 256.0 / denom;

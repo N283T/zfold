@@ -153,6 +153,23 @@ const AdaLN = struct {
         eng.sigmoidFma(enc, tmp_scale, tmp_a, tmp_bias, out, rows * dim);
     }
 
+    fn forwardCuda(
+        self: AdaLN,
+        eng: *const gpu.Engine,
+        enc: *const metal.Encoder,
+        a: metal.Buffer,
+        s: metal.Buffer,
+        out: metal.Buffer,
+        rows: u32,
+        dim: u32,
+        tmp_s: metal.Buffer,
+        tmp_sb: metal.Buffer,
+    ) void {
+        eng.layerNorm(enc, s, self.s_norm_w, null, tmp_s, rows, dim, ln_eps);
+        eng.gemmNT(enc, tmp_s, self.s_sb_bf16.?, self.s_sb_bias, tmp_sb, rows, 2 * dim, dim, false);
+        eng.adalnApplyF32(enc, a, tmp_sb, out, rows, dim, ln_eps);
+    }
+
     fn forwardBf16(
         self: AdaLN,
         eng: *const gpu.Engine,
@@ -225,6 +242,31 @@ const ConditionedTransition = struct {
         eng.linear(enc, sc.h_inner, self.b_to_a, sc.tmp1, rows);
         eng.linear(enc, s, self.out_proj, sc.tmp2, rows);
         eng.sigmoidMulAdd(enc, a, sc.tmp2, sc.tmp1, rows * dim);
+    }
+
+    fn forwardAddCudaWithGate(
+        self: ConditionedTransition,
+        eng: *const gpu.Engine,
+        enc: *const metal.Encoder,
+        a: metal.Buffer,
+        s: metal.Buffer,
+        rows: u32,
+        sc: *const DiffLayerScratch,
+        gate_sig_buf: metal.Buffer,
+        gate_byte_off: usize,
+    ) void {
+        const dim = self.a_to_b.in_dim;
+        const inner = self.a_to_b.out_dim;
+        if (self.adaln.s_sb_bf16 != null) {
+            self.adaln.forwardCuda(eng, enc, a, s, sc.b_norm, rows, dim, sc.tmp2, sc.h_inner);
+        } else {
+            self.adaln.forward(eng, enc, a, s, sc.b_norm, rows, dim, sc.tmp1, sc.tmp2, sc.tmp3, sc.tmp4);
+        }
+        eng.linear(enc, sc.b_norm, self.swish_gate, sc.swish_in, rows);
+        eng.linear(enc, sc.b_norm, self.a_to_b, sc.h_inner, rows);
+        eng.swigluBoltzMul(enc, sc.swish_in, sc.h_inner, sc.h_inner, rows, inner);
+        eng.linear(enc, sc.h_inner, self.b_to_a, sc.tmp1, rows);
+        eng.gatedAddF32Off(enc, a, gate_sig_buf, gate_byte_off, sc.tmp1, rows * dim);
     }
 
     fn forwardAddBf16WithGate(
@@ -357,6 +399,68 @@ const DiffusionTransformerLayer = struct {
         eng.gemmSwigluBf16(enc, sc.b_norm, self.transition.swish_swiglu_bf16.?, sc.h_inner, N_pad, inner, dim);
         eng.gemmMulInplaceBf16(enc, sc.b_norm, self.transition.a_to_b.w, sc.h_inner, N_pad, inner, dim);
         eng.gemmGatedAddBf16(enc, sc.h_inner, self.transition.b_to_a.w, ac.tr_gate_sig, 0, q_state, N_pad, dim, inner);
+    }
+
+    fn forwardWindowedAtomPrecondCuda(
+        self: DiffusionTransformerLayer,
+        eng: *const gpu.Engine,
+        enc: *const metal.Encoder,
+        q_state: metal.Buffer,
+        ac: AtomLayerCond,
+        bias: metal.Buffer,
+        atom_mask: metal.Buffer,
+        N_pad: u32,
+        bias_stride: u32,
+        bias_off: u32,
+        sc: *const DiffLayerScratch,
+    ) void {
+        const dim = self.attn.proj_q.in_dim;
+        const inner = self.transition.a_to_b.out_dim;
+        eng.adalnPresigF32(enc, q_state, ac.attn_scale_sig, ac.attn_bias, sc.b_norm, N_pad, dim, ln_eps);
+        eng.linear(enc, sc.b_norm, self.attn.proj_q, sc.q, N_pad);
+        eng.linear(enc, sc.b_norm, self.attn.proj_k, sc.k, N_pad);
+        eng.linear(enc, sc.b_norm, self.attn.proj_v, sc.v, N_pad);
+        eng.linear(enc, sc.b_norm, self.attn.proj_g, sc.g, N_pad);
+        eng.atomWindowSdpa(enc, sc.q, sc.k, sc.v, sc.g, bias, atom_mask, sc.o, N_pad, self.attn.num_heads, self.attn.head_dim, bias_stride, bias_off);
+        eng.linear(enc, sc.o, self.attn.proj_o, sc.tmp1, N_pad);
+        eng.gatedAddF32Off(enc, q_state, ac.attn_gate_sig, 0, sc.tmp1, N_pad * dim);
+        eng.adalnPresigF32(enc, q_state, ac.tr_scale_sig, ac.tr_bias, sc.b_norm, N_pad, dim, ln_eps);
+        eng.linear(enc, sc.b_norm, self.transition.swish_gate, sc.swish_in, N_pad);
+        eng.linear(enc, sc.b_norm, self.transition.a_to_b, sc.h_inner, N_pad);
+        eng.swigluBoltzMul(enc, sc.swish_in, sc.h_inner, sc.h_inner, N_pad, inner);
+        eng.linear(enc, sc.h_inner, self.transition.b_to_a, sc.tmp1, N_pad);
+        eng.gatedAddF32Off(enc, q_state, ac.tr_gate_sig, 0, sc.tmp1, N_pad * dim);
+    }
+
+    fn forwardGlobalTokenCudaWithGate(
+        self: DiffusionTransformerLayer,
+        eng: *const gpu.Engine,
+        enc: *const metal.Encoder,
+        a_state: metal.Buffer,
+        s_cond: metal.Buffer,
+        bias: metal.Buffer,
+        T: u32,
+        bias_stride: u32,
+        bias_off: u32,
+        sc: *const DiffLayerScratch,
+        gates_sig: metal.Buffer,
+        attn_gate_off: usize,
+        tr_gate_off: usize,
+    ) void {
+        const dim = self.attn.proj_q.in_dim;
+        if (self.adaln.s_sb_bf16 != null) {
+            self.adaln.forwardCuda(eng, enc, a_state, s_cond, sc.b_norm, T, dim, sc.tmp2, sc.h_inner);
+        } else {
+            self.adaln.forward(eng, enc, a_state, s_cond, sc.b_norm, T, dim, sc.tmp1, sc.tmp2, sc.tmp3, sc.tmp4);
+        }
+        eng.linear(enc, sc.b_norm, self.attn.proj_q, sc.q, T);
+        eng.linear(enc, sc.b_norm, self.attn.proj_k, sc.k, T);
+        eng.linear(enc, sc.b_norm, self.attn.proj_v, sc.v, T);
+        eng.linear(enc, sc.b_norm, self.attn.proj_g, sc.g, T);
+        eng.sdpaPairBiasGated(enc, sc.q, sc.k, sc.v, sc.g, bias, sc.o, T, self.attn.num_heads, self.attn.head_dim, bias_stride, bias_off);
+        eng.linear(enc, sc.o, self.attn.proj_o, sc.tmp1, T);
+        eng.gatedAddF32Off(enc, a_state, gates_sig, attn_gate_off, sc.tmp1, T * dim);
+        self.transition.forwardAddCudaWithGate(eng, enc, a_state, s_cond, T, sc, gates_sig, tr_gate_off);
     }
 
     fn forwardGlobalToken(
@@ -3032,6 +3136,16 @@ pub const Boltz2 = struct {
         const opm_proj_tmp = try eng.allocF32(@as(usize, TT) * token_z);
         defer opm_proj_tmp.deinit();
 
+        var pf_graph: metal.CudaGraphSlot = .{};
+        defer pf_graph.deinit();
+        const use_cuda_bf16_z = eng.isCudaAmperePlusBf16() and token_z == 128 and
+            std.c.getenv("ZFOLD_NO_HALFZ") == null;
+        const z_cuda_bf16_opt: ?metal.Buffer = if (use_cuda_bf16_z)
+            try eng.dev.bufferUninit(@as(usize, TT) * token_z * 2, &eng.diag)
+        else
+            null;
+        defer if (z_cuda_bf16_opt) |zb| zb.deinit();
+
         for (0..(recycles + 1)) |_| {
             const pool = metal.AutoreleasePool.push();
             defer pool.pop();
@@ -3108,32 +3222,101 @@ pub const Boltz2 = struct {
                 null;
             defer if (z_half_opt) |zh| zh.deinit();
 
-            const cb_step: usize = if (T <= 512) 32 else 16;
-            var bi: usize = 0;
-            var z_norm_ready = false;
-            while (bi < self.pairformer_layers.len) : (bi += cb_step) {
-                const bend = @min(bi + cb_step, self.pairformer_layers.len);
-                const cb = try eng.dev.commandBuffer(&eng.diag);
-                const enc = try cb.encoder(&eng.diag);
-                if (use_half_z and bi == 0) {
-                    eng.f32ToF16(&enc, z_trunk, z_half_opt.?, TT * token_z);
+            if (eng.dev.isCuda() and !use_half_z) {
+                if (pf_graph.graph) |g| {
+                    try g.launch(&eng.diag);
+                    s_trunk.markDeviceDirty();
+                    z_trunk.markDeviceDirty();
+                    try eng.dev.syncCuda(&eng.diag);
+                } else {
+                    const do_capture = eng.dev.hasCudaGraphs() and !pf_graph.failed and pf_graph.steps == 1;
+                    const capturing = if (do_capture) eng.dev.beginCudaGraphCapture(&eng.diag) else false;
+                    const cb = try eng.dev.commandBuffer(&eng.diag);
+                    const enc = try cb.encoder(&eng.diag);
+                    if (use_cuda_bf16_z) {
+                        eng.f32ToF16Cuda(&enc, z_trunk, z_cuda_bf16_opt.?, TT * token_z);
+                    }
+                    var z_norm_ready = false;
+                    for (0..self.pairformer_layers.len) |li| {
+                        const next_ln: ?pf.LayerNorm = if (li + 1 < self.pairformer_layers.len)
+                            self.pairformer_layers[li + 1].pair.tri_mul_out.norm_in
+                        else
+                            null;
+                        z_norm_ready = if (use_cuda_bf16_z)
+                            self.pairformer_layers[li].forwardChainedHalfZ(eng, &enc, s_trunk, z_cuda_bf16_opt.?, T, &pf_sc, z_norm_ready, next_ln)
+                        else
+                            self.pairformer_layers[li].forwardChained(eng, &enc, s_trunk, z_trunk, T, &pf_sc, z_norm_ready, next_ln);
+                    }
+                    if (use_cuda_bf16_z) {
+                        eng.f16ToF32Cuda(&enc, z_cuda_bf16_opt.?, z_trunk, TT * token_z);
+                    }
+                    enc.end();
+                    cb.commit();
+                    if (capturing) {
+                        if (eng.dev.endCudaGraphCapture(&eng.diag)) |g| {
+                            pf_graph.graph = g;
+                            try g.launch(&eng.diag);
+                            s_trunk.markDeviceDirty();
+                            z_trunk.markDeviceDirty();
+                            try eng.dev.syncCuda(&eng.diag);
+                        } else |_| {
+                            pf_graph.failed = true;
+                            const cb2 = try eng.dev.commandBuffer(&eng.diag);
+                            const enc2 = try cb2.encoder(&eng.diag);
+                            if (use_cuda_bf16_z) {
+                                eng.f32ToF16Cuda(&enc2, z_trunk, z_cuda_bf16_opt.?, TT * token_z);
+                            }
+                            var znr = false;
+                            for (0..self.pairformer_layers.len) |li| {
+                                const next_ln: ?pf.LayerNorm = if (li + 1 < self.pairformer_layers.len)
+                                    self.pairformer_layers[li + 1].pair.tri_mul_out.norm_in
+                                else
+                                    null;
+                                znr = if (use_cuda_bf16_z)
+                                    self.pairformer_layers[li].forwardChainedHalfZ(eng, &enc2, s_trunk, z_cuda_bf16_opt.?, T, &pf_sc, znr, next_ln)
+                                else
+                                    self.pairformer_layers[li].forwardChained(eng, &enc2, s_trunk, z_trunk, T, &pf_sc, znr, next_ln);
+                            }
+                            if (use_cuda_bf16_z) {
+                                eng.f16ToF32Cuda(&enc2, z_cuda_bf16_opt.?, z_trunk, TT * token_z);
+                            }
+                            enc2.end();
+                            cb2.commit();
+                            try cb2.wait(&eng.diag);
+                        }
+                    } else {
+                        try cb.wait(&eng.diag);
+                    }
+                    pf_graph.steps +|= 1;
                 }
-                for (bi..bend) |li| {
-                    const next_ln: ?pf.LayerNorm = if (li + 1 < self.pairformer_layers.len)
-                        self.pairformer_layers[li + 1].pair.tri_mul_out.norm_in
-                    else
-                        null;
-                    z_norm_ready = if (use_half_z)
-                        self.pairformer_layers[li].forwardChainedHalfZ(eng, &enc, s_trunk, z_half_opt.?, T, &pf_sc, z_norm_ready, next_ln)
-                    else
-                        self.pairformer_layers[li].forwardChained(eng, &enc, s_trunk, z_trunk, T, &pf_sc, z_norm_ready, next_ln);
+            } else {
+                const cb_step: usize = if (T <= 512) 32 else 16;
+                var bi: usize = 0;
+                var z_norm_ready = false;
+                while (bi < self.pairformer_layers.len) : (bi += cb_step) {
+                    const bend = @min(bi + cb_step, self.pairformer_layers.len);
+                    const cb = try eng.dev.commandBuffer(&eng.diag);
+                    const enc = try cb.encoder(&eng.diag);
+                    if (use_half_z and bi == 0) {
+                        eng.f32ToF16(&enc, z_trunk, z_half_opt.?, TT * token_z);
+                    }
+                    for (bi..bend) |li| {
+                        const next_ln: ?pf.LayerNorm = if (li + 1 < self.pairformer_layers.len)
+                            self.pairformer_layers[li + 1].pair.tri_mul_out.norm_in
+                        else
+                            null;
+                        z_norm_ready = if (use_half_z)
+                            self.pairformer_layers[li].forwardChainedHalfZ(eng, &enc, s_trunk, z_half_opt.?, T, &pf_sc, z_norm_ready, next_ln)
+                        else
+                            self.pairformer_layers[li].forwardChained(eng, &enc, s_trunk, z_trunk, T, &pf_sc, z_norm_ready, next_ln);
+                    }
+                    if (use_half_z and bend == self.pairformer_layers.len) {
+                        eng.f16ToF32(&enc, z_half_opt.?, z_trunk, TT * token_z);
+                    }
+                    enc.end();
+                    cb.commit();
+                    try cb.wait(&eng.diag);
                 }
-                if (use_half_z and bend == self.pairformer_layers.len) {
-                    eng.f16ToF32(&enc, z_half_opt.?, z_trunk, TT * token_z);
-                }
-                enc.end();
-                cb.commit();
-                try cb.wait(&eng.diag);
             }
         }
 
@@ -3191,7 +3374,7 @@ pub const Boltz2 = struct {
         else
             null;
         errdefer if (token_trans_bias_v3) |b| b.deinit();
-        const want_atom_cond = eng.isMetalMppBf16() and eng.p_metal_adaln_presig_bf16.obj != null;
+        const want_atom_cond = (eng.isMetalMppBf16() and eng.p_metal_adaln_presig_bf16.obj != null) or eng.dev.isCuda();
         var atom_enc_cond: ?[3]AtomLayerCond = null;
         var atom_dec_cond: ?[3]AtomLayerCond = null;
         if (want_atom_cond) {
@@ -3402,10 +3585,14 @@ pub const Boltz2 = struct {
         tok_sc: DiffLayerScratch,
         tok_gates_raw: ?metal.Buffer = null, // [T, 48*768] bf16
         tok_gates_sig: ?metal.Buffer = null, // [48, T, 768] f32
+        cuda_graph: metal.CudaGraphSlot = .{},
 
         pub fn init(eng: *gpu.Engine, T: u32, N_pad: u32) !DiffusionScratch {
             const d2 = 2 * token_s; // 768
-            const want_gates = eng.isMetalMppBf16() and eng.p_metal_bias_sigmoid_split.obj != null;
+            const want_gates_metal = eng.isMetalMppBf16() and eng.p_metal_bias_sigmoid_split.obj != null;
+            const want_gates_cuda = eng.dev.isCuda();
+            const want_gates = want_gates_metal or want_gates_cuda;
+            const raw_elem_bytes: usize = if (want_gates_cuda) 4 else 2;
             return .{
                 .s_cat = try eng.allocF32(@as(usize, T) * d2),
                 .s_base = try eng.allocF32(@as(usize, T) * d2),
@@ -3426,7 +3613,7 @@ pub const Boltz2 = struct {
                 .r_upd = try eng.allocF32(@as(usize, N_pad) * 3),
                 .at_sc = try DiffLayerScratch.init(eng, N_pad, atom_s),
                 .tok_sc = try DiffLayerScratch.init(eng, T, d2),
-                .tok_gates_raw = if (want_gates) try eng.dev.bufferUninit(@as(usize, T) * 48 * d2 * 2, &eng.diag) else null,
+                .tok_gates_raw = if (want_gates) try eng.dev.bufferUninit(@as(usize, T) * 48 * d2 * raw_elem_bytes, &eng.diag) else null,
                 .tok_gates_sig = if (want_gates) try eng.allocF32(@as(usize, 48) * T * d2) else null,
             };
         }
@@ -3453,6 +3640,7 @@ pub const Boltz2 = struct {
             self.tok_sc.deinit();
             if (self.tok_gates_raw) |b| b.deinit();
             if (self.tok_gates_sig) |b| b.deinit();
+            self.cuda_graph.deinit();
         }
     };
 
@@ -3476,13 +3664,143 @@ pub const Boltz2 = struct {
         try cb.wait(&eng.diag);
     }
 
+    fn encodeDenoiseStep(
+        self: *const Boltz2,
+        eng: *gpu.Engine,
+        enc: *const metal.Encoder,
+        inp: *const Boltz2Input,
+        dc: *const DiffCond,
+        dsc: *const DiffusionScratch,
+    ) void {
+        const T = inp.n_tokens;
+        const N_pad = inp.n_atoms_pad;
+        const d2 = 2 * token_s;
+
+        // 1. SingleConditioning
+        self.sc_norm_fourier.forward(eng, enc, dsc.fourier_in, dsc.fourier_norm, 1, 256);
+        eng.linear(enc, dsc.fourier_norm, self.sc_fourier_to_single, dsc.fourier_s, 1);
+        eng.copyCols(enc, dsc.s_base, dsc.s_cond, T, d2, d2, 0, d2, 0);
+        eng.addBroadcastRows(enc, dsc.s_cond, dsc.fourier_s, T, d2, 1);
+        for (self.sc_transitions) |tr| {
+            tr.forwardAdd(eng, enc, dsc.s_cond, T, dsc.s_norm_tmp, dsc.s_h1, dsc.s_h2);
+        }
+
+        // 2. AtomAttentionEncoder
+        eng.copyCols(enc, dc.q, dsc.q_cur, N_pad, atom_s, atom_s, 0, atom_s, 0);
+        eng.gemmNT(enc, dsc.r_in, self.sm_r_to_q.w, null, dsc.q_cur, N_pad, atom_s, 3, true);
+        const use_atom_precond = eng.isMetalMppBf16() and dc.atom_enc_cond != null and dc.atom_dec_cond != null and
+            eng.p_metal_adaln_presig_bf16.obj != null and
+            eng.p_mpp_gemm_bf16_gated_add_32x64.obj != null and
+            eng.p_mpp_gemm_bf16_mul_inplace_y16_32x128.obj != null and
+            self.sm_atom_enc_layers[0].transition.swish_swiglu_bf16 != null and
+            self.sm_atom_dec_layers[0].transition.swish_swiglu_bf16 != null;
+        const use_atom_precond_cuda = eng.dev.isCuda() and dc.atom_enc_cond != null and dc.atom_dec_cond != null;
+        for (self.sm_atom_enc_layers, 0..) |layer, li| {
+            if (use_atom_precond) {
+                layer.forwardWindowedAtomPrecond(eng, enc, dsc.q_cur, dc.atom_enc_cond.?[li], dc.atom_enc_bias, inp.atom_mask_buf, N_pad, 12, @intCast(li * 4), &dsc.at_sc);
+            } else if (use_atom_precond_cuda) {
+                layer.forwardWindowedAtomPrecondCuda(eng, enc, dsc.q_cur, dc.atom_enc_cond.?[li], dc.atom_enc_bias, inp.atom_mask_buf, N_pad, 12, @intCast(li * 4), &dsc.at_sc);
+            } else {
+                layer.forwardWindowedAtom(eng, enc, dsc.q_cur, dc.c, dc.atom_enc_bias, inp.atom_mask_buf, N_pad, 12, @intCast(li * 4), &dsc.at_sc);
+            }
+        }
+        eng.copyCols(enc, dsc.q_cur, dsc.q_skip, N_pad, atom_s, atom_s, 0, atom_s, 0);
+        eng.linear(enc, dsc.q_cur, self.sm_atom_to_token, dsc.q_to_a, N_pad);
+        eng.reluInplace(enc, dsc.q_to_a, N_pad * d2);
+        eng.poolTokens(enc, dsc.q_to_a, inp.pool_idx_buf, inp.pool_w_buf, dsc.a_tok, T, inp.max_atoms_per_token, d2);
+
+        // 3. TokenTransformer (24 layers)
+        self.sm_s_to_a_norm.forward(eng, enc, dsc.s_cond, dsc.s_norm_tmp, T, d2);
+        eng.gemmNT(enc, dsc.s_norm_tmp, self.sm_s_to_a_lin.w, null, dsc.a_tok, T, d2, d2, true);
+        const use_tok_bf16 = eng.isMetalMppBf16() and
+            self.tok_all_gates_w != null and self.tok_all_gates_b != null and
+            dc.token_trans_bias_v3 != null and
+            dsc.tok_gates_raw != null and dsc.tok_gates_sig != null and
+            eng.p_mpp_sdpa_pbg_v3_bf16_d48.obj != null and
+            eng.p_metal_adaln_apply_bf16.obj != null and
+            eng.p_mpp_gemm_bf16_gated_add_64x128.obj != null and
+            eng.p_mpp_gemm_bf16_mul_inplace_y16_64x128.obj != null and
+            self.sm_token_layers[0].qkvg_bf16 != null and
+            self.sm_token_layers[0].adaln.s_sb_bf16 != null and
+            self.sm_token_layers[0].transition.adaln.s_sb_bf16 != null and
+            self.sm_token_layers[0].transition.swish_swiglu_bf16 != null;
+        const use_tok_cuda_gates = eng.dev.isCuda() and
+            self.tok_all_gates_w != null and self.tok_all_gates_b != null and
+            dsc.tok_gates_raw != null and dsc.tok_gates_sig != null;
+        if (use_tok_bf16) {
+            eng.f32ToBf16(enc, dsc.s_cond, dsc.s_norm_tmp, T * d2);
+            eng.gemmBf16X16(enc, dsc.s_norm_tmp, self.tok_all_gates_w.?, null, dsc.tok_gates_raw.?, T, 48 * d2, d2, true, false);
+            eng.biasSigmoidSplit(enc, dsc.tok_gates_raw.?, self.tok_all_gates_b.?, dsc.tok_gates_sig.?, T, 48, d2);
+            const bstride = dc.token_trans_bias_stride;
+            const gate_blk_bytes: usize = @as(usize, T) * d2 * 4;
+            for (self.sm_token_layers, 0..) |layer, li| {
+                const bias_off: usize = li * 16 * @as(usize, T) * bstride * 2;
+                layer.forwardGlobalTokenBf16WithGate(
+                    eng,
+                    enc,
+                    dsc.a_tok,
+                    dsc.s_cond,
+                    dc.token_trans_bias_v3.?,
+                    bias_off,
+                    bstride,
+                    T,
+                    &dsc.tok_sc,
+                    dsc.tok_gates_sig.?,
+                    (2 * li) * gate_blk_bytes,
+                    (2 * li + 1) * gate_blk_bytes,
+                );
+            }
+        } else if (use_tok_cuda_gates) {
+            eng.gemmNT(enc, dsc.s_cond, self.tok_all_gates_w.?, null, dsc.tok_gates_raw.?, T, 48 * d2, d2, false);
+            eng.biasSigmoidSplitF32(enc, dsc.tok_gates_raw.?, self.tok_all_gates_b.?, dsc.tok_gates_sig.?, T, 48, d2);
+            const gate_blk_bytes: usize = @as(usize, T) * d2 * 4;
+            for (self.sm_token_layers, 0..) |layer, li| {
+                layer.forwardGlobalTokenCudaWithGate(
+                    eng,
+                    enc,
+                    dsc.a_tok,
+                    dsc.s_cond,
+                    dc.token_trans_bias,
+                    T,
+                    24 * 16,
+                    @intCast(li * 16),
+                    &dsc.tok_sc,
+                    dsc.tok_gates_sig.?,
+                    (2 * li) * gate_blk_bytes,
+                    (2 * li + 1) * gate_blk_bytes,
+                );
+            }
+        } else {
+            for (self.sm_token_layers, 0..) |layer, li| {
+                layer.forwardGlobalToken(eng, enc, dsc.a_tok, dsc.s_cond, dc.token_trans_bias, T, 24 * 16, @intCast(li * 16), &dsc.tok_sc);
+            }
+        }
+        self.sm_a_norm.forward(eng, enc, dsc.a_tok, dsc.a_norm_out, T, d2);
+
+        // 4. AtomAttentionDecoder
+        eng.linear(enc, dsc.a_norm_out, self.sm_a_to_q, dsc.a_to_q, T);
+        eng.copyCols(enc, dsc.q_skip, dsc.q_cur, N_pad, atom_s, atom_s, 0, atom_s, 0);
+        eng.gatherAddMasked(enc, dsc.q_cur, dsc.a_to_q, inp.atom_tok_buf, inp.atom_mask_buf, N_pad, atom_s);
+        for (self.sm_atom_dec_layers, 0..) |layer, li| {
+            if (use_atom_precond) {
+                layer.forwardWindowedAtomPrecond(eng, enc, dsc.q_cur, dc.atom_dec_cond.?[li], dc.atom_dec_bias, inp.atom_mask_buf, N_pad, 12, @intCast(li * 4), &dsc.at_sc);
+            } else if (use_atom_precond_cuda) {
+                layer.forwardWindowedAtomPrecondCuda(eng, enc, dsc.q_cur, dc.atom_dec_cond.?[li], dc.atom_dec_bias, inp.atom_mask_buf, N_pad, 12, @intCast(li * 4), &dsc.at_sc);
+            } else {
+                layer.forwardWindowedAtom(eng, enc, dsc.q_cur, dc.c, dc.atom_dec_bias, inp.atom_mask_buf, N_pad, 12, @intCast(li * 4), &dsc.at_sc);
+            }
+        }
+        self.sm_pos_norm.forward(eng, enc, dsc.q_cur, dsc.at_sc.tmp1, N_pad, atom_s);
+        eng.linear(enc, dsc.at_sc.tmp1, self.sm_pos_lin, dsc.r_upd, N_pad);
+    }
+
     /// Single preconditioned denoiser evaluation: `r_noisy [N_pad, 3], sigma -> denoised_out [N_pad, 3]`.
     pub fn denoiseStep(
         self: *const Boltz2,
         eng: *gpu.Engine,
         inp: *const Boltz2Input,
         dc: *const DiffCond,
-        dsc: *const DiffusionScratch,
+        dsc: *DiffusionScratch,
         r_noisy: []const f32,
         sigma: f32,
         denoised_out: []f32,
@@ -3490,9 +3808,7 @@ pub const Boltz2 = struct {
         const pool = metal.AutoreleasePool.push();
         defer pool.pop();
 
-        const T = inp.n_tokens;
         const N_pad = inp.n_atoms_pad;
-        const d2 = 2 * token_s;
 
         const sd2 = sigma_data * sigma_data;
         const s2 = sigma * sigma;
@@ -3510,101 +3826,44 @@ pub const Boltz2 = struct {
             fin[i] = @cos(2.0 * std.math.pi * (self.sc_fourier_w[i] * c_noise + self.sc_fourier_b[i]));
         }
 
-        const cb = try eng.dev.commandBuffer(&eng.diag);
-        const enc = try cb.encoder(&eng.diag);
-
-        // 1. SingleConditioning
-        self.sc_norm_fourier.forward(eng, &enc, dsc.fourier_in, dsc.fourier_norm, 1, 256);
-        eng.linear(&enc, dsc.fourier_norm, self.sc_fourier_to_single, dsc.fourier_s, 1);
-        eng.copyCols(&enc, dsc.s_base, dsc.s_cond, T, d2, d2, 0, d2, 0);
-        eng.addBroadcastRows(&enc, dsc.s_cond, dsc.fourier_s, T, d2, 1);
-        for (self.sc_transitions) |tr| {
-            tr.forwardAdd(eng, &enc, dsc.s_cond, T, dsc.s_norm_tmp, dsc.s_h1, dsc.s_h2);
-        }
-
-        // 2. AtomAttentionEncoder
-        eng.copyCols(&enc, dc.q, dsc.q_cur, N_pad, atom_s, atom_s, 0, atom_s, 0);
-        eng.gemmNT(&enc, dsc.r_in, self.sm_r_to_q.w, null, dsc.q_cur, N_pad, atom_s, 3, true);
-        const use_atom_precond = eng.isMetalMppBf16() and dc.atom_enc_cond != null and dc.atom_dec_cond != null and
-            eng.p_metal_adaln_presig_bf16.obj != null and
-            eng.p_mpp_gemm_bf16_gated_add_32x64.obj != null and
-            eng.p_mpp_gemm_bf16_mul_inplace_y16_32x128.obj != null and
-            self.sm_atom_enc_layers[0].transition.swish_swiglu_bf16 != null and
-            self.sm_atom_dec_layers[0].transition.swish_swiglu_bf16 != null;
-        for (self.sm_atom_enc_layers, 0..) |layer, li| {
-            if (use_atom_precond) {
-                layer.forwardWindowedAtomPrecond(eng, &enc, dsc.q_cur, dc.atom_enc_cond.?[li], dc.atom_enc_bias, inp.atom_mask_buf, N_pad, 12, @intCast(li * 4), &dsc.at_sc);
-            } else {
-                layer.forwardWindowedAtom(eng, &enc, dsc.q_cur, dc.c, dc.atom_enc_bias, inp.atom_mask_buf, N_pad, 12, @intCast(li * 4), &dsc.at_sc);
-            }
-        }
-        eng.copyCols(&enc, dsc.q_cur, dsc.q_skip, N_pad, atom_s, atom_s, 0, atom_s, 0);
-        eng.linear(&enc, dsc.q_cur, self.sm_atom_to_token, dsc.q_to_a, N_pad);
-        eng.reluInplace(&enc, dsc.q_to_a, N_pad * d2);
-        eng.poolTokens(&enc, dsc.q_to_a, inp.pool_idx_buf, inp.pool_w_buf, dsc.a_tok, T, inp.max_atoms_per_token, d2);
-
-        // 3. TokenTransformer (24 layers)
-        self.sm_s_to_a_norm.forward(eng, &enc, dsc.s_cond, dsc.s_norm_tmp, T, d2);
-        eng.gemmNT(&enc, dsc.s_norm_tmp, self.sm_s_to_a_lin.w, null, dsc.a_tok, T, d2, d2, true);
-        const use_tok_bf16 = eng.isMetalMppBf16() and
-            self.tok_all_gates_w != null and self.tok_all_gates_b != null and
-            dc.token_trans_bias_v3 != null and
-            dsc.tok_gates_raw != null and dsc.tok_gates_sig != null and
-            eng.p_mpp_sdpa_pbg_v3_bf16_d48.obj != null and
-            eng.p_metal_adaln_apply_bf16.obj != null and
-            eng.p_mpp_gemm_bf16_gated_add_64x128.obj != null and
-            eng.p_mpp_gemm_bf16_mul_inplace_y16_64x128.obj != null and
-            self.sm_token_layers[0].qkvg_bf16 != null and
-            self.sm_token_layers[0].adaln.s_sb_bf16 != null and
-            self.sm_token_layers[0].transition.adaln.s_sb_bf16 != null and
-            self.sm_token_layers[0].transition.swish_swiglu_bf16 != null;
-        if (use_tok_bf16) {
-            eng.f32ToBf16(&enc, dsc.s_cond, dsc.s_norm_tmp, T * d2);
-            eng.gemmBf16X16(&enc, dsc.s_norm_tmp, self.tok_all_gates_w.?, null, dsc.tok_gates_raw.?, T, 48 * d2, d2, true, false);
-            eng.biasSigmoidSplit(&enc, dsc.tok_gates_raw.?, self.tok_all_gates_b.?, dsc.tok_gates_sig.?, T, 48, d2);
-            const bstride = dc.token_trans_bias_stride;
-            const gate_blk_bytes: usize = @as(usize, T) * d2 * 4;
-            for (self.sm_token_layers, 0..) |layer, li| {
-                const bias_off: usize = li * 16 * @as(usize, T) * bstride * 2;
-                layer.forwardGlobalTokenBf16WithGate(
-                    eng,
-                    &enc,
-                    dsc.a_tok,
-                    dsc.s_cond,
-                    dc.token_trans_bias_v3.?,
-                    bias_off,
-                    bstride,
-                    T,
-                    &dsc.tok_sc,
-                    dsc.tok_gates_sig.?,
-                    (2 * li) * gate_blk_bytes,
-                    (2 * li + 1) * gate_blk_bytes,
-                );
-            }
+        if (dsc.cuda_graph.graph) |g| {
+            dsc.r_in.flushHostToDevice();
+            dsc.fourier_in.flushHostToDevice();
+            try g.launch(&eng.diag);
+            dsc.r_upd.markDeviceDirty();
+            try eng.dev.syncCuda(&eng.diag);
         } else {
-            for (self.sm_token_layers, 0..) |layer, li| {
-                layer.forwardGlobalToken(eng, &enc, dsc.a_tok, dsc.s_cond, dc.token_trans_bias, T, 24 * 16, @intCast(li * 16), &dsc.tok_sc);
+            const do_capture = eng.dev.hasCudaGraphs() and !dsc.cuda_graph.failed and dsc.cuda_graph.steps == 1;
+            if (do_capture) {
+                dsc.r_in.flushHostToDevice();
+                dsc.fourier_in.flushHostToDevice();
             }
-        }
-        self.sm_a_norm.forward(eng, &enc, dsc.a_tok, dsc.a_norm_out, T, d2);
-
-        // 4. AtomAttentionDecoder
-        eng.linear(&enc, dsc.a_norm_out, self.sm_a_to_q, dsc.a_to_q, T);
-        eng.copyCols(&enc, dsc.q_skip, dsc.q_cur, N_pad, atom_s, atom_s, 0, atom_s, 0);
-        eng.gatherAddMasked(&enc, dsc.q_cur, dsc.a_to_q, inp.atom_tok_buf, inp.atom_mask_buf, N_pad, atom_s);
-        for (self.sm_atom_dec_layers, 0..) |layer, li| {
-            if (use_atom_precond) {
-                layer.forwardWindowedAtomPrecond(eng, &enc, dsc.q_cur, dc.atom_dec_cond.?[li], dc.atom_dec_bias, inp.atom_mask_buf, N_pad, 12, @intCast(li * 4), &dsc.at_sc);
+            const capturing = if (do_capture) eng.dev.beginCudaGraphCapture(&eng.diag) else false;
+            const cb = try eng.dev.commandBuffer(&eng.diag);
+            const enc = try cb.encoder(&eng.diag);
+            self.encodeDenoiseStep(eng, &enc, inp, dc, dsc);
+            enc.end();
+            cb.commit();
+            if (capturing) {
+                if (eng.dev.endCudaGraphCapture(&eng.diag)) |g| {
+                    dsc.cuda_graph.graph = g;
+                    try g.launch(&eng.diag);
+                    dsc.r_upd.markDeviceDirty();
+                    try eng.dev.syncCuda(&eng.diag);
+                } else |_| {
+                    dsc.cuda_graph.failed = true;
+                    const cb2 = try eng.dev.commandBuffer(&eng.diag);
+                    const enc2 = try cb2.encoder(&eng.diag);
+                    self.encodeDenoiseStep(eng, &enc2, inp, dc, dsc);
+                    enc2.end();
+                    cb2.commit();
+                    try cb2.wait(&eng.diag);
+                }
             } else {
-                layer.forwardWindowedAtom(eng, &enc, dsc.q_cur, dc.c, dc.atom_dec_bias, inp.atom_mask_buf, N_pad, 12, @intCast(li * 4), &dsc.at_sc);
+                try cb.wait(&eng.diag);
             }
+            dsc.cuda_graph.steps +|= 1;
         }
-        self.sm_pos_norm.forward(eng, &enc, dsc.q_cur, dsc.at_sc.tmp1, N_pad, atom_s);
-        eng.linear(&enc, dsc.at_sc.tmp1, self.sm_pos_lin, dsc.r_upd, N_pad);
-
-        enc.end();
-        cb.commit();
-        try cb.wait(&eng.diag);
 
         const r_upd = dsc.r_upd.slice(f32);
         for (0..(@as(usize, N_pad) * 3)) |i| {
@@ -3886,7 +4145,9 @@ pub const Boltz2 = struct {
             eng.p_layer_norm_f16_to_bf16.obj != null and
             eng.p_metal_f32_to_f16.obj != null and
             eng.p_metal_f16_to_f32.obj != null;
-        const z_c_half_opt: ?metal.Buffer = if (use_conf_half_z)
+        const use_conf_cuda_bf16_z = eng.isCudaAmperePlusBf16() and token_z == 128 and
+            std.c.getenv("ZFOLD_NO_HALFZ") == null;
+        const z_c_half_opt: ?metal.Buffer = if (use_conf_half_z or use_conf_cuda_bf16_z)
             try eng.dev.bufferUninit(@as(usize, TT) * token_z * 2, &eng.diag)
         else
             null;
@@ -3926,6 +4187,8 @@ pub const Boltz2 = struct {
 
             if (use_conf_half_z) {
                 eng.f32ToF16(&enc, z_c, z_c_half_opt.?, TT * token_z);
+            } else if (use_conf_cuda_bf16_z) {
+                eng.f32ToF16Cuda(&enc, z_c, z_c_half_opt.?, TT * token_z);
             }
             var z_norm_ready = false;
             for (0..self.conf_pf_layers.len) |li| {
@@ -3933,13 +4196,15 @@ pub const Boltz2 = struct {
                     self.conf_pf_layers[li + 1].pair.tri_mul_out.norm_in
                 else
                     null;
-                z_norm_ready = if (use_conf_half_z)
+                z_norm_ready = if (use_conf_half_z or use_conf_cuda_bf16_z)
                     self.conf_pf_layers[li].forwardChainedHalfZ(eng, &enc, s_c, z_c_half_opt.?, T, &pf_sc, z_norm_ready, next_ln)
                 else
                     self.conf_pf_layers[li].forwardChained(eng, &enc, s_c, z_c, T, &pf_sc, z_norm_ready, next_ln);
             }
             if (use_conf_half_z) {
                 eng.f16ToF32(&enc, z_c_half_opt.?, z_c, TT * token_z);
+            } else if (use_conf_cuda_bf16_z) {
+                eng.f16ToF32Cuda(&enc, z_c_half_opt.?, z_c, TT * token_z);
             }
 
             eng.linear(&enc, s_c, self.conf_plddt, plddt_logits_buf, T);

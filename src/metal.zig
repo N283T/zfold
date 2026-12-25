@@ -126,6 +126,7 @@ pub const CudaBuf = struct {
     version: u64 = 1,
     dev_ptr: u64,
     host_ptr: ?[*]align(64) u8 = null,
+    host_ro_ptr: ?[*]const u8 = null,
     len: usize,
     host_dirty: bool = false,
     dev_dirty: bool = false,
@@ -177,6 +178,11 @@ pub const Buffer = struct {
 
     fn ensureHostSync(self: Buffer) [*]u8 {
         const cb = self.cuda_buf.?;
+        if (cb.read_only) {
+            if (cb.host_ro_ptr) |rp| {
+                return @constCast(rp + self.base_off);
+            }
+        }
         if (cb.host_ptr == null) {
             const mem = std.heap.smp_allocator.alignedAlloc(u8, .@"64", cb.len) catch @panic("OOM allocating CUDA host shadow buffer");
             cb.host_ptr = mem.ptr;
@@ -228,6 +234,19 @@ pub const Buffer = struct {
         cb.read_only = true;
     }
 
+    /// Free the CUDA host shadow buffer without re-uploading (used after reading
+    /// back a frozen read-only weight buffer during WeightCache recording).
+    pub fn dropHostShadowReadOnly(self: Buffer) void {
+        const cb = self.cuda_buf orelse return;
+        if (cb.host_ptr) |hp| {
+            std.heap.smp_allocator.free(hp[0..cb.len]);
+            cb.host_ptr = null;
+        }
+        cb.host_dirty = false;
+        cb.dev_dirty = false;
+        cb.read_only = true;
+    }
+
     pub fn slice(self: Buffer, comptime T: type) []T {
         const base: [*]u8 = if (self.cuda_buf != null) self.ensureHostSync() else self.ptr;
         const p: [*]T = @ptrCast(@alignCast(base));
@@ -237,6 +256,34 @@ pub const Buffer = struct {
     pub fn bytes(self: Buffer) []u8 {
         const base: [*]u8 = if (self.cuda_buf != null) self.ensureHostSync() else self.ptr;
         return base[0..self.len];
+    }
+
+    /// Flush any host-side modifications to CUDA VRAM asynchronously on the device stream.
+    /// No-op on Metal/CPU or when the buffer is not host-dirty.
+    pub fn flushHostToDevice(self: Buffer) void {
+        const cb = self.cuda_buf orelse return;
+        if (cb.host_dirty) {
+            if (cb.host_ptr) |hp| {
+                var diag: Diag = .{};
+                cb.dev.uploadAsync(cb.dev_ptr, hp, cb.len, &diag) catch {
+                    if (cb.dev.enc.failed == null) cb.dev.enc.failed = error.GpuCommandFailed;
+                };
+            }
+            cb.host_dirty = false;
+            cb.is_zeroed = false;
+            cb.version +%= 1;
+        }
+    }
+
+    /// Mark a CUDA buffer as modified on the device (e.g. after a CUDA Graph launch).
+    /// No-op on Metal/CPU.
+    pub fn markDeviceDirty(self: Buffer) void {
+        const cb = self.cuda_buf orelse return;
+        if (!cb.read_only) {
+            cb.dev_dirty = true;
+            cb.is_zeroed = false;
+            cb.version +%= 1;
+        }
     }
 
     /// Return the CUDA device pointer offset by `offset` (valid only on CUDA buffers).
@@ -276,6 +323,32 @@ pub const Pipeline = struct {
     }
 };
 
+pub const CudaGraph = struct {
+    dev: *cuda.Device,
+    exec: cuda.CUgraphExec,
+
+    pub fn launch(self: CudaGraph, diag: *Diag) Error!void {
+        return self.dev.launchGraph(self.exec, diag);
+    }
+
+    pub fn deinit(self: CudaGraph) void {
+        self.dev.destroyGraph(self.exec);
+    }
+};
+
+pub const CudaGraphSlot = struct {
+    graph: ?CudaGraph = null,
+    steps: u32 = 0,
+    failed: bool = false,
+
+    pub fn deinit(self: *CudaGraphSlot) void {
+        if (self.graph) |g| {
+            g.deinit();
+            self.graph = null;
+        }
+    }
+};
+
 pub const Device = struct {
     obj: ?Id = null,
     queue: ?Id = null,
@@ -290,6 +363,28 @@ pub const Device = struct {
 
     pub fn isCuda(self: *const Device) bool {
         return self.cuda_dev != null;
+    }
+
+    pub fn hasCudaGraphs(self: *const Device) bool {
+        const cdev = self.cuda_dev orelse return false;
+        return cdev.hasGraphs();
+    }
+
+    pub fn beginCudaGraphCapture(self: *const Device, diag: *Diag) bool {
+        const cdev = self.cuda_dev orelse return false;
+        cdev.beginCapture(diag) catch return false;
+        return true;
+    }
+
+    pub fn endCudaGraphCapture(self: *const Device, diag: *Diag) Error!CudaGraph {
+        const cdev = self.cuda_dev orelse return error.CudaUnavailable;
+        const exec = try cdev.endCapture(diag);
+        return .{ .dev = cdev, .exec = exec };
+    }
+
+    pub fn syncCuda(self: *const Device, diag: *Diag) Error!void {
+        const cdev = self.cuda_dev orelse return;
+        return cdev.sync(diag);
     }
 
     pub fn openCpu(requested_threads: usize) Device {
