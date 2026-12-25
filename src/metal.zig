@@ -239,6 +239,34 @@ pub const Buffer = struct {
         return base[0..self.len];
     }
 
+    /// Flush any host-side modifications to CUDA VRAM asynchronously on the device stream.
+    /// No-op on Metal/CPU or when the buffer is not host-dirty.
+    pub fn flushHostToDevice(self: Buffer) void {
+        const cb = self.cuda_buf orelse return;
+        if (cb.host_dirty) {
+            if (cb.host_ptr) |hp| {
+                var diag: Diag = .{};
+                cb.dev.uploadAsync(cb.dev_ptr, hp, cb.len, &diag) catch {
+                    if (cb.dev.enc.failed == null) cb.dev.enc.failed = error.GpuCommandFailed;
+                };
+            }
+            cb.host_dirty = false;
+            cb.is_zeroed = false;
+            cb.version +%= 1;
+        }
+    }
+
+    /// Mark a CUDA buffer as modified on the device (e.g. after a CUDA Graph launch).
+    /// No-op on Metal/CPU.
+    pub fn markDeviceDirty(self: Buffer) void {
+        const cb = self.cuda_buf orelse return;
+        if (!cb.read_only) {
+            cb.dev_dirty = true;
+            cb.is_zeroed = false;
+            cb.version +%= 1;
+        }
+    }
+
     /// Return the CUDA device pointer offset by `offset` (valid only on CUDA buffers).
     /// Flushes pending host writes asynchronously on the device stream if needed.
     pub fn cudaDevicePtr(self: Buffer, offset: usize, mark_dirty: bool) u64 {
@@ -276,6 +304,32 @@ pub const Pipeline = struct {
     }
 };
 
+pub const CudaGraph = struct {
+    dev: *cuda.Device,
+    exec: cuda.CUgraphExec,
+
+    pub fn launch(self: CudaGraph, diag: *Diag) Error!void {
+        return self.dev.launchGraph(self.exec, diag);
+    }
+
+    pub fn deinit(self: CudaGraph) void {
+        self.dev.destroyGraph(self.exec);
+    }
+};
+
+pub const CudaGraphSlot = struct {
+    graph: ?CudaGraph = null,
+    steps: u32 = 0,
+    failed: bool = false,
+
+    pub fn deinit(self: *CudaGraphSlot) void {
+        if (self.graph) |g| {
+            g.deinit();
+            self.graph = null;
+        }
+    }
+};
+
 pub const Device = struct {
     obj: ?Id = null,
     queue: ?Id = null,
@@ -290,6 +344,28 @@ pub const Device = struct {
 
     pub fn isCuda(self: *const Device) bool {
         return self.cuda_dev != null;
+    }
+
+    pub fn hasCudaGraphs(self: *const Device) bool {
+        const cdev = self.cuda_dev orelse return false;
+        return cdev.hasGraphs();
+    }
+
+    pub fn beginCudaGraphCapture(self: *const Device, diag: *Diag) bool {
+        const cdev = self.cuda_dev orelse return false;
+        cdev.beginCapture(diag) catch return false;
+        return true;
+    }
+
+    pub fn endCudaGraphCapture(self: *const Device, diag: *Diag) Error!CudaGraph {
+        const cdev = self.cuda_dev orelse return error.CudaUnavailable;
+        const exec = try cdev.endCapture(diag);
+        return .{ .dev = cdev, .exec = exec };
+    }
+
+    pub fn syncCuda(self: *const Device, diag: *Diag) Error!void {
+        const cdev = self.cuda_dev orelse return;
+        return cdev.sync(diag);
     }
 
     pub fn openCpu(requested_threads: usize) Device {
