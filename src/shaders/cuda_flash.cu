@@ -237,6 +237,128 @@ __device__ __forceinline__ void fa2_tile_step_bf16(
     }
 }
 
+// Variant of fa2_tile_step_bf16 taking BF16 Bs[64 * LDB] (raw bias, scaled by LOG2E_F in regs)
+// + explicit k_valid_count (<= 32) to mask tail keys cleanly without modifying Bs in SMEM.
+template <int DP, int LDD, int LDB>
+__device__ __forceinline__ void fa2_tile_step_bf16_b16(
+    const u32 qa[DP / 16][4],
+    const u16 *Ks,
+    const u16 *Vs,
+    const u16 *Bs,
+    int warp_row0,
+    int k_valid,
+    float o[DP / 8][4],
+    float &m0,
+    float &m1,
+    float &l0,
+    float &l1,
+    int lane
+) {
+    constexpr int KS = DP / 16;
+    constexpr int NT = DP / 8;
+    const int g = lane >> 2;
+    const int tig = lane & 3;
+    const int r0 = warp_row0 + g;
+    const int r1 = r0 + 8;
+
+    float sv[4][4];
+    #pragma unroll
+    for (int nt = 0; nt < 4; ++nt) {
+        const int c = nt * 8 + tig * 2;
+        const u32 b0 = *reinterpret_cast<const u32 *>(Bs + r0 * LDB + c);
+        const u32 b1 = *reinterpret_cast<const u32 *>(Bs + r1 * LDB + c);
+        const float b00 = (c + 0 < k_valid) ? (bf16_to_f32((u16)(b0 & 0xffffu)) * LOG2E_F) : -INFINITY_F;
+        const float b01 = (c + 1 < k_valid) ? (bf16_to_f32((u16)(b0 >> 16)) * LOG2E_F) : -INFINITY_F;
+        const float b10 = (c + 0 < k_valid) ? (bf16_to_f32((u16)(b1 & 0xffffu)) * LOG2E_F) : -INFINITY_F;
+        const float b11 = (c + 1 < k_valid) ? (bf16_to_f32((u16)(b1 >> 16)) * LOG2E_F) : -INFINITY_F;
+        sv[nt][0] = b00;
+        sv[nt][1] = b01;
+        sv[nt][2] = b10;
+        sv[nt][3] = b11;
+    }
+
+    #pragma unroll
+    for (int nt = 0; nt < 4; ++nt) {
+        const int k_row = nt * 8 + (lane & 7);
+        #pragma unroll
+        for (int k2 = 0; k2 < KS; k2 += 2) {
+            if (k2 + 1 < KS) {
+                u32 kb[4];
+                ldsm4(kb, Ks + k_row * LDD + k2 * 16 + (lane >> 3) * 8);
+                mma_m16n8k16_bf16(sv[nt], qa[k2], kb[0], kb[1]);
+                mma_m16n8k16_bf16(sv[nt], qa[k2 + 1], kb[2], kb[3]);
+            } else {
+                u32 kb[2];
+                ldsm2(kb, Ks + k_row * LDD + k2 * 16 + ((lane >> 3) & 1) * 8);
+                mma_m16n8k16_bf16(sv[nt], qa[k2], kb[0], kb[1]);
+            }
+        }
+    }
+
+    float t0 = fmaxf(
+        fmaxf(fmaxf(sv[0][0], sv[0][1]), fmaxf(sv[1][0], sv[1][1])),
+        fmaxf(fmaxf(sv[2][0], sv[2][1]), fmaxf(sv[3][0], sv[3][1]))
+    );
+    float t1 = fmaxf(
+        fmaxf(fmaxf(sv[0][2], sv[0][3]), fmaxf(sv[1][2], sv[1][3])),
+        fmaxf(fmaxf(sv[2][2], sv[2][3]), fmaxf(sv[3][2], sv[3][3]))
+    );
+    t0 = fmaxf(t0, __shfl_xor_sync(0xffffffffu, t0, 1));
+    t0 = fmaxf(t0, __shfl_xor_sync(0xffffffffu, t0, 2));
+    t1 = fmaxf(t1, __shfl_xor_sync(0xffffffffu, t1, 1));
+    t1 = fmaxf(t1, __shfl_xor_sync(0xffffffffu, t1, 2));
+
+    const float n0 = fmaxf(m0, t0);
+    const float n1 = fmaxf(m1, t1);
+    const bool valid0 = (n0 > -1.0e30f);
+    const bool valid1 = (n1 > -1.0e30f);
+    const float c0 = (valid0 && m0 > -1.0e30f) ? ex2_approx_f(m0 - n0) : 0.0f;
+    const float c1 = (valid1 && m1 > -1.0e30f) ? ex2_approx_f(m1 - n1) : 0.0f;
+    m0 = n0;
+    m1 = n1;
+
+    #pragma unroll
+    for (int et = 0; et < NT; ++et) {
+        o[et][0] *= c0;
+        o[et][1] *= c0;
+        o[et][2] *= c1;
+        o[et][3] *= c1;
+    }
+    l0 *= c0;
+    l1 *= c1;
+
+    const int vk_off = ((lane >> 3) & 1) * 8 + (lane & 7);
+    #pragma unroll
+    for (int t = 0; t < 2; ++t) {
+        float p00 = (valid0 && sv[2 * t + 0][0] > -1.0e30f) ? ex2_approx_f(sv[2 * t + 0][0] - n0) : 0.0f;
+        float p01 = (valid0 && sv[2 * t + 0][1] > -1.0e30f) ? ex2_approx_f(sv[2 * t + 0][1] - n0) : 0.0f;
+        float p10 = (valid1 && sv[2 * t + 0][2] > -1.0e30f) ? ex2_approx_f(sv[2 * t + 0][2] - n1) : 0.0f;
+        float p11 = (valid1 && sv[2 * t + 0][3] > -1.0e30f) ? ex2_approx_f(sv[2 * t + 0][3] - n1) : 0.0f;
+        float p02 = (valid0 && sv[2 * t + 1][0] > -1.0e30f) ? ex2_approx_f(sv[2 * t + 1][0] - n0) : 0.0f;
+        float p03 = (valid0 && sv[2 * t + 1][1] > -1.0e30f) ? ex2_approx_f(sv[2 * t + 1][1] - n0) : 0.0f;
+        float p12 = (valid1 && sv[2 * t + 1][2] > -1.0e30f) ? ex2_approx_f(sv[2 * t + 1][2] - n1) : 0.0f;
+        float p13 = (valid1 && sv[2 * t + 1][3] > -1.0e30f) ? ex2_approx_f(sv[2 * t + 1][3] - n1) : 0.0f;
+
+        l0 += (p00 + p01) + (p02 + p03);
+        l1 += (p10 + p11) + (p12 + p13);
+
+        u32 pa[4];
+        pa[0] = pack_bf16x2(p00, p01);
+        pa[1] = pack_bf16x2(p10, p11);
+        pa[2] = pack_bf16x2(p02, p03);
+        pa[3] = pack_bf16x2(p12, p13);
+
+        const int v_row = t * 16 + vk_off;
+        #pragma unroll
+        for (int et = 0; et < NT; et += 2) {
+            u32 vb[4];
+            ldsm4t(vb, Vs + v_row * LDD + (et + (lane >> 4)) * 8);
+            mma_m16n8k16_bf16(o[et], pa, vb[0], vb[1]);
+            mma_m16n8k16_bf16(o[et + 1], pa, vb[2], vb[3]);
+        }
+    }
+}
+
 // Helper to pack Q tile [16, D] (pre-scaled by scale * LOG2E_F) into BF16x2 A-fragments.
 // Uses a per-row base pointer lambda or strided row offset.
 template <int DP>

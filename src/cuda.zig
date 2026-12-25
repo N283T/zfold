@@ -964,13 +964,13 @@ pub const Device = struct {
         return res == CUBLAS_STATUS_SUCCESS;
     }
 
-    /// Row-major Y_bf16[M, N] = X_bf16[M, K] @ W_bf16[N, K]^T via cuBLAS GemmEx (FP32 accum, BF16 output).
-    pub fn gemmBf16OutBf16(self: *Device, m: u32, n: u32, k: u32, w_bf16_ptr: CUdeviceptr, x_bf16_ptr: CUdeviceptr, y_bf16_ptr: CUdeviceptr) bool {
+    /// Row-major Y_bf16[M, N] = X_bf16[M, K] @ W_bf16[N, K]^T (+ Y_bf16 if accumulate) via cuBLAS GemmEx (FP32 accum, BF16 output).
+    pub fn gemmBf16OutBf16(self: *Device, m: u32, n: u32, k: u32, w_bf16_ptr: CUdeviceptr, x_bf16_ptr: CUdeviceptr, y_bf16_ptr: CUdeviceptr, accumulate: bool) bool {
         if (comptime !enabled) return false;
         const h = self.cublas_handle orelse return false;
         const cb = rt().cublas orelse return false;
         const alpha: f32 = 1.0;
-        const beta: f32 = 0.0;
+        const beta: f32 = if (accumulate) 1.0 else 0.0;
         var res = cb.gemmEx(
             h,
             CUBLAS_OP_T,
@@ -1062,6 +1062,61 @@ pub const Device = struct {
             &beta,
             c_ptr,
             CUDA_R_32F,
+            ldc,
+            stride_c,
+            @intCast(batch),
+            CUBLAS_COMPUTE_32F,
+            CUBLAS_GEMM_DEFAULT_TENSOR_OP,
+        );
+        return res == CUBLAS_STATUS_SUCCESS;
+    }
+
+    /// Column-major batched C_bf16[m, n] = op(A_bf16) @ op(B_bf16) via cuBLAS GemmStridedBatchedEx (FP32 accum, BF16 out).
+    pub fn gemmBf16StridedBatchedOutBf16(
+        self: *Device,
+        trans_a: bool,
+        trans_b: bool,
+        m: u32,
+        n: u32,
+        k: u32,
+        a_ptr: CUdeviceptr,
+        stride_a: i64,
+        b_ptr: CUdeviceptr,
+        stride_b: i64,
+        c_ptr: CUdeviceptr,
+        stride_c: i64,
+        batch: u32,
+    ) bool {
+        if (comptime !enabled) return false;
+        const h = self.cublas_handle orelse return false;
+        const cb = rt().cublas orelse return false;
+        const batched = cb.gemmStridedBatchedEx orelse return false;
+        const alpha: f32 = 1.0;
+        const beta: f32 = 0.0;
+        const ta: c_int = if (trans_a) CUBLAS_OP_T else CUBLAS_OP_N;
+        const tb: c_int = if (trans_b) CUBLAS_OP_T else CUBLAS_OP_N;
+        const lda: c_int = @intCast(if (trans_a) k else m);
+        const ldb: c_int = @intCast(if (trans_b) n else k);
+        const ldc: c_int = @intCast(m);
+        const res = batched(
+            h,
+            ta,
+            tb,
+            @intCast(m),
+            @intCast(n),
+            @intCast(k),
+            &alpha,
+            a_ptr,
+            CUDA_R_16BF,
+            lda,
+            stride_a,
+            b_ptr,
+            CUDA_R_16BF,
+            ldb,
+            stride_b,
+            &beta,
+            c_ptr,
+            CUDA_R_16BF,
             ldc,
             stride_c,
             @intCast(batch),

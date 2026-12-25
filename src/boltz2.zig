@@ -3136,6 +3136,16 @@ pub const Boltz2 = struct {
         const opm_proj_tmp = try eng.allocF32(@as(usize, TT) * token_z);
         defer opm_proj_tmp.deinit();
 
+        var pf_graph: metal.CudaGraphSlot = .{};
+        defer pf_graph.deinit();
+        const use_cuda_bf16_z = eng.isCudaAmperePlusBf16() and token_z == 128 and
+            std.c.getenv("ZFOLD_NO_HALFZ") == null;
+        const z_cuda_bf16_opt: ?metal.Buffer = if (use_cuda_bf16_z)
+            try eng.dev.bufferUninit(@as(usize, TT) * token_z * 2, &eng.diag)
+        else
+            null;
+        defer if (z_cuda_bf16_opt) |zb| zb.deinit();
+
         for (0..(recycles + 1)) |_| {
             const pool = metal.AutoreleasePool.push();
             defer pool.pop();
@@ -3212,32 +3222,101 @@ pub const Boltz2 = struct {
                 null;
             defer if (z_half_opt) |zh| zh.deinit();
 
-            const cb_step: usize = if (T <= 512) 32 else 16;
-            var bi: usize = 0;
-            var z_norm_ready = false;
-            while (bi < self.pairformer_layers.len) : (bi += cb_step) {
-                const bend = @min(bi + cb_step, self.pairformer_layers.len);
-                const cb = try eng.dev.commandBuffer(&eng.diag);
-                const enc = try cb.encoder(&eng.diag);
-                if (use_half_z and bi == 0) {
-                    eng.f32ToF16(&enc, z_trunk, z_half_opt.?, TT * token_z);
+            if (eng.dev.isCuda() and !use_half_z) {
+                if (pf_graph.graph) |g| {
+                    try g.launch(&eng.diag);
+                    s_trunk.markDeviceDirty();
+                    z_trunk.markDeviceDirty();
+                    try eng.dev.syncCuda(&eng.diag);
+                } else {
+                    const do_capture = eng.dev.hasCudaGraphs() and !pf_graph.failed and pf_graph.steps == 1;
+                    const capturing = if (do_capture) eng.dev.beginCudaGraphCapture(&eng.diag) else false;
+                    const cb = try eng.dev.commandBuffer(&eng.diag);
+                    const enc = try cb.encoder(&eng.diag);
+                    if (use_cuda_bf16_z) {
+                        eng.f32ToF16Cuda(&enc, z_trunk, z_cuda_bf16_opt.?, TT * token_z);
+                    }
+                    var z_norm_ready = false;
+                    for (0..self.pairformer_layers.len) |li| {
+                        const next_ln: ?pf.LayerNorm = if (li + 1 < self.pairformer_layers.len)
+                            self.pairformer_layers[li + 1].pair.tri_mul_out.norm_in
+                        else
+                            null;
+                        z_norm_ready = if (use_cuda_bf16_z)
+                            self.pairformer_layers[li].forwardChainedHalfZ(eng, &enc, s_trunk, z_cuda_bf16_opt.?, T, &pf_sc, z_norm_ready, next_ln)
+                        else
+                            self.pairformer_layers[li].forwardChained(eng, &enc, s_trunk, z_trunk, T, &pf_sc, z_norm_ready, next_ln);
+                    }
+                    if (use_cuda_bf16_z) {
+                        eng.f16ToF32Cuda(&enc, z_cuda_bf16_opt.?, z_trunk, TT * token_z);
+                    }
+                    enc.end();
+                    cb.commit();
+                    if (capturing) {
+                        if (eng.dev.endCudaGraphCapture(&eng.diag)) |g| {
+                            pf_graph.graph = g;
+                            try g.launch(&eng.diag);
+                            s_trunk.markDeviceDirty();
+                            z_trunk.markDeviceDirty();
+                            try eng.dev.syncCuda(&eng.diag);
+                        } else |_| {
+                            pf_graph.failed = true;
+                            const cb2 = try eng.dev.commandBuffer(&eng.diag);
+                            const enc2 = try cb2.encoder(&eng.diag);
+                            if (use_cuda_bf16_z) {
+                                eng.f32ToF16Cuda(&enc2, z_trunk, z_cuda_bf16_opt.?, TT * token_z);
+                            }
+                            var znr = false;
+                            for (0..self.pairformer_layers.len) |li| {
+                                const next_ln: ?pf.LayerNorm = if (li + 1 < self.pairformer_layers.len)
+                                    self.pairformer_layers[li + 1].pair.tri_mul_out.norm_in
+                                else
+                                    null;
+                                znr = if (use_cuda_bf16_z)
+                                    self.pairformer_layers[li].forwardChainedHalfZ(eng, &enc2, s_trunk, z_cuda_bf16_opt.?, T, &pf_sc, znr, next_ln)
+                                else
+                                    self.pairformer_layers[li].forwardChained(eng, &enc2, s_trunk, z_trunk, T, &pf_sc, znr, next_ln);
+                            }
+                            if (use_cuda_bf16_z) {
+                                eng.f16ToF32Cuda(&enc2, z_cuda_bf16_opt.?, z_trunk, TT * token_z);
+                            }
+                            enc2.end();
+                            cb2.commit();
+                            try cb2.wait(&eng.diag);
+                        }
+                    } else {
+                        try cb.wait(&eng.diag);
+                    }
+                    pf_graph.steps +|= 1;
                 }
-                for (bi..bend) |li| {
-                    const next_ln: ?pf.LayerNorm = if (li + 1 < self.pairformer_layers.len)
-                        self.pairformer_layers[li + 1].pair.tri_mul_out.norm_in
-                    else
-                        null;
-                    z_norm_ready = if (use_half_z)
-                        self.pairformer_layers[li].forwardChainedHalfZ(eng, &enc, s_trunk, z_half_opt.?, T, &pf_sc, z_norm_ready, next_ln)
-                    else
-                        self.pairformer_layers[li].forwardChained(eng, &enc, s_trunk, z_trunk, T, &pf_sc, z_norm_ready, next_ln);
+            } else {
+                const cb_step: usize = if (T <= 512) 32 else 16;
+                var bi: usize = 0;
+                var z_norm_ready = false;
+                while (bi < self.pairformer_layers.len) : (bi += cb_step) {
+                    const bend = @min(bi + cb_step, self.pairformer_layers.len);
+                    const cb = try eng.dev.commandBuffer(&eng.diag);
+                    const enc = try cb.encoder(&eng.diag);
+                    if (use_half_z and bi == 0) {
+                        eng.f32ToF16(&enc, z_trunk, z_half_opt.?, TT * token_z);
+                    }
+                    for (bi..bend) |li| {
+                        const next_ln: ?pf.LayerNorm = if (li + 1 < self.pairformer_layers.len)
+                            self.pairformer_layers[li + 1].pair.tri_mul_out.norm_in
+                        else
+                            null;
+                        z_norm_ready = if (use_half_z)
+                            self.pairformer_layers[li].forwardChainedHalfZ(eng, &enc, s_trunk, z_half_opt.?, T, &pf_sc, z_norm_ready, next_ln)
+                        else
+                            self.pairformer_layers[li].forwardChained(eng, &enc, s_trunk, z_trunk, T, &pf_sc, z_norm_ready, next_ln);
+                    }
+                    if (use_half_z and bend == self.pairformer_layers.len) {
+                        eng.f16ToF32(&enc, z_half_opt.?, z_trunk, TT * token_z);
+                    }
+                    enc.end();
+                    cb.commit();
+                    try cb.wait(&eng.diag);
                 }
-                if (use_half_z and bend == self.pairformer_layers.len) {
-                    eng.f16ToF32(&enc, z_half_opt.?, z_trunk, TT * token_z);
-                }
-                enc.end();
-                cb.commit();
-                try cb.wait(&eng.diag);
             }
         }
 
@@ -4066,7 +4145,9 @@ pub const Boltz2 = struct {
             eng.p_layer_norm_f16_to_bf16.obj != null and
             eng.p_metal_f32_to_f16.obj != null and
             eng.p_metal_f16_to_f32.obj != null;
-        const z_c_half_opt: ?metal.Buffer = if (use_conf_half_z)
+        const use_conf_cuda_bf16_z = eng.isCudaAmperePlusBf16() and token_z == 128 and
+            std.c.getenv("ZFOLD_NO_HALFZ") == null;
+        const z_c_half_opt: ?metal.Buffer = if (use_conf_half_z or use_conf_cuda_bf16_z)
             try eng.dev.bufferUninit(@as(usize, TT) * token_z * 2, &eng.diag)
         else
             null;
@@ -4106,6 +4187,8 @@ pub const Boltz2 = struct {
 
             if (use_conf_half_z) {
                 eng.f32ToF16(&enc, z_c, z_c_half_opt.?, TT * token_z);
+            } else if (use_conf_cuda_bf16_z) {
+                eng.f32ToF16Cuda(&enc, z_c, z_c_half_opt.?, TT * token_z);
             }
             var z_norm_ready = false;
             for (0..self.conf_pf_layers.len) |li| {
@@ -4113,13 +4196,15 @@ pub const Boltz2 = struct {
                     self.conf_pf_layers[li + 1].pair.tri_mul_out.norm_in
                 else
                     null;
-                z_norm_ready = if (use_conf_half_z)
+                z_norm_ready = if (use_conf_half_z or use_conf_cuda_bf16_z)
                     self.conf_pf_layers[li].forwardChainedHalfZ(eng, &enc, s_c, z_c_half_opt.?, T, &pf_sc, z_norm_ready, next_ln)
                 else
                     self.conf_pf_layers[li].forwardChained(eng, &enc, s_c, z_c, T, &pf_sc, z_norm_ready, next_ln);
             }
             if (use_conf_half_z) {
                 eng.f16ToF32(&enc, z_c_half_opt.?, z_c, TT * token_z);
+            } else if (use_conf_cuda_bf16_z) {
+                eng.f16ToF32Cuda(&enc, z_c_half_opt.?, z_c, TT * token_z);
             }
 
             eng.linear(&enc, s_c, self.conf_plddt, plddt_logits_buf, T);
