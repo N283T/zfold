@@ -145,6 +145,14 @@ pub const Transition = struct {
     ) bool {
         const dim = self.fc1.in_dim;
         const hidden = self.fc1.out_dim;
+        if (eng.isCudaAmperePlusBf16() and !x_is_half and
+            dim == 128 and self.fc3.out_dim == 128 and
+            hidden >= 16 and (hidden & 15) == 0 and
+            self.fc1.w.kind == .bf16 and self.fc2.w.kind == .bf16 and self.fc3.w.kind == .bf16)
+        {
+            eng.fusedPairTransitionCuda(enc, x, self.norm.w, self.norm.b, self.fc1.w, self.fc2.w, self.fc3.w, rows, hidden, ln_eps);
+            return false;
+        }
         if (eng.isMetalMppBf16() and self.fc12_swiglu_bf16 != null and self.fc3.w.kind == .bf16 and
             rows >= 64 and dim >= 64 and hidden >= 64 and (hidden & 7) == 0 and
             x_norm.len >= @as(usize, rows) * dim * 2 and
@@ -338,6 +346,31 @@ pub const TriMul = struct {
     ) bool {
         const C = self.p_in.in_dim;
         const TT = T * T;
+        if (eng.isCudaAmperePlusBf16() and !z_is_half and C == 128 and
+            self.p_in.w.kind == .bf16 and self.g_in.w.kind == .bf16 and
+            self.p_out.w.kind == .bf16 and self.g_out.w.kind == .bf16 and
+            sc.z_tmp1.len >= @as(usize, TT) * C * 2)
+        {
+            if (eng.fusedTriMulCuda(
+                enc,
+                z,
+                pair_mask,
+                self.norm_in.w,
+                self.norm_in.b,
+                self.p_in.w,
+                self.g_in.w,
+                self.g_out.w,
+                self.norm_out.w,
+                self.norm_out.b,
+                self.p_out.w,
+                sc.z_tmp1,
+                T,
+                self.outgoing,
+                ln_eps,
+            )) {
+                return false;
+            }
+        }
         if (eng.isMetalMppBf16() and self.pg_gate_q_bf16 != null and
             self.p_out.w.kind == .bf16 and self.g_out.w.kind == .bf16 and
             eng.canTriMulFusedV4Bf16(T, C) and
@@ -545,6 +578,23 @@ pub const TriAttn = struct {
         const TT = T * T;
         const HD = self.num_heads * self.head_dim;
         const stride = std.mem.alignForward(u32, T, 64);
+        if (eng.isCudaAmperePlusBf16() and !z_is_half and self.qkvg_bf16 != null and
+            self.linear_b.w.kind == .bf16 and self.o.w.kind == .bf16 and
+            self.head_dim <= 64 and
+            sc.z_norm.len >= @as(usize, TT) * C * 2 and
+            sc.tri_bias.len >= @as(usize, self.num_heads) * T * stride * 2 and
+            sc.z_trans_h1.len >= @as(usize, TT) * 4 * HD * 2 and
+            sc.tri_o.len >= @as(usize, TT) * HD * 2)
+        {
+            eng.layerNormToBf16Cuda(enc, z, self.norm.w, self.norm.b, sc.z_norm, TT, C, ln_eps);
+            eng.pairBiasBf16Cuda(enc, sc.z_norm, self.linear_b.w, sc.tri_bias, T, C, self.num_heads, stride, !self.starting);
+            if (eng.gemmBf16InCuda(sc.z_norm, self.qkvg_bf16.?, sc.z_trans_h1, TT, 4 * HD, C, true, false) and
+                eng.triAttnQkvgBf16Cuda(enc, sc.z_trans_h1, sc.tri_bias, pair_mask, sc.tri_o, T, self.num_heads, self.head_dim, stride, self.starting) and
+                eng.gemmBf16InCuda(sc.tri_o, self.o.w, z, TT, self.o.out_dim, self.o.in_dim, false, true))
+            {
+                return false;
+            }
+        }
         if (eng.isMetalMppBf16() and self.qkvg_bf16 != null and
             self.linear_b.w.kind == .bf16 and self.o.w.kind == .bf16 and
             T >= 48 and (self.head_dim == 32 or self.head_dim == 64) and

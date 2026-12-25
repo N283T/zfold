@@ -964,7 +964,59 @@ pub const Device = struct {
         return res == CUBLAS_STATUS_SUCCESS;
     }
 
-    /// Column-major batched C_f32[m, n] = op(A_bf16) @ op(B_bf16) via cuBLAS GemmStridedBatchedEx (FP32 accum).
+    /// Row-major Y_bf16[M, N] = X_bf16[M, K] @ W_bf16[N, K]^T via cuBLAS GemmEx (FP32 accum, BF16 output).
+    pub fn gemmBf16OutBf16(self: *Device, m: u32, n: u32, k: u32, w_bf16_ptr: CUdeviceptr, x_bf16_ptr: CUdeviceptr, y_bf16_ptr: CUdeviceptr) bool {
+        if (comptime !enabled) return false;
+        const h = self.cublas_handle orelse return false;
+        const cb = rt().cublas orelse return false;
+        const alpha: f32 = 1.0;
+        const beta: f32 = 0.0;
+        var res = cb.gemmEx(
+            h,
+            CUBLAS_OP_T,
+            CUBLAS_OP_N,
+            @intCast(n),
+            @intCast(m),
+            @intCast(k),
+            &alpha,
+            w_bf16_ptr,
+            CUDA_R_16BF,
+            @intCast(k),
+            x_bf16_ptr,
+            CUDA_R_16BF,
+            @intCast(k),
+            &beta,
+            y_bf16_ptr,
+            CUDA_R_16BF,
+            @intCast(n),
+            CUBLAS_COMPUTE_32F,
+            CUBLAS_GEMM_DEFAULT_TENSOR_OP,
+        );
+        if (res != CUBLAS_STATUS_SUCCESS) {
+            res = cb.gemmEx(
+                h,
+                CUBLAS_OP_T,
+                CUBLAS_OP_N,
+                @intCast(n),
+                @intCast(m),
+                @intCast(k),
+                &alpha,
+                w_bf16_ptr,
+                CUDA_R_16BF,
+                @intCast(k),
+                x_bf16_ptr,
+                CUDA_R_16BF,
+                @intCast(k),
+                &beta,
+                y_bf16_ptr,
+                CUDA_R_16BF,
+                @intCast(n),
+                CUBLAS_COMPUTE_32F,
+                CUBLAS_GEMM_DEFAULT,
+            );
+        }
+        return res == CUBLAS_STATUS_SUCCESS;
+    }
     pub fn gemmBf16StridedBatched(
         self: *Device,
         trans_a: bool,

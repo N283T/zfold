@@ -26,12 +26,40 @@ __device__ __forceinline__ float ex2_approx_f(float x) {
 #endif
 }
 
+__device__ __forceinline__ float sigm_fast_f(float x) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
+    float t;
+    asm("tanh.approx.f32 %0, %1;" : "=f"(t) : "f"(0.5f * x));
+    return fmaf(0.5f, t, 0.5f);
+#else
+    return sigmoid_f(x);
+#endif
+}
+
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
 
 __device__ __forceinline__ u32 smem_u32(const void *p) {
     u64 addr;
     asm("cvta.to.shared.u64 %0, %1;" : "=l"(addr) : "l"(p));
     return (u32)addr;
+}
+
+__device__ __forceinline__ void cp_async_cg_16(void *dst, const void *src, bool valid) {
+    const u32 d = smem_u32(dst);
+    asm volatile(
+        "cp.async.cg.shared.global [%0], [%1], 16, %2;"
+        :: "r"(d), "l"(src), "r"(valid ? 16 : 0)
+        : "memory"
+    );
+}
+
+__device__ __forceinline__ void cp_async_commit() {
+    asm volatile("cp.async.commit_group;" ::: "memory");
+}
+
+template <int N>
+__device__ __forceinline__ void cp_async_wait() {
+    asm volatile("cp.async.wait_group %0;" :: "n"(N) : "memory");
 }
 
 __device__ __forceinline__ void mma_m16n8k16_bf16(float d[4], const u32 a[4], u32 b0, u32 b1) {
