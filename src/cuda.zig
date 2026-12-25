@@ -336,7 +336,7 @@ fn cuErrText(res: CUresult) []const u8 {
 }
 
 pub const EncoderState = struct {
-    pub const max_args = 16;
+    pub const max_args = 24;
     pub const slot_bytes = 128;
 
     pipe: ?CUfunction = null,

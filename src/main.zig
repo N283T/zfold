@@ -77,6 +77,7 @@ const usage_text =
     \\      --device MODE        Compute device: auto (Metal on macOS, CUDA on Linux, CPU fallback), metal, cuda, or cpu
     \\      --threads N          CPU worker threads when running with --device cpu (default: auto CPU count)
     \\      --no-mpp             Disable Metal 4 TensorOps MPP fast paths (A/B compare against MSL 3.1)
+    \\      --no-fp8             Disable CUDA sm_89+ FP8 e4m3 Pairformer Tensor Core kernels (same as ZFOLD_NO_FP8=1)
     \\      --no-weight-cache    Disable zero-copy mmap GPU weight cache (same as ZFOLD_NO_WEIGHT_CACHE=1)
     \\      --rebuild-weight-cache Force rebuilding weight cache files on load
     \\      --weight-cache-dir D Store/read weight caches inside DIR (same as ZFOLD_WEIGHT_CACHE_DIR)
@@ -201,6 +202,7 @@ const Config = struct {
     quant_set: bool = false,
     device_mode: zfold.gpu.DeviceMode = .auto,
     no_mpp: bool = false,
+    no_fp8: bool = false,
     no_weight_cache: bool = false,
     rebuild_weight_cache: bool = false,
     weight_cache_dir: ?[]const u8 = null,
@@ -561,6 +563,8 @@ fn parseArgs(arena: std.mem.Allocator, args: []const []const u8) !Config {
             c.dump_vel0 = nextVal(args, &i, a);
         } else if (std.mem.eql(u8, a, "--no-mpp")) {
             c.no_mpp = true;
+        } else if (std.mem.eql(u8, a, "--no-fp8")) {
+            c.no_fp8 = true;
         } else if (std.mem.eql(u8, a, "--no-weight-cache")) {
             c.no_weight_cache = true;
         } else if (std.mem.eql(u8, a, "--rebuild-weight-cache")) {
@@ -1438,6 +1442,7 @@ pub fn main(init: std.process.Init) !void {
     eng.quant_mode = cfg.quant_mode;
     eng.bf16_mode = cfg.bf16;
     eng.disable_mpp = cfg.no_mpp;
+    eng.disable_fp8 = cfg.no_fp8;
     eng.disable_weight_cache = cfg.no_weight_cache;
     eng.rebuild_weight_cache = cfg.rebuild_weight_cache;
     eng.weight_cache_dir = cfg.weight_cache_dir;

@@ -167,6 +167,16 @@ pub const WeightBuf = struct {
     }
 };
 
+pub const Fp8Weight = struct {
+    buf: metal.Buffer,
+    alpha: metal.Buffer,
+
+    pub fn deinit(self: Fp8Weight) void {
+        self.buf.deinit();
+        self.alpha.deinit();
+    }
+};
+
 pub const Linear = struct {
     w: WeightBuf,
     b: ?metal.Buffer = null,
@@ -387,6 +397,7 @@ pub const Engine = struct {
     mpp_lib: ?metal.Id = null,
     metal_scratch: ?*MetalScratch = null,
     disable_mpp: bool = false,
+    disable_fp8: bool = false,
     tri_attn_bm64: bool = false,
     disable_weight_cache: bool = false,
     rebuild_weight_cache: bool = false,
@@ -509,6 +520,10 @@ pub const Engine = struct {
     p_cuda_fused_tri_mul_out_bf16_c128: metal.Pipeline = .{},
     p_cuda_tri_attn_qkvg_bf16_d32: metal.Pipeline = .{},
     p_cuda_tri_attn_qkvg_bf16_d64: metal.Pipeline = .{},
+    p_cuda_bf16_to_e4m3_tensor: metal.Pipeline = .{},
+    p_cuda_fused_pair_transition_fp8_hybrid_c128: metal.Pipeline = .{},
+    p_cuda_fused_tri_mul_in_fp8_c128: metal.Pipeline = .{},
+    p_cuda_fused_tri_mul_out_e4m3t2_bf16_c128: metal.Pipeline = .{},
     // Metal FlashAttention-2 & MPP conversion / TriMul layout helpers
     p_sdpa_flash_d32: metal.Pipeline = .{},
     p_sdpa_flash_d64: metal.Pipeline = .{},
@@ -854,6 +869,10 @@ pub const Engine = struct {
             .p_cuda_fused_tri_mul_out_bf16_c128 = if (is_cuda) try dev.pipeline("fused_tri_mul_out_bf16_c128", &d) else .{},
             .p_cuda_tri_attn_qkvg_bf16_d32 = if (is_cuda) try dev.pipeline("tri_attn_qkvg_bf16_d32", &d) else .{},
             .p_cuda_tri_attn_qkvg_bf16_d64 = if (is_cuda) try dev.pipeline("tri_attn_qkvg_bf16_d64", &d) else .{},
+            .p_cuda_bf16_to_e4m3_tensor = if (is_cuda) try dev.pipeline("bf16_to_e4m3_tensor", &d) else .{},
+            .p_cuda_fused_pair_transition_fp8_hybrid_c128 = if (is_cuda) try dev.pipeline("fused_pair_transition_fp8_hybrid_c128", &d) else .{},
+            .p_cuda_fused_tri_mul_in_fp8_c128 = if (is_cuda) try dev.pipeline("fused_tri_mul_in_fp8_c128", &d) else .{},
+            .p_cuda_fused_tri_mul_out_e4m3t2_bf16_c128 = if (is_cuda) try dev.pipeline("fused_tri_mul_out_e4m3t2_bf16_c128", &d) else .{},
             .p_sdpa_flash_d32 = if (is_metal) try dev.pipeline("sdpa_flash_d32", &d) else .{},
             .p_sdpa_flash_d64 = if (is_metal) try dev.pipeline("sdpa_flash_d64", &d) else .{},
             .p_sdpa_flash_d128 = if (is_metal) try dev.pipeline("sdpa_flash_d128", &d) else .{},
@@ -1097,6 +1116,10 @@ pub const Engine = struct {
         self.p_cuda_fused_tri_mul_out_bf16_c128.deinit();
         self.p_cuda_tri_attn_qkvg_bf16_d32.deinit();
         self.p_cuda_tri_attn_qkvg_bf16_d64.deinit();
+        self.p_cuda_bf16_to_e4m3_tensor.deinit();
+        self.p_cuda_fused_pair_transition_fp8_hybrid_c128.deinit();
+        self.p_cuda_fused_tri_mul_in_fp8_c128.deinit();
+        self.p_cuda_fused_tri_mul_out_e4m3t2_bf16_c128.deinit();
         self.p_sdpa_flash_d32.deinit();
         self.p_sdpa_flash_d64.deinit();
         self.p_sdpa_flash_d128.deinit();
@@ -1198,6 +1221,15 @@ pub const Engine = struct {
     pub fn isCudaAmperePlusBf16(self: *const Engine) bool {
         const cdev = self.dev.cuda_dev orelse return false;
         return !self.use_cpu and cdev.cc_major >= 8 and cdev.hasCublas();
+    }
+
+    pub fn isCudaFp8(self: *const Engine) bool {
+        const cdev = self.dev.cuda_dev orelse return false;
+        if (self.use_cpu or self.disable_fp8) return false;
+        if (comptime builtin.link_libc) {
+            if (std.c.getenv("ZFOLD_NO_FP8") != null) return false;
+        }
+        return (cdev.cc_major > 8 or (cdev.cc_major == 8 and cdev.cc_minor >= 9)) and cdev.hasCublas();
     }
 
     pub fn isMetalMppBf16(self: *const Engine) bool {
@@ -1861,6 +1893,134 @@ pub const Engine = struct {
 
         const flags_out: u32 = (@as(u32, @intFromBool(ln_out_w != null))) | (@as(u32, @intFromBool(ln_out_b != null)) << 1);
         enc.setPipeline(self.p_cuda_fused_tri_mul_out_bf16_c128);
+        @memcpy(cdev.enc.slots[0][0..@sizeOf(u64)], std.mem.asBytes(&o_ch_ptr));
+        enc.setBufferRo(ln_out_w orelse self.dummy, 0, 1);
+        enc.setBufferRo(ln_out_b orelse self.dummy, 0, 2);
+        enc.setBufferRo(p_out_w.buf, 0, 3);
+        enc.setBufferRo(t2_scratch, 0, 4);
+        enc.setBuffer(z, 0, 5);
+        enc.setValue(T, 6);
+        enc.setValue(Tp, 7);
+        enc.setValue(eps, 8);
+        enc.setValue(flags_out, 9);
+        enc.dispatchGroups(.{ .width = (T * T + 63) / 64 }, .{ .width = 128 });
+        return true;
+    }
+
+    pub fn quantizeBf16ToFp8(self: *Engine, w_bf16: WeightBuf) !?Fp8Weight {
+        if (!self.isCudaFp8() or w_bf16.kind != .bf16) return null;
+        const n_elems: usize = w_bf16.buf.len / 2;
+        if (n_elems == 0 or n_elems > std.math.maxInt(u32)) return null;
+        const buf = try self.dev.bufferUninit(n_elems, &self.diag);
+        errdefer buf.deinit();
+        const alpha = try self.dev.bufferUninit(@sizeOf(f32), &self.diag);
+        errdefer alpha.deinit();
+        const cb = try self.dev.commandBuffer(&self.diag);
+        const enc = try cb.encoder(&self.diag);
+        enc.setPipeline(self.p_cuda_bf16_to_e4m3_tensor);
+        enc.setBufferRo(w_bf16.buf, 0, 0);
+        enc.setBuffer(buf, 0, 1);
+        enc.setBuffer(alpha, 0, 2);
+        enc.setValue(@as(u32, @intCast(n_elems)), 3);
+        enc.dispatchGroups(.{ .width = 1 }, .{ .width = 256 });
+        enc.end();
+        cb.commit();
+        if (buf.cuda_buf) |b| b.read_only = true;
+        if (alpha.cuda_buf) |a| a.read_only = true;
+        return .{ .buf = buf, .alpha = alpha };
+    }
+
+    pub fn fusedPairTransitionFp8HybridCuda(
+        self: *const Engine,
+        enc: *const metal.Encoder,
+        x: metal.Buffer,
+        ln_w: ?metal.Buffer,
+        ln_b: ?metal.Buffer,
+        fc1_fp8: Fp8Weight,
+        fc2_fp8: Fp8Weight,
+        fc3_w: WeightBuf,
+        rows: u32,
+        hidden: u32,
+        eps: f32,
+    ) void {
+        if (rows == 0) return;
+        const ln_flags: u32 = (@as(u32, @intFromBool(ln_w != null))) | (@as(u32, @intFromBool(ln_b != null)) << 1);
+        enc.setPipeline(self.p_cuda_fused_pair_transition_fp8_hybrid_c128);
+        enc.setBuffer(x, 0, 0);
+        enc.setBufferRo(ln_w orelse self.dummy, 0, 1);
+        enc.setBufferRo(ln_b orelse self.dummy, 0, 2);
+        enc.setBufferRo(fc1_fp8.buf, 0, 3);
+        enc.setBufferRo(fc1_fp8.alpha, 0, 4);
+        enc.setBufferRo(fc2_fp8.buf, 0, 5);
+        enc.setBufferRo(fc2_fp8.alpha, 0, 6);
+        enc.setBufferRo(fc3_w.buf, 0, 7);
+        enc.setValue(rows, 8);
+        enc.setValue(hidden, 9);
+        enc.setValue(eps, 10);
+        enc.setValue(ln_flags, 11);
+        enc.dispatchGroups(.{ .width = (rows + 63) / 64 }, .{ .width = 128 });
+    }
+
+    pub fn fusedTriMulFp8Cuda(
+        self: *const Engine,
+        enc: *const metal.Encoder,
+        z: metal.Buffer,
+        pair_mask: ?metal.Buffer,
+        ln_in_w: ?metal.Buffer,
+        ln_in_b: ?metal.Buffer,
+        p_in_fp8: Fp8Weight,
+        g_in_fp8: Fp8Weight,
+        g_out_fp8: Fp8Weight,
+        ln_out_w: ?metal.Buffer,
+        ln_out_b: ?metal.Buffer,
+        p_out_w: WeightBuf,
+        t2_scratch: metal.Buffer,
+        T: u32,
+        outgoing: bool,
+        eps: f32,
+    ) bool {
+        const cdev = self.dev.cuda_dev orelse return false;
+        if (!cdev.hasCublasStridedBatched() or T == 0 or T > 1024) return false;
+        const Tp = std.mem.alignForward(u32, T, 8);
+        const plane_elems: usize = @as(usize, Tp) * Tp;
+        const a_ch_bytes: usize = 128 * plane_elems * 2;
+        const total_bytes: usize = a_ch_bytes * 4;
+        var tmp_diag: metal.Diag = .{};
+        const base_ptr = cdev.ensureScratchTri(total_bytes, &tmp_diag) catch return false;
+        const a_ch_ptr = base_ptr;
+        const b_ch_ptr = base_ptr + a_ch_bytes;
+        const o_ch_ptr = base_ptr + 2 * a_ch_bytes;
+
+        const flags_in: u32 = (@as(u32, @intFromBool(ln_in_w != null))) |
+            (@as(u32, @intFromBool(ln_in_b != null)) << 1) |
+            (@as(u32, @intFromBool(pair_mask != null)) << 2);
+        enc.setPipeline(self.p_cuda_fused_tri_mul_in_fp8_c128);
+        enc.setBufferRo(z, 0, 0);
+        enc.setBufferRo(pair_mask orelse self.dummy, 0, 1);
+        enc.setBufferRo(ln_in_w orelse self.dummy, 0, 2);
+        enc.setBufferRo(ln_in_b orelse self.dummy, 0, 3);
+        enc.setBufferRo(p_in_fp8.buf, 0, 4);
+        enc.setBufferRo(p_in_fp8.alpha, 0, 5);
+        enc.setBufferRo(g_in_fp8.buf, 0, 6);
+        enc.setBufferRo(g_in_fp8.alpha, 0, 7);
+        enc.setBufferRo(g_out_fp8.buf, 0, 8);
+        enc.setBufferRo(g_out_fp8.alpha, 0, 9);
+        @memcpy(cdev.enc.slots[10][0..@sizeOf(u64)], std.mem.asBytes(&a_ch_ptr));
+        @memcpy(cdev.enc.slots[11][0..@sizeOf(u64)], std.mem.asBytes(&b_ch_ptr));
+        enc.setBuffer(t2_scratch, 0, 12);
+        enc.setValue(T, 13);
+        enc.setValue(Tp, 14);
+        enc.setValue(eps, 15);
+        enc.setValue(flags_in, 16);
+        enc.dispatchGroups(.{ .width = (Tp * Tp + 63) / 64 }, .{ .width = 128 });
+
+        const stride: i64 = @intCast(plane_elems);
+        if (!cdev.gemmBf16StridedBatched(outgoing, !outgoing, Tp, Tp, Tp, b_ch_ptr, stride, a_ch_ptr, stride, o_ch_ptr, stride, 128)) {
+            return false;
+        }
+
+        const flags_out: u32 = (@as(u32, @intFromBool(ln_out_w != null))) | (@as(u32, @intFromBool(ln_out_b != null)) << 1);
+        enc.setPipeline(self.p_cuda_fused_tri_mul_out_e4m3t2_bf16_c128);
         @memcpy(cdev.enc.slots[0][0..@sizeOf(u64)], std.mem.asBytes(&o_ch_ptr));
         enc.setBufferRo(ln_out_w orelse self.dummy, 0, 1);
         enc.setBufferRo(ln_out_b orelse self.dummy, 0, 2);
