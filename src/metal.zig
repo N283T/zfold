@@ -126,6 +126,7 @@ pub const CudaBuf = struct {
     version: u64 = 1,
     dev_ptr: u64,
     host_ptr: ?[*]align(64) u8 = null,
+    host_ro_ptr: ?[*]const u8 = null,
     len: usize,
     host_dirty: bool = false,
     dev_dirty: bool = false,
@@ -177,6 +178,11 @@ pub const Buffer = struct {
 
     fn ensureHostSync(self: Buffer) [*]u8 {
         const cb = self.cuda_buf.?;
+        if (cb.read_only) {
+            if (cb.host_ro_ptr) |rp| {
+                return @constCast(rp + self.base_off);
+            }
+        }
         if (cb.host_ptr == null) {
             const mem = std.heap.smp_allocator.alignedAlloc(u8, .@"64", cb.len) catch @panic("OOM allocating CUDA host shadow buffer");
             cb.host_ptr = mem.ptr;
@@ -225,6 +231,19 @@ pub const Buffer = struct {
         cb.host_dirty = false;
         cb.dev_dirty = false;
         cb.is_zeroed = false;
+        cb.read_only = true;
+    }
+
+    /// Free the CUDA host shadow buffer without re-uploading (used after reading
+    /// back a frozen read-only weight buffer during WeightCache recording).
+    pub fn dropHostShadowReadOnly(self: Buffer) void {
+        const cb = self.cuda_buf orelse return;
+        if (cb.host_ptr) |hp| {
+            std.heap.smp_allocator.free(hp[0..cb.len]);
+            cb.host_ptr = null;
+        }
+        cb.host_dirty = false;
+        cb.dev_dirty = false;
         cb.read_only = true;
     }
 

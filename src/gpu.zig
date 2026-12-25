@@ -1250,7 +1250,7 @@ pub const Engine = struct {
     pub fn beginWeightCache(self: *Engine, src_path: []const u8, prefer_bf16: bool) void {
         self.last_wcache_status = .none;
         if (comptime builtin.os.tag == .windows) return;
-        if (self.dev.isCuda() or self.wcache != null) return;
+        if (self.wcache != null) return;
         if (self.disable_weight_cache or std.c.getenv("ZFOLD_NO_WEIGHT_CACHE") != null) {
             self.last_wcache_status = .skipped;
             return;
@@ -1273,7 +1273,7 @@ pub const Engine = struct {
     pub fn beginWeightCacheStore(self: *Engine, store: *const st.Store, prefer_bf16: bool) void {
         self.last_wcache_status = .none;
         if (comptime builtin.os.tag == .windows) return;
-        if (self.dev.isCuda() or self.wcache != null) return;
+        if (self.wcache != null) return;
         if (self.disable_weight_cache or std.c.getenv("ZFOLD_NO_WEIGHT_CACHE") != null) {
             self.last_wcache_status = .skipped;
             return;
@@ -1308,7 +1308,7 @@ pub const Engine = struct {
         prefer_bf16: bool,
     ) void {
         if (comptime builtin.os.tag == .windows) return;
-        if (self.dev.isCuda() or self.wcache != null) return;
+        if (self.wcache != null) return;
         if (self.disable_weight_cache or std.c.getenv("ZFOLD_NO_WEIGHT_CACHE") != null) {
             self.last_wcache_status = .skipped;
             return;
@@ -1322,18 +1322,22 @@ pub const Engine = struct {
         const io = threaded.io();
 
         const use_mpp = self.has_mpp and !self.disable_mpp;
+        const use_cuda = self.dev.isCuda();
+        const use_fp8 = self.isCudaFp8();
         const qmode: u32 = @backingInt(self.quant_mode);
         const flags: u32 = @as(u32, @intFromBool(prefer_bf16)) |
             (@as(u32, @intFromBool(use_mpp)) << 1) |
-            (qmode << 2);
+            (qmode << 2) |
+            (@as(u32, @intFromBool(use_cuda)) << 5) |
+            (@as(u32, @intFromBool(use_fp8)) << 6);
 
         const mode_str: []const u8 = switch (self.quant_mode) {
-            .q8 => if (use_mpp) "q8_mpp" else "q8",
-            .q4 => if (use_mpp) "q4_mpp" else "q4",
+            .q8 => if (use_cuda) "q8_cuda" else if (use_mpp) "q8_mpp" else "q8",
+            .q4 => if (use_cuda) "q4_cuda" else if (use_mpp) "q4_mpp" else "q4",
             .none => if (prefer_bf16)
-                (if (use_mpp) "bf16_mpp" else "bf16")
+                (if (use_cuda) (if (use_fp8) "bf16_fp8_cuda" else "bf16_cuda") else if (use_mpp) "bf16_mpp" else "bf16")
             else
-                (if (use_mpp) "f32_mpp" else "f32"),
+                (if (use_cuda) "f32_cuda" else if (use_mpp) "f32_mpp" else "f32"),
         };
 
         const cache_path = if (self.effectiveWeightCacheDir()) |dir| blk: {
@@ -1360,7 +1364,7 @@ pub const Engine = struct {
             const fsize: usize = @intCast(cstat.size);
             if (fsize < 256 + 65536 or (fsize % page) != 0 or fsize > self.dev.max_buffer) break :replay_blk;
 
-            const prot: std.posix.PROT = if (self.use_cpu) .{ .READ = true } else .{ .READ = true, .WRITE = true };
+            const prot: std.posix.PROT = if (self.use_cpu or use_cuda) .{ .READ = true } else .{ .READ = true, .WRITE = true };
             const mapped = std.posix.mmap(
                 null,
                 fsize,
@@ -1386,7 +1390,26 @@ pub const Engine = struct {
 
             const buf: metal.Buffer = if (self.use_cpu)
                 .{ .obj = null, .ptr = mapped.ptr, .len = mapped.len, .base_off = 0, .cpu_alloc_len = 0, .is_sub = true }
-            else blk: {
+            else if (self.dev.cuda_dev) |cdev| blk: {
+                // Single-slab VRAM allocation + chunked async bulk HtoD upload
+                const upload_len: usize = @intCast(@max(hdr.payload_end, 256));
+                var d: metal.Diag = .{};
+                const slab = self.dev.bufferUninit(upload_len, &d) catch break :replay_blk;
+                errdefer slab.deinit();
+                const chunk_sz: usize = 64 * 1024 * 1024;
+                var off: usize = 0;
+                while (off < upload_len) {
+                    const n = @min(chunk_sz, upload_len - off);
+                    cdev.uploadAsync(slab.cuda_buf.?.dev_ptr + off, mapped.ptr + off, n, &d) catch break :replay_blk;
+                    off += n;
+                }
+                cdev.sync(&d) catch break :replay_blk;
+                slab.cuda_buf.?.read_only = true;
+                slab.cuda_buf.?.host_dirty = false;
+                slab.cuda_buf.?.dev_dirty = false;
+                slab.cuda_buf.?.host_ro_ptr = mapped.ptr;
+                break :blk slab;
+            } else blk: {
                 if (comptime !metal.enabled) break :replay_blk;
                 var d: metal.Diag = .{};
                 break :blk self.dev.bufferNoCopy(mapped.ptr, mapped.len, &d) catch break :replay_blk;
@@ -1567,18 +1590,22 @@ pub const Engine = struct {
 
         const off = std.mem.alignForward(u64, state.write_off, 256);
         f.writePositionalAll(io, buf.slice(u8)[0..buf.len], off) catch {
+            if (self.dev.isCuda()) buf.dropHostShadowReadOnly();
             state.record_failed = true;
             return;
         };
+        if (self.dev.isCuda()) buf.dropHostShadowReadOnly();
         var next_off = off + buf.len;
         var sc_off: u64 = 0;
         var sc_len: u64 = 0;
         if (scales) |sb| {
             sc_off = std.mem.alignForward(u64, next_off, 256);
             f.writePositionalAll(io, sb.slice(u8)[0..sb.len], sc_off) catch {
+                if (self.dev.isCuda()) sb.dropHostShadowReadOnly();
                 state.record_failed = true;
                 return;
             };
+            if (self.dev.isCuda()) sb.dropHostShadowReadOnly();
             sc_len = sb.len;
             next_off = sc_off + sb.len;
         }
@@ -1911,6 +1938,14 @@ pub const Engine = struct {
         if (!self.isCudaFp8() or w_bf16.kind != .bf16) return null;
         const n_elems: usize = w_bf16.buf.len / 2;
         if (n_elems == 0 or n_elems > std.math.maxInt(u32)) return null;
+        const wtag = wcacheHash("FP8", "", n_elems, 0);
+        if (self.wcacheReplayNext(wtag)) |e| {
+            const arena = self.wcache.?.arena_buf.?;
+            return .{
+                .buf = arena.sub(@intCast(e.byte_off), @intCast(e.byte_len)),
+                .alpha = arena.sub(@intCast(e.scales_off), @intCast(e.scales_len)),
+            };
+        }
         const buf = try self.dev.bufferUninit(n_elems, &self.diag);
         errdefer buf.deinit();
         const alpha = try self.dev.bufferUninit(@sizeOf(f32), &self.diag);
@@ -1925,8 +1960,10 @@ pub const Engine = struct {
         enc.dispatchGroups(.{ .width = 1 }, .{ .width = 256 });
         enc.end();
         cb.commit();
+        if (self.wcache != null) try cb.wait(&self.diag);
         if (buf.cuda_buf) |b| b.read_only = true;
         if (alpha.cuda_buf) |a| a.read_only = true;
+        self.wcacheRecordBuf(wtag, buf, alpha, .f32, 0);
         return .{ .buf = buf, .alpha = alpha };
     }
 
